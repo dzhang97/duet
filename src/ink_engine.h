@@ -30,6 +30,7 @@ struct InkConfig {
 
 struct EngineOpts {
     int max_ctx = 8192;
+    int max_batch = 512;   // prefill chunk (tokens per batched forward)
     bool verbose = true;
 };
 
@@ -43,6 +44,10 @@ public:
     // Process one token at `pos` (positions must be fed in order). When `logits` is non-null the full
     // unpadded vocabulary logits (softcapped) are written to it (host memory, config().vocab floats).
     bool decode(int32_t token, int pos, float* logits, std::string& err);
+    // Batched forward of n tokens at positions [pos, pos + n) (chunks of max_batch). Caches and conv histories advance
+    // exactly as n decode() calls would; `logits` (optional) receives the last token's logits; last_argmax() is set.
+    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err);
+    void debug_prefill_check(const int32_t* tokens, int n);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
     void reset();

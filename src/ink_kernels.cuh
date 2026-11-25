@@ -282,179 +282,13 @@ __global__ void __launch_bounds__(GEMV_WARPS * 32) k_gemv(GemvArgs a) {
     if (l == 0) s.y[row] = a.softcap > 0.f ? a.softcap * tanhf(acc / a.softcap) : acc;
 }
 
-// ---------------------------------------------------------------- attention: prep (conv, clip, norm, KV store)
-struct PrepArgs {
-    float* q; float* r;                         // [12*128], [12*16] in place
-    const float* kraw; const float* vraw;       // [512]
-    const float* kdyn; const float* vdyn;       // [4*4] or null (SWA)
-    const float* qclip; const float* rclip;     // [12*128], [12*16]
-    const float* kw; const float* vw;           // static conv [512][4] (index 0 = lag 3)
-    float* khist; float* vhist;                 // [3][512]
-    __half* kc; __half* vc;                     // cache base of this visit: [cap][4][128]
-    const int* pos; int cap; int global;        // ring of `cap` (SWA) or linear
-    float qk_clip, rel_clip, alpha, eps; int log_floor;
-};
-__global__ void k_attn_prep(PrepArgs a) {
-    __shared__ float red[32];
-    const int b = blockIdx.x, t = threadIdx.x;  // 128 threads
-    const int pos = *a.pos;
-    const float tau = 1.f + a.alpha * logf(fmaxf(1.f, (float) (pos + 1) / (float) a.log_floor));
-    if (b < LQH) {
-        float v = a.q[b * HD + t] * a.qclip[b * HD + t];
-        const float n = sqrtf(block_sum(v * v, red)) + 1e-6f;
-        v *= fminf(1.f, a.qk_clip / n);
-        if (a.global) v *= tau;
-        a.q[b * HD + t] = v;
-        float rv = t < DREL ? a.r[b * DREL + t] * a.rclip[b * DREL + t] : 0.f;
-        const float rn = sqrtf(block_sum(rv * rv, red)) + 1e-6f;
-        rv *= fminf(1.f, a.rel_clip / rn);
-        if (a.global) rv *= tau;
-        if (t < DREL) a.r[b * DREL + t] = rv;
-        return;
-    }
-    const int h = b - LQH, c = h * HD + t;
-    const size_t slot = (size_t) (a.global ? pos : pos % a.cap) * LKD + c;
-    const float scale = a.global ? (1.f / 3.f) : rsqrtf(5.f);
-    for (int which = 0; which < 2; ++which) {
-        const float* raw = which ? a.vraw : a.kraw;
-        const float* sw = (which ? a.vw : a.kw) + (size_t) c * 4;
-        float* hist = which ? a.vhist : a.khist;
-        const float x = raw[c], h0 = hist[c], h1 = hist[LKD + c], h2 = hist[2 * LKD + c];
-        float acc = h0 * sw[0] + h1 * sw[1] + h2 * sw[2] + x * sw[3];
-        if (a.global) {
-            const float* dt = (which ? a.vdyn : a.kdyn) + h * 4;
-            acc += x * dt[0] + h2 * dt[1] + h1 * dt[2] + h0 * dt[3];
-        }
-        hist[c] = h1; hist[LKD + c] = h2; hist[2 * LKD + c] = x;
-        float y = (x + acc) * scale;
-        const float ss = block_sum(y * y, red);
-        if (which == 0) {
-            y *= fminf(1.f, a.qk_clip / (sqrtf(ss) + 1e-6f));
-            a.kc[slot] = __float2half(y);
-        } else {
-            y *= rsqrtf(ss / HD + a.eps);
-            a.vc[slot] = __float2half(y);
-        }
-    }
-}
-
-// ---------------------------------------------------------------- attention: split-K decode
-// Block (kv head, split): 128 threads = 16 groups of 8 lanes; a group takes one key at a time, lane j owns dims
-// [16j, 16j+16) of the 3 query heads sharing the KV head. Bias = table lookup for distances < 1024 (0 beyond).
-constexpr int ATT_T = 128, ATT_MAXKEYS = 1024;  // keys per block (split size bound)
-struct AttnArgs {
-    const float* q; const float* r; const float* relp;  // relp: [16][1024]
-    const __half* kc; const __half* vc;
-    const int* pos; int cap; int global; int nsplit;
-    float* pm; float* pl; float* po;                     // [12][nsplit], [12][nsplit], [12][nsplit][128]
-};
-__global__ void __launch_bounds__(ATT_T) k_attn_decode(AttnArgs a) {
-    __shared__ float bias[GQA][ATT_MAXKEYS];
-    __shared__ float rr[GQA][DREL];
-    __shared__ float sm[ATT_T / 8][GQA], sl[ATT_T / 8][GQA];
-    __shared__ float so[ATT_T / 8][GQA][HD];
-    const int kvh = blockIdx.x, sp = blockIdx.y, t = threadIdx.x;
-    const int grp = t >> 3, j = t & 7;
-    const int pos = *a.pos;
-    const int k_start = a.global ? 0 : max(0, pos - a.cap + 1);
-    const int nkeys = pos - k_start + 1;
-    const int per = (nkeys + a.nsplit - 1) / a.nsplit;
-    const int k0 = k_start + sp * per, k1 = min(pos + 1, k0 + per);
-    const int qh0 = kvh * GQA;
-    if (t < GQA * DREL) rr[t / DREL][t % DREL] = a.r[(qh0 + t / DREL) * DREL + t % DREL];
-    __syncthreads();
-    // bias for this block's keys
-    for (int i = t; i < (k1 - k0) * GQA; i += ATT_T) {
-        const int h = i / (k1 - k0 > 0 ? (k1 - k0) : 1), kk = i % (k1 - k0 > 0 ? (k1 - k0) : 1);
-        const int dist = pos - (k0 + kk);
-        float b = 0.f;
-        if (dist < REL_EXT) {
-#pragma unroll
-            for (int c = 0; c < DREL; ++c) b += rr[h][c] * a.relp[c * REL_EXT + dist];
-        }
-        bias[h][kk] = b;
-    }
-    __syncthreads();
-    float q[GQA][16], o[GQA][16], m[GQA], lsum[GQA];
-#pragma unroll
-    for (int h = 0; h < GQA; ++h) {
-        m[h] = -1e30f; lsum[h] = 0.f;
-#pragma unroll
-        for (int d = 0; d < 16; ++d) { q[h][d] = a.q[(qh0 + h) * HD + j * 16 + d] * 0.08838834764831845f; o[h][d] = 0.f; }
-    }
-    for (int kp = k0 + grp; kp < k1; kp += ATT_T / 8) {
-        const size_t row = ((size_t) (a.global ? kp : kp % a.cap) * LKV + kvh) * HD + j * 16;
-        const uint4* kr = (const uint4*) (a.kc + row);
-        const uint4 ka = kr[0], kb = kr[1];
-        const __half2* kh = (const __half2*) &ka;
-        const __half2* kh2 = (const __half2*) &kb;
-        float kf[16];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f = __half22float2(kh[i]); kf[2 * i] = f.x; kf[2 * i + 1] = f.y;
-            const float2 g = __half22float2(kh2[i]); kf[8 + 2 * i] = g.x; kf[8 + 2 * i + 1] = g.y;
-        }
-        float s[GQA];
-#pragma unroll
-        for (int h = 0; h < GQA; ++h) {
-            float d0 = 0.f;
-#pragma unroll
-            for (int d = 0; d < 16; ++d) d0 += q[h][d] * kf[d];
-            d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
-            d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
-            d0 += __shfl_xor_sync(0xffffffffu, d0, 4);
-            s[h] = d0 + bias[h][kp - k0];
-        }
-        const uint4* vr = (const uint4*) (a.vc + row);
-        const uint4 va = vr[0], vb = vr[1];
-        const __half2* vh = (const __half2*) &va;
-        const __half2* vh2 = (const __half2*) &vb;
-        float vf[16];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f = __half22float2(vh[i]); vf[2 * i] = f.x; vf[2 * i + 1] = f.y;
-            const float2 g = __half22float2(vh2[i]); vf[8 + 2 * i] = g.x; vf[8 + 2 * i + 1] = g.y;
-        }
-#pragma unroll
-        for (int h = 0; h < GQA; ++h) {
-            const float mn = fmaxf(m[h], s[h]);
-            const float c = __expf(m[h] - mn), p = __expf(s[h] - mn);
-            lsum[h] = lsum[h] * c + p;
-#pragma unroll
-            for (int d = 0; d < 16; ++d) o[h][d] = o[h][d] * c + p * vf[d];
-            m[h] = mn;
-        }
-    }
-    // merge the 16 groups
-#pragma unroll
-    for (int h = 0; h < GQA; ++h) {
-        if (j == 0) { sm[grp][h] = m[h]; sl[grp][h] = lsum[h]; }
-#pragma unroll
-        for (int d = 0; d < 16; ++d) so[grp][h][j * 16 + d] = o[h][d];
-    }
-    __syncthreads();
-    for (int i = t; i < GQA * HD; i += ATT_T) {
-        const int h = i / HD, d = i % HD;
-        float M = -1e30f;
-        for (int g = 0; g < ATT_T / 8; ++g) M = fmaxf(M, sm[g][h]);
-        float L = 0.f, O = 0.f;
-        for (int g = 0; g < ATT_T / 8; ++g) {
-            const float c = sm[g][h] > -1e29f ? __expf(sm[g][h] - M) : 0.f;
-            L += c * sl[g][h]; O += c * so[g][h][d];
-        }
-        const int qh = qh0 + h;
-        a.po[((size_t) qh * a.nsplit + sp) * HD + d] = O;
-        if (d == 0) { a.pm[qh * a.nsplit + sp] = M; a.pl[qh * a.nsplit + sp] = L; }
-    }
-}
-
 // ---------------------------------------------------------------- attention: fused prep + split-K decode
 // Grid (kv head, split) with a fixed split count; split size = max(ATT_CHUNK, ceil(nkeys / nsplit)) so short contexts
 // spread over many blocks and long ones stay within the grid. Every block clips/scales its 3 query heads and the
 // relative query; the block that owns the newest key also runs the K/V short conv + clip/norm, appends the key to the
 // cache and shifts the conv history. Bias for distance < 1024 = <r_h, relpT[dist]> (relpT: [1024][16]), folded into
 // the score reduction (lane j of a key group adds components 2j, 2j+1).
-constexpr int ATT_CHUNK = 64;
+constexpr int ATT_CHUNK = 64, ATT_T = 128;
 struct Attn2Args {
     const float* q; const float* r;               // raw projections [12*128], [12*16]
     const float* qclip; const float* rclip;
@@ -464,7 +298,7 @@ struct Attn2Args {
     const float* kw; const float* vw;             // static conv [512][4] (index 0 = lag 3)
     float* khist; float* vhist;                   // [3][512]
     __half* kc; __half* vc;                       // cache of this visit: [cap][4][128]
-    const int* pos; int cap; int global; int nsplit;
+    const int* pos; int cap; int ring; int global; int nsplit;   // cap: window (SWA) or max_ctx; ring: cache slots
     float qk_clip, rel_clip, alpha, eps; int log_floor;
     float* pm; float* pl; float* po;              // [12][nsplit], [12][nsplit], [12][nsplit][128]
 };
@@ -540,7 +374,7 @@ __global__ void __launch_bounds__(ATT_T) k_attn(Attn2Args a) {
         const float ky = kx * fminf(1.f, a.qk_clip / (sqrtf(tot[6]) + 1e-6f));
         const float vy = vx * rsqrtf(tot[7] / HD + a.eps);
         const __half kh = __float2half(ky), vh = __float2half(vy);
-        const size_t slot = (size_t) (a.global ? pos : pos % a.cap) * LKD + c;
+        const size_t slot = (size_t) (pos % a.ring) * LKD + c;
         a.kc[slot] = kh; a.vc[slot] = vh;
         knew[t] = __half2float(kh); vnew[t] = __half2float(vh);   // the cached (rounded) values
     }
@@ -560,7 +394,7 @@ __global__ void __launch_bounds__(ATT_T) k_attn(Attn2Args a) {
 #pragma unroll
             for (int d = 0; d < 16; ++d) { kf[d] = knew[j * 16 + d]; vf[d] = vnew[j * 16 + d]; }
         } else {
-            const size_t row = ((size_t) (a.global ? kp : kp % a.cap) * LKV + kvh) * HD + j * 16;
+            const size_t row = ((size_t) (kp % a.ring) * LKV + kvh) * HD + j * 16;
             const uint4* kr = (const uint4*) (a.kc + row);
             const uint4* vr = (const uint4*) (a.vc + row);
             const uint4 ka = kr[0], kb = kr[1], va = vr[0], vb = vr[1];
@@ -639,25 +473,6 @@ __global__ void k_attn_merge2(const float* __restrict__ pm, const float* __restr
     out[h * HD + d] = (O / L) * (1.f / (1.f + __expf(-g)));
 }
 
-// merge splits + sink (zero value) + normalize + sigmoid(gate)  grid 12, 128 threads
-__global__ void k_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
-                             const float* __restrict__ sink, const float* __restrict__ gate, float* __restrict__ out,
-                             int nsplit) {
-    const int h = blockIdx.x, d = threadIdx.x;
-    float M = sink[h];
-    for (int s = 0; s < nsplit; ++s) M = fmaxf(M, pm[h * nsplit + s]);
-    float L = __expf(sink[h] - M), O = 0.f;
-    for (int s = 0; s < nsplit; ++s) {
-        const float mm = pm[h * nsplit + s];
-        if (mm < -1e29f) continue;
-        const float c = __expf(mm - M);
-        L += c * pl[h * nsplit + s];
-        O += c * po[((size_t) h * nsplit + s) * HD + d];
-    }
-    const float g = gate[h * HD + d];
-    out[h * HD + d] = (O / L) * (1.f / (1.f + __expf(-g)));
-}
-
 // ---------------------------------------------------------------- P2P all-reduce of n floats between the two GPUs
 // Ping-pong buffers; seq comes from a device counter so captured graphs stay valid across tokens.
 // Fused epilogue (hist != null): a = (sum + conv4(sum)) / sqrt(5); boundary: block_dst = cur, cur = a; else cur += a.
@@ -712,7 +527,7 @@ __global__ void k_sconv_res(const float* __restrict__ x, float* __restrict__ his
 // ---------------------------------------------------------------- router: sigmoid + bias top-8 (one warp)
 __device__ __forceinline__ void topk_warp(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
                        float* __restrict__ wts, int n_exp, float route_scale) {
-    const int l = threadIdx.x;
+    const int l = threadIdx.x & 31;
     float pr[4], sel[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {

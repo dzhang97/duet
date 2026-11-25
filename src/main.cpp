@@ -27,12 +27,13 @@ static std::vector<int32_t> read_ids(const std::string& p) {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-            "usage: duet <acc|gen|bench> --pack PATH [--ids IDS] [--ref REF] [--prompt N] [--gen N] [--ctx N] [--out FILE]\n");
+            "usage: duet <acc|gen|bench> --pack PATH [--ids IDS] [--ref REF] [--prompt N] [--gen N] [--ctx N] [--batch N] [--prefill] [--out FILE]\n");
         return 2;
     }
     const std::string mode = argv[1];
     std::string pack, ids_path, ref_path, out_path;
-    int prompt = 512, gen = 128, ctx = 0;
+    int prompt = 512, gen = 128, ctx = 0, batch = 512;
+    bool use_prefill = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
@@ -43,6 +44,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt") prompt = std::atoi(next().c_str());
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
+        else if (a == "--batch") batch = std::atoi(next().c_str());
+        else if (a == "--prefill") use_prefill = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
 
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
     }
     EngineOpts o;
     o.max_ctx = ctx > 0 ? ctx : ((P + E + 1023) / 1024 + 1) * 1024;
+    o.max_batch = batch;
     InkEngine eng;
     std::string err;
     if (!eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
@@ -71,9 +75,15 @@ int main(int argc, char** argv) {
         int top1 = 0, n = 0, nonfinite = 0;
         std::vector<double> klds;
         const double t0 = now_s();
-        for (int t = 0; t < P + E; ++t) {
+        int tstart = 0;
+        if (use_prefill) {   // batched prefill of tokens [0, P]: its logits are the first reference row
+            if (!eng.prefill(ids.data(), P + 1, 0, lg.data(), err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
+            std::fprintf(stderr, "[duet acc] prefill of %d tokens: %.2f s\n", P + 1, now_s() - t0);
+            tstart = P;
+        }
+        for (int t = tstart; t < P + E; ++t) {
             const bool want = t >= P;
-            if (!eng.decode(ids[t], t, want ? lg.data() : nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            if (!(use_prefill && t == P) && !eng.decode(ids[t], t, want ? lg.data() : nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
             if (!want) continue;
             if (std::fread(rl.data(), 4, V, rf) != (size_t) V) { std::fprintf(stderr, "short ref\n"); return 1; }
             if (t + 1 >= P + E) break;  // the last row predicts a token outside the window
@@ -99,6 +109,7 @@ int main(int argc, char** argv) {
                     std::exp(nll_ref / std::max(1, n)), std::exp(nll_got / std::max(1, n)), nonfinite, now_s() - t0);
         return 0;
     }
+    if (mode == "pfcheck") { eng.debug_prefill_check(ids.data(), P); return 0; }
     if (mode == "gen") {
         int32_t next = 0;
         for (int t = 0; t < P; ++t) {
@@ -120,8 +131,16 @@ int main(int argc, char** argv) {
     if (mode == "bench") {
         std::vector<int32_t> pr(P);
         for (int i = 0; i < P; ++i) pr[i] = ids.empty() ? 100 + i % 1000 : ids[i % ids.size()];
-        const double t0 = now_s();
-        for (int t = 0; t < P; ++t) if (!eng.decode(pr[t], t, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        double t0 = now_s();
+        if (use_prefill) {
+            // warm-up chunk (allocations, first-launch costs), then timed prefill from position 0
+            if (!eng.prefill(pr.data(), std::min(P, 64), 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            eng.reset();
+            t0 = now_s();
+            if (!eng.prefill(pr.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        } else {
+            for (int t = 0; t < P; ++t) if (!eng.decode(pr[t], t, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        }
         const double t1 = now_s();
         int32_t next = eng.last_argmax();
         for (int i = 0; i < E; ++i) {
@@ -129,8 +148,8 @@ int main(int argc, char** argv) {
             next = eng.last_argmax();
         }
         const double t2 = now_s();
-        std::printf("[duet bench] prompt=%d (token-by-token %.1f t/s) | decode=%.2f t/s (%d tokens, %.2f ms/token)\n",
-                    P, P / (t1 - t0), E / (t2 - t1), E, 1000.0 * (t2 - t1) / E);
+        std::printf("[duet bench] prompt=%d (%s %.1f t/s) | decode=%.2f t/s (%d tokens, %.2f ms/token)\n",
+                    P, use_prefill ? "prefill" : "token-by-token", P / (t1 - t0), E / (t2 - t1), E, 1000.0 * (t2 - t1) / E);
         return 0;
     }
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
