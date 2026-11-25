@@ -11,26 +11,29 @@ namespace k {
 // thread (columns tx*4.. and 64+tx*4..), register prefetch + double-buffered shared tiles.
 constexpr int GM_BM = 64, GM_BN = 128, GM_BK = 16;
 template <int BT>
-__global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ A, int lda, const void* __restrict__ Bv, int ldb,
-                                                  float* __restrict__ C, int ldc, int M, int N, int K) {
-    __shared__ __align__(16) float As[2][GM_BK][GM_BM + 4];
-    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
+__device__ __forceinline__ void sgemm_tile(const float* __restrict__ A, int lda, const void* __restrict__ Bv, int ldb,
+                                           float* __restrict__ C, int ldc, int M, int N, int K, int mt, int nt, int kz, int nz,
+                                           float (*As)[GM_BK][GM_BM + 4], float (*Bs)[GM_BK][GM_BN + 4]) {
     const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
-    const int m0 = blockIdx.y * GM_BM, n0 = blockIdx.x * GM_BN;
+    const int m0 = mt * GM_BM, n0 = nt * GM_BN;
     const int ar = t >> 2, ak = (t & 3) * 4;
     const int br = t >> 1, bk = (t & 1) * 8;
     const bool aok = m0 + ar < M, bok = n0 + br < N;
-    const float* Ap = A + (size_t) (m0 + ar) * lda + ak;
+    // split-K: z-th slice of K, partial results to C + z * M * ldc
+    const int kspan = K / nz, kofs = kz * kspan;
+    K = kspan;
+    C += (size_t) kz * M * ldc;
+    const float* Ap = A + (size_t) (m0 + ar) * lda + ak + kofs;
     float4 ra; float rb[8];
     auto load = [&](int k0) {
         ra = aok ? *(const float4*) (Ap + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
         if (BT == 0) {
-            const uint16_t* Bp = (const uint16_t*) Bv + (size_t) (n0 + br) * ldb + bk + k0;
+            const uint16_t* Bp = (const uint16_t*) Bv + (size_t) (n0 + br) * ldb + bk + kofs + k0;
             uint4 u = bok ? __ldg((const uint4*) Bp) : make_uint4(0, 0, 0, 0);
             rb[0] = bf16f(u.x & 0xffff); rb[1] = bf16f(u.x >> 16); rb[2] = bf16f(u.y & 0xffff); rb[3] = bf16f(u.y >> 16);
             rb[4] = bf16f(u.z & 0xffff); rb[5] = bf16f(u.z >> 16); rb[6] = bf16f(u.w & 0xffff); rb[7] = bf16f(u.w >> 16);
         } else {
-            const float* Bp = (const float*) Bv + (size_t) (n0 + br) * ldb + bk + k0;
+            const float* Bp = (const float*) Bv + (size_t) (n0 + br) * ldb + bk + kofs + k0;
             float4 u0 = bok ? __ldg((const float4*) Bp) : make_float4(0.f, 0.f, 0.f, 0.f);
             float4 u1 = bok ? __ldg((const float4*) Bp + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
             rb[0] = u0.x; rb[1] = u0.y; rb[2] = u0.z; rb[3] = u0.w; rb[4] = u1.x; rb[5] = u1.y; rb[6] = u1.z; rb[7] = u1.w;
@@ -78,12 +81,44 @@ __global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ A, i
     }
 }
 
+template <int BT>
+__global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ A, int lda, const void* __restrict__ Bv, int ldb,
+                                                  float* __restrict__ C, int ldc, int M, int N, int K) {
+    __shared__ __align__(16) float As[2][GM_BK][GM_BM + 4];
+    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
+    sgemm_tile<BT>(A, lda, Bv, ldb, C, ldc, M, N, K, blockIdx.y, blockIdx.x, blockIdx.z, gridDim.z, As, Bs);
+}
+// several independent GEMMs (same M) in one launch: blockIdx.x walks the concatenated n-tiles of the segments
+constexpr int GG_MAXSEG = 8;
+struct GSeg { const float* A; const void* B; float* C; int lda, ldb, ldc, N, K, bt, tile0; };
+struct GGArgs { GSeg s[GG_MAXSEG]; int nseg, M; };
+__global__ void __launch_bounds__(256) k_sgemm_grouped(GGArgs a) {
+    int si = 0;
+#pragma unroll 1
+    for (int i = 1; i < a.nseg; ++i) if ((int) blockIdx.x >= a.s[i].tile0) si = i;
+    const GSeg& g = a.s[si];
+    const int nt = blockIdx.x - g.tile0;
+    __shared__ __align__(16) float As[2][GM_BK][GM_BM + 4];
+    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
+    if (g.bt == 0) sgemm_tile<0>(g.A, g.lda, g.B, g.ldb, g.C, g.ldc, a.M, g.N, g.K, blockIdx.y, nt, 0, 1, As, Bs);
+    else sgemm_tile<1>(g.A, g.lda, g.B, g.ldb, g.C, g.ldc, a.M, g.N, g.K, blockIdx.y, nt, 0, 1, As, Bs);
+}
+// C[i] = sum_z P[z][i] (fixed order), n = M*N
+__global__ void k_splitk_reduce(const float* __restrict__ P, float* __restrict__ C, int n, int splits, int M, int N, int ldc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int m = i / N, c = i - m * N;
+    float s = 0.f;
+    for (int z = 0; z < splits; ++z) s += P[(size_t) z * M * N + i];
+    C[(size_t) m * ldc + c] = s;
+}
+
 // ---------------------------------------------------------------- MoE grouped GEMMs (sorted assignments)
 // Assignments (token t, slot k) are grouped by expert: list[off[e] .. off[e]+cnt[e]) holds token ids, posof[t*8+k] the
 // row of that assignment. gate/up: act[row][576] = situ(x_t . gate_p, x_t . up_p); down: ybuf[row][2304].
 struct MoeArgs {
     const uint8_t* base; size_t stride; int fmt; const float2* outer;
-    const int* cnt; const int* off; const int* list;
+    const int* cnt; const int* off; const int* list; const int* tiles;
     const float* x;      // [M][D]
     float* act;          // [M*8][576]
     float* ybuf;         // [M*8][D]
@@ -105,18 +140,39 @@ __device__ __forceinline__ void moe_decode8(int fmt, const uint8_t* W, const uin
         for (int i = 0; i < 4; ++i) { w[i] = e4m3f((v.x >> (8 * i)) & 0xffu) * sc; w[4 + i] = e4m3f((v.y >> (8 * i)) & 0xffu) * sc; }
     }
 }
-// DOWN=false: rows = 1152 local gate/up rows, K = 2304, A = x[token]; DOWN=true: rows = 2304, K = 576, A = act[row]
-template <bool DOWN>
-__global__ void __launch_bounds__(256) k_moe_gemm(MoeArgs a) {
-    __shared__ __align__(16) float As[2][GM_BK][GM_BM + 4];
+// decode 16 consecutive weights (one SF4 scale block / half an MX8 block) of row `row`, columns [k0, k0+16)
+__device__ __forceinline__ void moe_decode16(int fmt, const uint8_t* W, const uint8_t* S, int row, int rowbytes, int srow,
+                                             int k0, float* w) {
+    if (fmt == 0) {
+        const uint2 v = __ldg((const uint2*) (W + (size_t) row * rowbytes + (k0 >> 1)));
+        const float sc = e4m3f(__ldg(S + (size_t) row * srow + (k0 >> 4)));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { w[i] = e2m1_val((v.x >> (4 * i)) & 15u) * sc; w[8 + i] = e2m1_val((v.y >> (4 * i)) & 15u) * sc; }
+    } else {
+        const uint4 v = __ldg((const uint4*) (W + (size_t) row * rowbytes + k0));
+        const float sc = ue8m0f(__ldg(S + (size_t) row * srow + (k0 >> 5)));
+        const uint32_t vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) w[4 * j + i] = e4m3f((vv[j] >> (8 * i)) & 0xffu) * sc;
+    }
+}
+// DOWN=false: rows = 1152 local gate/up rows, K = 2304, A = x[token]; DOWN=true: rows = 2304, K = 576, A = act[row].
+// BM token rows per tile (32 or 64; experts average M*8/128 tokens), BM*4 threads, 4x8 outputs per thread.
+template <bool DOWN, int BM>
+__global__ void __launch_bounds__(BM * 4) k_moe_gemm(MoeArgs a) {
+    constexpr int NT = BM * 4;
+    __shared__ __align__(16) float As[2][GM_BK][BM + 4];
     __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
-    __shared__ int rows_tok[GM_BM];
-    const int e = blockIdx.z, cnt = a.cnt[e];
-    const int m0 = blockIdx.y * GM_BM, n0 = blockIdx.x * GM_BN;
-    if (m0 >= cnt) return;
+    __shared__ int rows_tok[BM];
+    const int tile = a.tiles[blockIdx.y];
+    if (tile < 0) return;
+    const int e = tile & 255, cnt = a.cnt[e];
+    const int m0 = tile >> 8, n0 = blockIdx.x * GM_BN;
     const int base_row = a.off[e] + m0;
     const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
-    if (t < GM_BM) rows_tok[t] = (m0 + t < cnt) ? (DOWN ? base_row + t : a.list[base_row + t]) : -1;
+    if (t < BM) rows_tok[t] = (m0 + t < cnt) ? (DOWN ? base_row + t : a.list[base_row + t]) : -1;
     __syncthreads();
     const uint8_t* E = a.base + (size_t) e * a.stride;
     const int K = DOWN ? LINTER : D;
@@ -130,19 +186,22 @@ __global__ void __launch_bounds__(256) k_moe_gemm(MoeArgs a) {
         W = E + gu; rowbytes = a.fmt == 0 ? 288 : 576;
         S = W + (size_t) 2304 * rowbytes; srow = a.fmt == 0 ? 36 : 18;
     }
+    // A: thread loads 4 consecutive k of row t>>2. B: BM=64 -> row t>>1, 8 k; BM=32 -> row t, 16 k
+    constexpr int BKW = GM_BN * GM_BK / NT;   // weights per thread per k-step (8 or 16)
     const int ar = t >> 2, ak = (t & 3) * 4;
-    const int br = t >> 1, bk = (t & 1) * 8;
+    const int br = BKW == 8 ? t >> 1 : t, bk = BKW == 8 ? (t & 1) * 8 : 0;
     const int arow = rows_tok[ar];
     const float* Ap = arow < 0 ? nullptr : (DOWN ? a.act + (size_t) arow * LINTER : a.x + (size_t) arow * D) + ak;
-    float4 ra; float rb[8];
+    float4 ra; float rb[BKW];
     auto load = [&](int k0) {
         ra = Ap ? *(const float4*) (Ap + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
-        moe_decode8(a.fmt, W, S, n0 + br, rowbytes, srow, k0 + bk, rb);
+        if (BKW == 8) moe_decode8(a.fmt, W, S, n0 + br, rowbytes, srow, k0 + bk, rb);
+        else moe_decode16(a.fmt, W, S, n0 + br, rowbytes, srow, k0, rb);
     };
     auto store = [&](int b) {
         As[b][ak + 0][ar] = ra.x; As[b][ak + 1][ar] = ra.y; As[b][ak + 2][ar] = ra.z; As[b][ak + 3][ar] = ra.w;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) Bs[b][bk + i][br] = rb[i];
+        for (int i = 0; i < BKW; ++i) Bs[b][bk + i][br] = rb[i];
     };
     float acc[4][8];
 #pragma unroll
@@ -152,9 +211,11 @@ __global__ void __launch_bounds__(256) k_moe_gemm(MoeArgs a) {
     load(0); store(0);
     __syncthreads();
     int buf = 0;
+    const bool wact = m0 + (t >> 5) * 8 < cnt;   // warp w owns rows 8w..8w+7: skip the math past the expert's tokens
     for (int k0 = 0; k0 < K; k0 += GM_BK) {
         const bool more = k0 + GM_BK < K;
         if (more) load(k0 + GM_BK);
+        if (wact)
 #pragma unroll
         for (int kk = 0; kk < GM_BK; ++kk) {
             const float4 av4 = *(const float4*) &As[buf][kk][ty * 4];
@@ -194,17 +255,27 @@ __global__ void k_topk_m(const float* __restrict__ logits, const float* __restri
     if (tkn >= M) return;
     topk_warp(logits + (size_t) tkn * 128, bias, ids + tkn * TOPK, wts + tkn * TOPK, 128, route_scale);
 }
-// group assignments by expert (one block of 1024 threads; M*8 <= 8192)
-__global__ void __launch_bounds__(1024) k_moe_group(const int* __restrict__ ids, int M, int* cnt, int* off, int* list, int* posof) {
-    __shared__ int h[128], o[128], f[128];
+// group assignments by expert (one block of 1024 threads; M*8 <= 8192); also the list of (expert, row tile) pairs for
+// tiles of `bm` rows: tiles[i] = e | (m0 << 8), tiles[cap] = count (unused slots -> -1)
+__global__ void __launch_bounds__(1024) k_moe_group(const int* __restrict__ ids, int M, int* cnt, int* off, int* list, int* posof,
+                                                    int* tiles, int bm, int cap) {
+    __shared__ int h[128], o[128], f[128], to[129];
     const int t = threadIdx.x, n = M * TOPK;
     if (t < 128) { h[t] = 0; f[t] = 0; }
     __syncthreads();
     for (int i = t; i < n; i += 1024) atomicAdd(&h[ids[i]], 1);
     __syncthreads();
-    if (t == 0) { int s = 0; for (int e = 0; e < 128; ++e) { o[e] = s; s += h[e]; } }
+    if (t == 0) {
+        int s = 0, ts = 0;
+        for (int e = 0; e < 128; ++e) { o[e] = s; s += h[e]; to[e] = ts; ts += (h[e] + bm - 1) / bm; }
+        to[128] = ts;
+    }
     __syncthreads();
-    if (t < 128) { cnt[t] = h[t]; off[t] = o[t]; }
+    if (t < 128) {
+        cnt[t] = h[t]; off[t] = o[t];
+        for (int j = 0; j < (h[t] + bm - 1) / bm; ++j) tiles[to[t] + j] = t | ((j * bm) << 8);
+    }
+    for (int i = to[128] + t; i < cap; i += 1024) tiles[i] = -1;
     for (int i = t; i < n; i += 1024) {
         const int e = ids[i];
         const int r = o[e] + atomicAdd(&f[e], 1);

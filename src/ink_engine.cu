@@ -76,8 +76,9 @@ struct PBuf {
     int32_t* tok = nullptr;
     float *cur, *prelude, *bank_out, *blocks, *in[3], *mlp_in, *msgs, *cat, *cgate, *cG, *cF, *ctrl_out[3];
     float *q, *gate, *r, *sink, *kraw, *vraw, *kdyn, *vdyn, *attn, *part, *red, *rlog, *wts, *act, *ybuf;
-    int *ids, *cnt, *off, *list, *posof;
+    int *ids, *cnt, *off, *list, *posof, *tiles;
     float* recv; unsigned* flag;     // [2][MB*D], [2][ARM_NB] written by the peer
+    float* splitk;                   // split-K partials
 };
 
 struct InkEngine::Impl {
@@ -600,14 +601,37 @@ struct InkEngine::Impl {
             b.part = dalloc<float>(RD); b.red = dalloc<float>(RD); b.rlog = dalloc<float>(MB * 128);
             b.wts = dalloc<float>(MB * TOPK); b.ids = dalloc<int>(MB * TOPK);
             b.cnt = dalloc<int>(128); b.off = dalloc<int>(128); b.list = dalloc<int>(MB * TOPK); b.posof = dalloc<int>(MB * TOPK);
+            b.tiles = dalloc<int>(MB * TOPK / 16 + 256);
             b.act = dalloc<float>(MB * TOPK * LINTER); b.ybuf = dalloc<float>(MB * TOPK * D);
             b.recv = dalloc<float>(2 * RD); b.flag = dalloc<unsigned>(2 * ARM_NB);
+            b.splitk = dalloc<float>((size_t) 224 * GM_BM * GM_BN);   // splits * tiles < 224
         }
     }
+    // small-N GEMMs (few tiles) are split along K into a scratch buffer and reduced in a fixed order
     template <int BT>
     void sgemm(Shard& s, const float* A, int lda, const void* B, int ldb, float* C, int ldc, int M, int N, int K) {
-        dim3 grid((N + GM_BN - 1) / GM_BN, (M + GM_BM - 1) / GM_BM);
-        k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, C, ldc, M, N, K);
+        const int tiles = ((N + GM_BN - 1) / GM_BN) * ((M + GM_BM - 1) / GM_BM);
+        int splits = 1;
+        while (tiles * splits < 112 && splits < 16 && tiles * splits * 2 < 224 && K % (GM_BK * splits * 2) == 0) splits *= 2;
+        dim3 grid((N + GM_BN - 1) / GM_BN, (M + GM_BM - 1) / GM_BM, splits);
+        if (splits == 1) { k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, C, ldc, M, N, K); return; }
+        PBuf& b = pb[s.dev];
+        k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, b.splitk, N, M, N, K);
+        const int n = M * N;
+        k_splitk_reduce<<<(n + 255) / 256, 256, 0, s.st>>>(b.splitk, C, n, splits, M, N, ldc);
+    }
+    // grouped GEMM: {A, lda, B, bt, C, ldc, N, K}
+    struct GJob { const float* A; int lda; const void* B; int bt; float* C; int ldc; int N; int K; };
+    void sgemm_grouped(Shard& s, std::initializer_list<GJob> jobs, int M) {
+        GGArgs a{};
+        int tiles = 0;
+        for (const GJob& j : jobs) {
+            if (a.nseg == GG_MAXSEG) throw std::runtime_error("sgemm_grouped: too many segments");
+            a.s[a.nseg++] = GSeg{j.A, j.B, j.C, j.lda, j.K, j.ldc, j.N, j.K, j.bt, tiles};
+            tiles += (j.N + GM_BN - 1) / GM_BN;
+        }
+        a.M = M;
+        k_sgemm_grouped<<<dim3(tiles, (M + GM_BM - 1) / GM_BM), 256, 0, s.st>>>(a);
     }
     void mix_m(Shard& s, const std::vector<const float*>& st, const float* q, int nq, std::vector<float*> outs,
                std::vector<const float*> nw, int M) {
@@ -662,13 +686,13 @@ struct InkEngine::Impl {
         const float* x1 = (swa && !ctrl) ? b.in[0] : b.in[1];
         const float* x2 = (swa && !ctrl) ? b.in[0] : b.in[2];
         // 3. projections
-        sgemm<0>(s, x0, D, W.wq, D, b.q, LQD, M, LQD, D);
-        sgemm<0>(s, x0, D, W.wg, D, b.gate, LQD, M, LQD, D);
-        sgemm<0>(s, x0, D, W.wr, D, b.r, LQH * DREL, M, LQH * DREL, D);
-        sgemm<1>(s, x0, D, W.sink, D, b.sink, LQH, M, LQH, D);
-        sgemm<0>(s, x1, D, W.wk, D, b.kraw, LKD, M, LKD, D);
-        sgemm<0>(s, x2, D, W.wv, D, b.vraw, LKD, M, LKD, D);
-        if (!swa) { sgemm<1>(s, x1, D, W.kdyn, D, b.kdyn, 16, M, 16, D); sgemm<1>(s, x2, D, W.vdyn, D, b.vdyn, 16, M, 16, D); }
+        if (swa) sgemm_grouped(s, {{x0, D, W.wq, 0, b.q, LQD, LQD, D}, {x0, D, W.wg, 0, b.gate, LQD, LQD, D},
+                                   {x0, D, W.wr, 0, b.r, LQH * DREL, LQH * DREL, D}, {x0, D, W.sink, 1, b.sink, LQH, LQH, D},
+                                   {x1, D, W.wk, 0, b.kraw, LKD, LKD, D}, {x2, D, W.wv, 0, b.vraw, LKD, LKD, D}}, M);
+        else sgemm_grouped(s, {{x0, D, W.wq, 0, b.q, LQD, LQD, D}, {x0, D, W.wg, 0, b.gate, LQD, LQD, D},
+                               {x0, D, W.wr, 0, b.r, LQH * DREL, LQH * DREL, D}, {x0, D, W.sink, 1, b.sink, LQH, LQH, D},
+                               {x1, D, W.wk, 0, b.kraw, LKD, LKD, D}, {x2, D, W.wv, 0, b.vraw, LKD, LKD, D},
+                               {x1, D, W.kdyn, 1, b.kdyn, 16, 16, D}, {x2, D, W.vdyn, 1, b.vdyn, 16, 16, D}}, M);
         // 4. attention
         __half* kc = kcache(s, swa, kvslot);
         __half* vc = vcache(s, swa, kvslot);
@@ -703,11 +727,17 @@ struct InkEngine::Impl {
         // 8. router, grouped experts, combine, all-reduce, post conv + residual
         sgemm<1>(s, b.mlp_in, D, W.router, D, b.rlog, 128, M, 128, D);
         k_topk_m<<<(M + 7) / 8, 256, 0, s.st>>>(b.rlog, W.rbias, b.ids, b.wts, M, c.route_scale);
-        k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof);
-        MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
-        const int mt = (M + GM_BM - 1) / GM_BM;
-        k_moe_gemm<false><<<dim3(2 * LINTER / GM_BN, mt, c.n_exp), 256, 0, s.st>>>(ma);
-        k_moe_gemm<true><<<dim3(D / GM_BN, mt, c.n_exp), 256, 0, s.st>>>(ma);
+        const int bm = M * TOPK / c.n_exp >= 16 ? 64 : 32;
+        const int tcap = M * TOPK / bm + c.n_exp;     // >= sum_e ceil(cnt_e / bm)
+        k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, bm, tcap);
+        MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
+        if (bm == 64) {
+            k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
+            k_moe_gemm<true, 64><<<dim3(D / GM_BN, tcap), 256, 0, s.st>>>(ma);
+        } else {
+            k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
+            k_moe_gemm<true, 32><<<dim3(D / GM_BN, tcap), 128, 0, s.st>>>(ma);
+        }
         k_moe_reduce<<<M, 256, 0, s.st>>>(b.ybuf, b.posof, b.wts, b.part);
         allreduce_m(g, b.part, b.red, M, seq0 + 1);
         float* mh = s.mhist + (size_t) v * 3 * D;
