@@ -1,0 +1,668 @@
+// ink_engine.cu - Inkling-2-Mini engine for 2x P100: weight slicing, state, per-token schedule.
+#include "ink_engine.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+#include <cstdlib>
+
+#include "ink_kernels.cuh"
+#include "pack.h"
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); std::abort(); } } while (0)
+
+namespace duet {
+
+using namespace k;
+constexpr int NG = 2;
+constexpr int VLOC = 100512;
+constexpr size_t SF4_STRIDE = ((size_t) 1152 * 1152 + 1152 * 144 + 2304 * 288 + 2304 * 36 + 255) & ~(size_t) 255;
+constexpr size_t MX8_STRIDE = ((size_t) 1152 * 2304 + 1152 * 72 + 2304 * 576 + 2304 * 18 + 255) & ~(size_t) 255;
+
+namespace {
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline float bf16_to_f(uint16_t u) { uint32_t v = (uint32_t) u << 16; float f; std::memcpy(&f, &v, 4); return f; }
+}
+
+struct LayerW {  // per GPU, per physical layer
+    uint16_t *wq, *wg, *wr, *wk, *wv, *wo;      // bf16 slices
+    float *sink, *kdyn, *vdyn;                   // f32 slices (dyn: global layers only)
+    float *qclip, *rclip, *relp;                 // [12][128], [12][16], [16][1024]
+    float *kconv, *vconv;                        // [512][4]
+    float *attn_norm, *qn, *kn, *vn, *mlp_norm;  // [D]
+    float *aconv, *mconv;                        // [D][4]
+    float *router, *rbias;                       // [128][D], [128]
+    float *cw[4][3];                             // controllers attn,k,v,mlp: down, gain, forget
+    uint8_t* experts; int efmt; size_t estride;  // 128 local expert halves
+    float2* eouter;                              // [128]
+};
+
+struct Shard {
+    int dev = 0;
+    cudaStream_t st = nullptr;
+    std::vector<LayerW> L;
+    uint16_t *embed = nullptr, *unembed = nullptr;
+    float *embed_norm = nullptr, *out_norm = nullptr, *out_query = nullptr;
+    std::vector<float*> attn_q;   // [n_phys-1] -> [nq][D]
+    std::vector<float*> mlp_q;    // [n_phys]
+    std::vector<float*> msg_q;    // [n_phys] -> [4][D] (core layers)
+    // state
+    __half *swa_k = nullptr, *swa_v = nullptr, *glb_k = nullptr, *glb_v = nullptr;
+    float *khist = nullptr, *vhist = nullptr, *ahist = nullptr, *mhist = nullptr;  // per visit
+    // activations
+    float *cur, *prelude, *bank_out, *blocks;   // blocks: [16][D]
+    float *in[3], *mlp_in, *msgs, *ctrl_gate, *ctrl_out[4];
+    float *q, *gate, *r, *sink, *kraw, *vraw, *kdyn, *vdyn;
+    float *pm, *pl, *po, *attn, *part, *red, *rlog, *wts, *act, *hnorm, *logits;
+    int *ids, *pos, *tok;
+    unsigned *step_base;
+    float *recv; unsigned *flag;    // written by the peer
+    float *bestv; int *besti;
+    float *mixpart;
+    int nsplit_glb = 1;
+};
+
+struct InkEngine::Impl {
+    InkConfig c;
+    EngineOpts o;
+    Pack pack;
+    Shard sh[NG];
+    int ar_idx = 0;
+    int32_t last_best = -1;
+    // CUDA graphs: one per GPU for the whole token (token/pos come from device memory)
+    bool use_graphs = true;
+    cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
+    int32_t* h_in = nullptr;     // pinned: [tok, pos]
+    float* h_best = nullptr;     // pinned: [bv0, bi0, bv1, bi1] (int bits for bi)
+
+    template <class T> T* dalloc(size_t n) { T* p; CK(cudaMalloc(&p, n * sizeof(T))); CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
+    template <class T> T* upload(const T* h, size_t n) { T* p = dalloc<T>(n); CK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice)); return p; }
+
+    std::vector<uint8_t> raw(const std::string& name) {
+        std::vector<uint8_t> v; std::string err;
+        if (!pack.read_tensor(pack.get(name), v, err)) throw std::runtime_error(err);
+        return v;
+    }
+    std::vector<float> f32(const std::string& name) {
+        const TensorInfo& t = pack.get(name);
+        std::vector<uint8_t> v = raw(name);
+        std::vector<float> out((size_t) t.numel());
+        if (t.fmt == WFmt::F32) std::memcpy(out.data(), v.data(), out.size() * 4);
+        else if (t.fmt == WFmt::BF16) for (size_t i = 0; i < out.size(); ++i) out[i] = bf16_to_f(((uint16_t*) v.data())[i]);
+        else throw std::runtime_error("f32(): unsupported format for " + name);
+        return out;
+    }
+    // rows [r0, r0+n) of a row-major [rows][cols] tensor (bf16 kept raw)
+    template <class T> std::vector<T> rows_of(const std::vector<T>& src, int64_t cols, int64_t r0, int64_t n) {
+        return std::vector<T>(src.begin() + r0 * cols, src.begin() + (r0 + n) * cols);
+    }
+    template <class T> std::vector<T> cols_of(const std::vector<T>& src, int64_t rows, int64_t cols, int64_t c0, int64_t n) {
+        std::vector<T> out((size_t) (rows * n));
+        for (int64_t r = 0; r < rows; ++r) std::memcpy(&out[r * n], &src[r * cols + c0], n * sizeof(T));
+        return out;
+    }
+    std::vector<uint16_t> bf16v(const std::string& name) {
+        const TensorInfo& t = pack.get(name);
+        if (t.fmt != WFmt::BF16) throw std::runtime_error("expected BF16: " + name);
+        std::vector<uint8_t> v = raw(name);
+        std::vector<uint16_t> o(v.size() / 2);
+        std::memcpy(o.data(), v.data(), v.size());
+        return o;
+    }
+
+    void build_config() {
+        const Json& tc = pack.manifest()["config"]["text_config"];
+        c.n_phys = (int) tc["num_hidden_layers"].i64();
+        c.D = (int) tc["hidden_size"].i64();
+        c.inter = (int) tc["intermediate_size"].i64();
+        c.n_head = (int) tc["num_attention_heads"].i64();
+        c.n_kv = (int) tc["num_key_value_heads"].i64();
+        c.hd = (int) tc["head_dim"].i64();
+        c.d_rel = (int) tc["d_rel"].i64();
+        c.rel_extent = (int) tc["rel_extent"].i64();
+        c.swa = (int) tc["sliding_window_size"].i64();
+        c.n_exp = (int) tc["n_routed_experts"].i64();
+        c.top_k = (int) tc["num_experts_per_tok"].i64();
+        c.vocab_pad = (int) tc["vocab_size"].i64();
+        c.vocab = (int) tc["unpadded_vocab_size"].i64();
+        c.eps = (float) tc["rms_norm_eps"].num();
+        c.qk_clip = (float) tc["qk_l2_clip_threshold"].num();
+        c.rel_clip = (float) tc["rel_l2_clip_threshold"].num();
+        c.log_alpha = (float) tc["log_scaling_alpha"].num();
+        c.log_floor = (int) tc["log_scaling_n_floor"].i64();
+        c.route_scale = (float) tc["route_scale"].num();
+        c.situ_beta = (float) tc["mlp_gate_softcap"].num();
+        c.situ_lb = (float) tc["mlp_up_softcap"].num();
+        c.softcap = (float) tc["final_logit_softcapping"].num();
+        c.block = (int) tc["n_layers_per_attn_res_block"].i64();
+        const Json& lc = tc["loop_config"];
+        c.core_start = (int) lc["core_start"].i64(); c.core_end = (int) lc["core_end"].i64();
+        c.passes = (int) lc["num_passes"].i64(); c.rank = (int) lc["gate_rank"].i64();
+        c.is_swa.assign(c.n_phys, 0);
+        for (const Json& j : tc["local_layer_ids"].a) c.is_swa[(size_t) j.i64()] = 1;
+        if (c.D != D || c.hd != HD || c.n_head != 2 * LQH || c.n_kv != 2 * LKV || c.inter != 2 * LINTER || c.d_rel != DREL ||
+            c.rel_extent != REL_EXT || c.top_k != TOPK || c.vocab_pad != 2 * VLOC || c.rank != 64)
+            throw std::runtime_error("model shape differs from the compiled Inkling-2-Mini kernels");
+        const int core = c.core_end - c.core_start;
+        c.n_visits = c.core_start + c.passes * core + (c.n_phys - c.core_end);
+        int ns = 0, ng = 0;
+        for (int v = 0; v < c.n_visits; ++v) {
+            int ip, p = 0;
+            if (v < c.core_start) ip = v;
+            else if (v < c.core_start + c.passes * core) { ip = c.core_start + (v - c.core_start) % core; p = (v - c.core_start) / core; }
+            else ip = c.core_end + (v - c.core_start - c.passes * core);
+            c.visit_phys.push_back(ip); c.visit_pass.push_back(p);
+            c.visit_kv.push_back(c.is_swa[ip] ? ns++ : ng++);
+        }
+        c.n_swa_visits = ns; c.n_global_visits = ng;
+    }
+
+    void load_trunk() {
+        const std::string P = "model.llm.layers.";
+        auto conv_static = [&](const std::string& lp, const char* kv, int g) {   // -> [512][4], index 0 = lag 3
+            std::vector<float> o((size_t) LKD * 4);
+            if (pack.find(lp + ".attn." + kv + "_sconv.static_w")) {
+                const std::vector<float> w = f32(lp + ".attn." + kv + "_sconv.static_w");  // [4][1024] lag 0..3
+                for (int ch = 0; ch < LKD; ++ch)
+                    for (int lag = 0; lag < 4; ++lag) o[ch * 4 + (3 - lag)] = w[(size_t) lag * 1024 + LKD * g + ch];
+            } else {
+                const std::vector<float> w = f32(lp + ".attn." + kv + "_sconv.weight");    // [1024][1][4]
+                std::memcpy(o.data(), w.data() + (size_t) LKD * g * 4, o.size() * 4);
+            }
+            return o;
+        };
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); sh[g].L.resize(c.n_phys); }
+        for (int il = 0; il < c.n_phys; ++il) {
+            const std::string lp = P + std::to_string(il);
+            const bool swa = c.is_swa[il];
+            const auto wq = bf16v(lp + ".attn.wq_du.weight"), wg = bf16v(lp + ".attn.gate_attn.weight"),
+                       wr = bf16v(lp + ".attn.wr_du.weight"), wk = bf16v(lp + ".attn.wk_dv.weight"),
+                       wv = bf16v(lp + ".attn.wv_dv.weight"), wo = bf16v(lp + ".attn.wo_ud.weight");
+            const auto sink = f32(lp + ".attn.attn_sink_proj.weight"), qcl = f32(lp + ".attn.q_l2_clip.scale"),
+                       rcl = f32(lp + ".attn.rel_l2_clip.scale"), relp = f32(lp + ".attn.rel_logits_proj.proj");
+            std::vector<float> kd, vd;
+            if (!swa) { kd = f32(lp + ".attn.k_sconv.weight_proj"); vd = f32(lp + ".attn.v_sconv.weight_proj"); }
+            const auto aconv = f32(lp + ".attn_sconv.weight"), mconv = f32(lp + ".mlp_sconv.weight");
+            const auto router = f32(lp + ".mlp.gate.weight"), rbias = f32(lp + ".mlp.gate.bias");
+            const auto mnorm = f32(lp + ".mlp_norm.weight");
+            std::vector<float> an, qn, kn, vn;
+            if (swa) an = f32(lp + ".attn_norm.weight");
+            else { qn = f32(lp + ".q_input_norm.weight"); kn = f32(lp + ".k_input_norm.weight"); vn = f32(lp + ".v_input_norm.weight"); }
+            const bool core = il >= c.core_start && il < c.core_end;
+            std::vector<float> cw[4][3];
+            if (core) {
+                const char* nm[4] = {"attn", "k", "v", "mlp"};
+                for (int j = 0; j < 4; ++j) {
+                    const std::string cp = lp + ".controllers." + nm[j];
+                    cw[j][0] = f32(cp + ".down_weight"); cw[j][1] = f32(cp + ".gain_weight"); cw[j][2] = f32(cp + ".forget_weight");
+                }
+            }
+            for (int g = 0; g < NG; ++g) {
+                CK(cudaSetDevice(sh[g].dev));
+                LayerW& W = sh[g].L[il];
+                W.wq = upload(rows_of(wq, D, (int64_t) LQD * g, LQD).data(), (size_t) LQD * D);
+                W.wg = upload(rows_of(wg, D, (int64_t) LQD * g, LQD).data(), (size_t) LQD * D);
+                W.wr = upload(rows_of(wr, D, (int64_t) LQH * DREL * g, LQH * DREL).data(), (size_t) LQH * DREL * D);
+                W.wk = upload(rows_of(wk, D, (int64_t) LKD * g, LKD).data(), (size_t) LKD * D);
+                W.wv = upload(rows_of(wv, D, (int64_t) LKD * g, LKD).data(), (size_t) LKD * D);
+                W.wo = upload(cols_of(wo, D, 2 * LQD, (int64_t) LQD * g, LQD).data(), (size_t) D * LQD);
+                W.sink = upload(rows_of(sink, D, LQH * g, LQH).data(), (size_t) LQH * D);
+                W.qclip = upload(qcl.data() + (size_t) LQD * g, LQD);
+                W.rclip = upload(rcl.data() + (size_t) LQH * DREL * g, LQH * DREL);
+                W.relp = upload(relp.data(), relp.size());
+                W.kdyn = swa ? nullptr : upload(rows_of(kd, D, LKV * 4 * g, LKV * 4).data(), (size_t) LKV * 4 * D);
+                W.vdyn = swa ? nullptr : upload(rows_of(vd, D, LKV * 4 * g, LKV * 4).data(), (size_t) LKV * 4 * D);
+                W.kconv = upload(conv_static(lp, "k", g).data(), (size_t) LKD * 4);
+                W.vconv = upload(conv_static(lp, "v", g).data(), (size_t) LKD * 4);
+                W.aconv = upload(aconv.data(), aconv.size());
+                W.mconv = upload(mconv.data(), mconv.size());
+                W.router = upload(router.data(), router.size());
+                W.rbias = upload(rbias.data(), rbias.size());
+                W.mlp_norm = upload(mnorm.data(), mnorm.size());
+                W.attn_norm = swa ? upload(an.data(), an.size()) : nullptr;
+                W.qn = swa ? nullptr : upload(qn.data(), qn.size());
+                W.kn = swa ? nullptr : upload(kn.data(), kn.size());
+                W.vn = swa ? nullptr : upload(vn.data(), vn.size());
+                for (int j = 0; j < 4; ++j) for (int m = 0; m < 3; ++m) W.cw[j][m] = core ? upload(cw[j][m].data(), cw[j][m].size()) : nullptr;
+            }
+        }
+        // globals
+        const auto emb = bf16v("model.llm.embed.weight");
+        const auto une = bf16v("model.llm.unembed.weight");
+        const auto en = f32("model.llm.embed_norm.weight"), on = f32("model.llm.norm.weight"), oq = f32("model.llm.attn_res.output_query");
+        const auto cpq = f32("model.llm.middle_cycle_cross_pass_queries"), cpkv = f32("model.llm.middle_cycle_cross_pass_kv_queries");
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(sh[g].dev));
+            Shard& s = sh[g];
+            s.embed = upload(emb.data(), emb.size());
+            s.unembed = upload(une.data() + (size_t) VLOC * g * D, (size_t) VLOC * D);
+            s.embed_norm = upload(en.data(), en.size());
+            s.out_norm = upload(on.data(), on.size());
+            s.out_query = upload(oq.data(), oq.size());
+            s.attn_q.assign(c.n_phys, nullptr); s.mlp_q.assign(c.n_phys, nullptr); s.msg_q.assign(c.n_phys, nullptr);
+            for (int il = 0; il < c.n_phys; ++il) {
+                if (il > 0) { const auto q = f32("model.llm.attn_res.attn_queries." + std::to_string(il - 1)); s.attn_q[il] = upload(q.data(), q.size()); }
+                const auto mq = f32("model.llm.attn_res.mlp_queries." + std::to_string(il));
+                s.mlp_q[il] = upload(mq.data(), mq.size());
+                if (il >= c.core_start && il < c.core_end) {
+                    const int i = il - c.core_start;
+                    std::vector<float> m(4 * (size_t) D);
+                    std::memcpy(&m[0 * D], &cpq[(size_t) (2 * i + 0) * D], D * 4);
+                    std::memcpy(&m[1 * D], &cpkv[(size_t) (2 * i + 0) * D], D * 4);
+                    std::memcpy(&m[2 * D], &cpkv[(size_t) (2 * i + 1) * D], D * 4);
+                    std::memcpy(&m[3 * D], &cpq[(size_t) (2 * i + 1) * D], D * 4);
+                    s.msg_q[il] = upload(m.data(), m.size());
+                }
+            }
+        }
+    }
+
+    void load_experts() {
+        const auto& ex = pack.experts();
+        std::string err;
+        double t0 = now_s(); size_t bytes = 0;
+        std::vector<uint8_t> body, half[NG];
+        for (int il = 0; il < c.n_phys; ++il) {
+            const int code = ex[(size_t) il * c.n_exp].gu_code;
+            const int fmt = code == 15 ? 0 : code == 16 ? 1 : -1;
+            if (fmt < 0) throw std::runtime_error("unsupported expert codec " + std::to_string(code));
+            const size_t stride = fmt == 0 ? SF4_STRIDE : MX8_STRIDE;
+            std::vector<uint8_t> pack_g[NG];
+            std::vector<float2> outer(c.n_exp);
+            for (int g = 0; g < NG; ++g) pack_g[g].assign(stride * c.n_exp, 0);
+            for (int e = 0; e < c.n_exp; ++e) {
+                const ExpertEntry& E = ex[(size_t) il * c.n_exp + e];
+                if (E.gu_code != code || E.dn_code != code) throw std::runtime_error("mixed expert codecs in a layer");
+                body.resize(E.body_bytes);
+                if (!pack.read(E.body_off, body.data(), body.size(), err)) throw std::runtime_error(err);
+                bytes += body.size();
+                for (int g = 0; g < NG; ++g) {
+                    uint8_t* dst = pack_g[g].data() + stride * e;
+                    if (fmt == 0) {
+                        float hdr[4]; std::memcpy(hdr, body.data(), 16);
+                        outer[e] = make_float2(hdr[0] / hdr[1], hdr[2] / hdr[3]);
+                        const uint8_t* gp = body.data() + 16;
+                        const uint8_t* gs = gp + (size_t) 2304 * 1152;
+                        std::memcpy(dst, gp + (size_t) 1152 * g * 1152, (size_t) 1152 * 1152);
+                        std::memcpy(dst + 1152 * 1152, gs + (size_t) 1152 * g * 144, (size_t) 1152 * 144);
+                        const uint8_t* dp = body.data() + E.dn_off;
+                        const uint8_t* ds = dp + (size_t) 2304 * 576;
+                        uint8_t* odp = dst + 1152 * 1152 + 1152 * 144;
+                        uint8_t* ods = odp + 2304 * 288;
+                        for (int r = 0; r < 2304; ++r) {
+                            std::memcpy(odp + (size_t) r * 288, dp + (size_t) r * 576 + 288 * g, 288);
+                            std::memcpy(ods + (size_t) r * 36, ds + (size_t) r * 72 + 36 * g, 36);
+                        }
+                    } else {
+                        outer[e] = make_float2(1.f, 1.f);
+                        const uint8_t* gw = body.data();
+                        const uint8_t* gs = gw + (size_t) 2304 * 2304;
+                        std::memcpy(dst, gw + (size_t) 1152 * g * 2304, (size_t) 1152 * 2304);
+                        std::memcpy(dst + 1152 * 2304, gs + (size_t) 1152 * g * 72, (size_t) 1152 * 72);
+                        const uint8_t* dw = body.data() + E.dn_off;
+                        const uint8_t* ds = dw + (size_t) 2304 * 1152;
+                        uint8_t* odw = dst + 1152 * 2304 + 1152 * 72;
+                        uint8_t* ods = odw + 2304 * 576;
+                        for (int r = 0; r < 2304; ++r) {
+                            std::memcpy(odw + (size_t) r * 576, dw + (size_t) r * 1152 + 576 * g, 576);
+                            std::memcpy(ods + (size_t) r * 18, ds + (size_t) r * 36 + 18 * g, 18);
+                        }
+                    }
+                }
+            }
+            for (int g = 0; g < NG; ++g) {
+                CK(cudaSetDevice(sh[g].dev));
+                LayerW& W = sh[g].L[il];
+                W.efmt = fmt; W.estride = stride;
+                W.experts = upload(pack_g[g].data(), pack_g[g].size());
+                W.eouter = upload(outer.data(), outer.size());
+            }
+            if (o.verbose) std::fprintf(stderr, "\r[duet] experts: layer %d/%d (%.1f GB, %.0f MB/s)   ", il + 1, c.n_phys,
+                                        bytes / 1e9, bytes / 1e6 / (now_s() - t0));
+        }
+        if (o.verbose) std::fprintf(stderr, "\n");
+    }
+
+    void alloc_state() {
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(sh[g].dev));
+            Shard& s = sh[g];
+            s.swa_k = dalloc<__half>((size_t) c.n_swa_visits * c.swa * LKD);
+            s.swa_v = dalloc<__half>((size_t) c.n_swa_visits * c.swa * LKD);
+            s.glb_k = dalloc<__half>((size_t) c.n_global_visits * o.max_ctx * LKD);
+            s.glb_v = dalloc<__half>((size_t) c.n_global_visits * o.max_ctx * LKD);
+            s.khist = dalloc<float>((size_t) c.n_visits * 3 * LKD);
+            s.vhist = dalloc<float>((size_t) c.n_visits * 3 * LKD);
+            s.ahist = dalloc<float>((size_t) c.n_visits * 3 * D);
+            s.mhist = dalloc<float>((size_t) c.n_visits * 3 * D);
+            s.cur = dalloc<float>(D); s.prelude = dalloc<float>(D); s.bank_out = dalloc<float>(D);
+            s.blocks = dalloc<float>((size_t) 16 * D);
+            for (auto& p : s.in) p = dalloc<float>(D);
+            s.mlp_in = dalloc<float>(D); s.msgs = dalloc<float>(4 * (size_t) D); s.ctrl_gate = dalloc<float>(4 * 64);
+            for (auto& p : s.ctrl_out) p = dalloc<float>(D);
+            s.q = dalloc<float>(LQD); s.gate = dalloc<float>(LQD); s.r = dalloc<float>(LQH * DREL); s.sink = dalloc<float>(LQH);
+            s.kraw = dalloc<float>(LKD); s.vraw = dalloc<float>(LKD); s.kdyn = dalloc<float>(16); s.vdyn = dalloc<float>(16);
+            s.nsplit_glb = std::max(1, (o.max_ctx + 1023) / 1024);
+            const int ns = std::max(s.nsplit_glb, 4);
+            s.pm = dalloc<float>((size_t) LQH * ns); s.pl = dalloc<float>((size_t) LQH * ns); s.po = dalloc<float>((size_t) LQH * ns * HD);
+            s.attn = dalloc<float>(LQD); s.part = dalloc<float>(D); s.red = dalloc<float>(D);
+            s.rlog = dalloc<float>(128); s.wts = dalloc<float>(TOPK); s.ids = dalloc<int>(TOPK); s.act = dalloc<float>(TOPK * LINTER);
+            s.hnorm = dalloc<float>(D); s.logits = dalloc<float>(VLOC);
+            s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.step_base = dalloc<unsigned>(1);
+            s.recv = dalloc<float>(2 * (size_t) D); s.flag = dalloc<unsigned>(2);
+            s.bestv = dalloc<float>(1); s.besti = dalloc<int>(1);
+            s.mixpart = dalloc<float>((size_t) MIX_NB * MIX_NV);
+        }
+    }
+
+    // ---------------------------------------------------------------- launch helpers (on shard s's stream)
+    void gemv(Shard& s, std::initializer_list<GemvSeg> segs, float softcap = 0.f) {
+        GemvArgs a{}; int blk = 0;
+        for (const GemvSeg& g : segs) { a.s[a.nseg] = g; a.s[a.nseg].blk0 = blk; blk += (g.rows + GEMV_WARPS - 1) / GEMV_WARPS; ++a.nseg; }
+        a.softcap = softcap;
+        k_gemv<<<blk, GEMV_WARPS * 32, 0, s.st>>>(a);
+    }
+    void allreduce(int g, const float* local, float* out) {
+        Shard& s = sh[g]; Shard& p = sh[1 - g];
+        ArArgs a{local, out, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, D};
+        k_allreduce<<<1, 1024, 0, s.st>>>(a);
+        ++ar_idx;
+    }
+    void mix(Shard& s, const std::vector<const float*>& states, const float* q, int nq, std::vector<float*> outs) {
+        MixArgs a{};
+        if ((int) states.size() > MIX_MAXS) throw std::runtime_error("mix: too many states");
+        for (size_t i = 0; i < states.size(); ++i) a.s[i] = states[i];
+        a.ns = (int) states.size(); a.q = q; a.nq = nq; a.eps = c.eps;
+        for (int i = 0; i < nq; ++i) a.out[i] = outs[i];
+        a.part = s.mixpart;
+        k_mix_a<<<MIX_NB, 256, 0, s.st>>>(a);
+        k_mix_b<<<MIX_NB, 256, 0, s.st>>>(a);
+    }
+
+    // ---------------------------------------------------------------- one visit on GPU g
+    struct Plan {  // host-side depth bookkeeping (identical on both GPUs)
+        std::vector<int> blocks, prelude_blocks, bank;
+        int next_slot = 0;
+    };
+
+    void visit(int g, int v, Plan& pl, bool first_of_token) {
+        Shard& s = sh[g];
+        const int ip = c.visit_phys[v], pass = c.visit_pass[v], kvslot = c.visit_kv[v];
+        const LayerW& W = s.L[ip];
+        const bool swa = c.is_swa[ip];
+        (void) first_of_token;
+        auto blk = [&](int i) -> const float* { return s.blocks + (size_t) i * D; };
+        std::vector<const float*> st;
+        for (int b : pl.blocks) st.push_back(blk(b));
+        st.push_back(s.cur);
+        // 1. depth mix -> in0..2
+        if (ip > 0) {
+            if (swa) mix(s, st, s.attn_q[ip], 1, {s.in[0]});
+            else mix(s, st, s.attn_q[ip], 3, {s.in[0], s.in[1], s.in[2]});
+        } else {
+            for (int j = 0; j < 3; ++j) CK(cudaMemcpyAsync(s.in[j], s.cur, D * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        if (swa && ip > 0) {
+            CK(cudaMemcpyAsync(s.in[1], s.in[0], D * 4, cudaMemcpyDeviceToDevice, s.st));
+            CK(cudaMemcpyAsync(s.in[2], s.in[0], D * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        // 2. loop controllers (passes > 0): messages from the previous pass
+        const bool ctrl = pass > 0;
+        if (ctrl) {
+            std::vector<const float*> bs;
+            for (int b : pl.bank) bs.push_back(blk(b));
+            bs.push_back(s.bank_out);
+            mix(s, bs, s.msg_q[ip], 4, {s.msgs, s.msgs + D, s.msgs + 2 * D, s.msgs + 3 * D});
+            CtrlArgs a{};
+            for (int j = 0; j < 3; ++j) {
+                a.cur[j] = s.in[j]; a.msg[j] = s.msgs + (size_t) j * D;
+                a.wd[j] = W.cw[j][0]; a.wg[j] = W.cw[j][1]; a.wf[j] = W.cw[j][2];
+                a.gate[j] = s.ctrl_gate + j * 64; a.out[j] = s.ctrl_out[j];
+            }
+            a.eps = c.eps;
+            k_ctrl_down<<<dim3(64, 3), 256, 0, s.st>>>(a);
+            k_ctrl_out<<<dim3(D / 8, 3), 256, 0, s.st>>>(a);
+            for (int j = 0; j < 3; ++j) CK(cudaMemcpyAsync(s.in[j], s.ctrl_out[j], D * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        // 3. input norms
+        {
+            NormArgs n{};
+            n.eps = c.eps;
+            if (swa) {
+                if (ctrl) { n.n = 3; for (int j = 0; j < 3; ++j) { n.x[j] = s.in[j]; n.w[j] = W.attn_norm; n.y[j] = s.in[j]; } }
+                else { n.n = 1; n.x[0] = s.in[0]; n.w[0] = W.attn_norm; n.y[0] = s.in[0]; }
+            } else {
+                n.n = 3;
+                const float* ws[3] = {W.qn, W.kn, W.vn};
+                for (int j = 0; j < 3; ++j) { n.x[j] = s.in[j]; n.w[j] = ws[j]; n.y[j] = s.in[j]; }
+            }
+            k_rmsnorm3<<<n.n, 256, 0, s.st>>>(n);
+        }
+        const float* x0 = s.in[0];
+        const float* x1 = (swa && !ctrl) ? s.in[0] : s.in[1];
+        const float* x2 = (swa && !ctrl) ? s.in[0] : s.in[2];
+        // 4. projections (local heads)
+        if (swa) {
+            gemv(s, {{W.wq, x0, s.q, LQD, D, 0}, {W.wg, x0, s.gate, LQD, D, 0}, {W.wr, x0, s.r, LQH * DREL, D, 0},
+                     {W.sink, x0, s.sink, LQH, D, 1}, {W.wk, x1, s.kraw, LKD, D, 0}, {W.wv, x2, s.vraw, LKD, D, 0}});
+        } else {
+            gemv(s, {{W.wq, x0, s.q, LQD, D, 0}, {W.wg, x0, s.gate, LQD, D, 0}, {W.wr, x0, s.r, LQH * DREL, D, 0},
+                     {W.sink, x0, s.sink, LQH, D, 1}, {W.wk, x1, s.kraw, LKD, D, 0}, {W.wv, x2, s.vraw, LKD, D, 0},
+                     {W.kdyn, x1, s.kdyn, 16, D, 1}, {W.vdyn, x2, s.vdyn, 16, D, 1}});
+        }
+        // 5. conv / clip / KV store, attention, merge
+        __half* kc = swa ? s.swa_k + (size_t) kvslot * c.swa * LKD : s.glb_k + (size_t) kvslot * o.max_ctx * LKD;
+        __half* vc = swa ? s.swa_v + (size_t) kvslot * c.swa * LKD : s.glb_v + (size_t) kvslot * o.max_ctx * LKD;
+        PrepArgs pa{s.q, s.r, s.kraw, s.vraw, swa ? nullptr : s.kdyn, swa ? nullptr : s.vdyn, W.qclip, W.rclip, W.kconv, W.vconv,
+                    s.khist + (size_t) v * 3 * LKD, s.vhist + (size_t) v * 3 * LKD, kc, vc, s.pos, swa ? c.swa : o.max_ctx, swa ? 0 : 1,
+                    c.qk_clip, c.rel_clip, c.log_alpha, c.eps, c.log_floor};
+        k_attn_prep<<<LQH + LKV, 128, 0, s.st>>>(pa);
+        const int nsplit = swa ? 4 : s.nsplit_glb;
+        AttnArgs aa{s.q, s.r, W.relp, kc, vc, s.pos, swa ? c.swa : o.max_ctx, swa ? 0 : 1, nsplit, s.pm, s.pl, s.po};
+        k_attn_decode<<<dim3(LKV, nsplit), ATT_T, 0, s.st>>>(aa);
+        k_attn_merge<<<LQH, HD, 0, s.st>>>(s.pm, s.pl, s.po, s.sink, s.gate, s.attn, nsplit);
+        // 6. output projection (partial over local heads) + all-reduce + post conv + residual / block rule
+        gemv(s, {{W.wo, s.attn, s.part, D, LQD, 0}});
+        allreduce(g, s.part, s.red);
+        const bool boundary = ip % c.block == 0;
+        int slot = -1;
+        if (boundary) slot = pl.next_slot;  // same on both GPUs (committed after GPU 1)
+        k_sconv_res<<<D / 256, 256, 0, s.st>>>(s.red, s.ahist + (size_t) v * 3 * D, W.aconv, s.cur,
+                                                boundary ? s.blocks + (size_t) slot * D : nullptr, boundary ? 1 : 0);
+        // 7. MLP input: depth mix (+ controller) + norm
+        std::vector<const float*> st2;
+        std::vector<int> blocks_now = pl.blocks;
+        if (boundary) blocks_now.push_back(slot);
+        for (int b : blocks_now) st2.push_back(blk(b));
+        st2.push_back(s.cur);
+        mix(s, st2, s.mlp_q[ip], 1, {s.mlp_in});
+        if (ctrl) {
+            CtrlArgs a{};
+            a.cur[0] = s.mlp_in; a.msg[0] = s.msgs + 3 * (size_t) D;
+            a.wd[0] = W.cw[3][0]; a.wg[0] = W.cw[3][1]; a.wf[0] = W.cw[3][2];
+            a.gate[0] = s.ctrl_gate + 3 * 64; a.out[0] = s.ctrl_out[3];
+            a.eps = c.eps;
+            k_ctrl_down<<<dim3(64, 1), 256, 0, s.st>>>(a);
+            k_ctrl_out<<<dim3(D / 8, 1), 256, 0, s.st>>>(a);
+            CK(cudaMemcpyAsync(s.mlp_in, s.ctrl_out[3], D * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        {
+            NormArgs n{}; n.n = 1; n.eps = c.eps; n.x[0] = s.mlp_in; n.w[0] = W.mlp_norm; n.y[0] = s.mlp_in;
+            k_rmsnorm3<<<1, 256, 0, s.st>>>(n);
+        }
+        // 8. router + experts (local half of n_ff) + all-reduce + post conv + residual
+        gemv(s, {{W.router, s.mlp_in, s.rlog, c.n_exp, D, 1}});
+        k_topk<<<1, 32, 0, s.st>>>(s.rlog, W.rbias, s.ids, s.wts, c.n_exp, c.route_scale);
+        ExpArgs ea{W.experts, W.estride, W.efmt, W.eouter, s.ids, s.wts, s.mlp_in, s.act, s.part, c.situ_beta, c.situ_lb};
+        k_exp_gu<<<TOPK * LINTER / 8, 256, 0, s.st>>>(ea);
+        k_exp_dn<<<D / 8, 256, 0, s.st>>>(ea);
+        allreduce(g, s.part, s.red);
+        k_sconv_res<<<D / 256, 256, 0, s.st>>>(s.red, s.mhist + (size_t) v * 3 * D, W.mconv, s.cur, nullptr, 0);
+    }
+
+    // the whole token on both GPUs (graph body); token and position are read from s.tok / s.pos
+    bool enqueue_token(std::string& err) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            k_step_begin<<<1, 32, 0, s.st>>>(s.step_base);
+            k_embed_norm<<<1, 256, 0, s.st>>>(s.embed, s.tok, s.embed_norm, s.cur, c.eps);
+        }
+        Plan pl;
+        ar_idx = 0;
+        const int core = c.core_end - c.core_start;
+        for (int v = 0; v < c.n_visits; ++v) {
+            const int ip = c.visit_phys[v], pass = c.visit_pass[v];
+            // pass transitions (host bookkeeping + device copies), identical on both GPUs
+            if (v == c.core_start) {
+                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaMemcpyAsync(sh[g].prelude, sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                pl.prelude_blocks = pl.blocks;
+            }
+            if (ip == c.core_start && pass > 0) {
+                pl.bank.assign(pl.blocks.begin() + pl.prelude_blocks.size() + 1, pl.blocks.end());
+                for (int g = 0; g < NG; ++g) {
+                    CK(cudaSetDevice(sh[g].dev));
+                    CK(cudaMemcpyAsync(sh[g].bank_out, sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st));
+                    CK(cudaMemcpyAsync(sh[g].cur, sh[g].prelude, D * 4, cudaMemcpyDeviceToDevice, sh[g].st));
+                }
+                pl.blocks = pl.prelude_blocks;
+            }
+            (void) core;
+            const int ar0 = ar_idx;
+            for (int g = 0; g < NG; ++g) {
+                CK(cudaSetDevice(sh[g].dev));
+                ar_idx = ar0;
+                visit(g, v, pl, v == 0);
+            }
+            if (ip % c.block == 0) { pl.blocks.push_back(pl.next_slot++); if (pl.next_slot > 16) { err = "block slots"; return false; } }
+            ar_idx = ar0 + 2;
+        }
+        // output head
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            std::vector<const float*> st;
+            for (int b : pl.blocks) st.push_back(s.blocks + (size_t) b * D);
+            st.push_back(s.cur);
+            mix(s, st, s.out_query, 1, {s.hnorm});
+            NormArgs n{}; n.n = 1; n.eps = c.eps; n.x[0] = s.hnorm; n.w[0] = s.out_norm; n.y[0] = s.hnorm;
+            k_rmsnorm3<<<1, 256, 0, s.st>>>(n);
+            gemv(s, {{s.unembed, s.hnorm, s.logits, VLOC, D, 0}}, c.softcap);
+            const int nvalid = std::min(VLOC, c.vocab - VLOC * g);
+            k_argmax<<<1, 1024, 0, s.st>>>(s.logits, nvalid, VLOC * g, s.bestv, s.besti);
+        }
+        return true;
+    }
+
+    bool decode(int32_t token, int pos, float* logits, std::string& err) {
+        if (pos >= o.max_ctx) { err = "position beyond max_ctx"; return false; }
+        h_in[0] = token; h_in[1] = pos;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            CK(cudaMemcpyAsync(s.tok, &h_in[0], 4, cudaMemcpyHostToDevice, s.st));
+            CK(cudaMemcpyAsync(s.pos, &h_in[1], 4, cudaMemcpyHostToDevice, s.st));
+        }
+        if (!use_graphs) {
+            if (!enqueue_token(err)) return false;
+        } else {
+            if (!gexec[0]) {
+                // capture both GPUs' streams at once (their all-reduces wait on each other)
+                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamBeginCapture(sh[g].st, cudaStreamCaptureModeRelaxed)); }
+                if (!enqueue_token(err)) return false;
+                for (int g = 0; g < NG; ++g) {
+                    CK(cudaSetDevice(sh[g].dev));
+                    cudaGraph_t gr;
+                    CK(cudaStreamEndCapture(sh[g].st, &gr));
+                    CK(cudaGraphInstantiate(&gexec[g], gr, 0));
+                    CK(cudaGraphDestroy(gr));
+                }
+            }
+            for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaGraphLaunch(gexec[g], sh[g].st)); }
+        }
+        float bv[NG]; int bi[NG];
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(sh[g].dev));
+            if (logits) {
+                const int nvalid = std::min(VLOC, c.vocab - VLOC * g);
+                CK(cudaMemcpyAsync(logits + (size_t) VLOC * g, sh[g].logits, (size_t) nvalid * 4, cudaMemcpyDeviceToHost, sh[g].st));
+            }
+            CK(cudaMemcpyAsync(&h_best[2 * g], sh[g].bestv, 4, cudaMemcpyDeviceToHost, sh[g].st));
+            CK(cudaMemcpyAsync(&h_best[2 * g + 1], sh[g].besti, 4, cudaMemcpyDeviceToHost, sh[g].st));
+        }
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+        for (int g = 0; g < NG; ++g) { bv[g] = h_best[2 * g]; std::memcpy(&bi[g], &h_best[2 * g + 1], 4); }
+        last_best = (bv[1] > bv[0]) ? bi[1] : bi[0];
+        return true;
+    }
+};
+
+InkEngine::InkEngine() : p_(new Impl) {}
+InkEngine::~InkEngine() = default;
+const InkConfig& InkEngine::config() const { return p_->c; }
+int32_t InkEngine::last_argmax() { return p_->last_best; }
+
+void InkEngine::reset() {
+    Impl& I = *p_;
+    for (int g = 0; g < NG; ++g) {
+        Shard& s = I.sh[g];
+        CK(cudaSetDevice(s.dev));
+        CK(cudaMemsetAsync(s.khist, 0, (size_t) I.c.n_visits * 3 * LKD * 4, s.st));
+        CK(cudaMemsetAsync(s.vhist, 0, (size_t) I.c.n_visits * 3 * LKD * 4, s.st));
+        CK(cudaMemsetAsync(s.ahist, 0, (size_t) I.c.n_visits * 3 * D * 4, s.st));
+        CK(cudaMemsetAsync(s.mhist, 0, (size_t) I.c.n_visits * 3 * D * 4, s.st));
+        CK(cudaStreamSynchronize(s.st));
+    }
+}
+
+bool InkEngine::decode(int32_t token, int pos, float* logits, std::string& err) { return p_->decode(token, pos, logits, err); }
+
+bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::string& err) {
+    Impl& I = *p_;
+    I.o = opts;
+    if (!I.pack.open(path, err)) return false;
+    try {
+        I.build_config();
+        int ndev = 0;
+        CK(cudaGetDeviceCount(&ndev));
+        if (ndev < 2) { err = "duet needs 2 GPUs"; return false; }
+        for (int g = 0; g < NG; ++g) {
+            I.sh[g].dev = g;
+            CK(cudaSetDevice(g));
+            CK(cudaStreamCreateWithFlags(&I.sh[g].st, cudaStreamNonBlocking));
+            int can = 0;
+            CK(cudaDeviceCanAccessPeer(&can, g, 1 - g));
+            if (!can) { err = "GPUs cannot access each other (P2P)"; return false; }
+            const cudaError_t pe = cudaDeviceEnablePeerAccess(1 - g, 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) CK(pe);
+            (void) cudaGetLastError();
+        }
+        const double t0 = now_s();
+        I.load_trunk();
+        if (opts.verbose) std::fprintf(stderr, "[duet] trunk loaded (%.1f s)\n", now_s() - t0);
+        I.load_experts();
+        I.alloc_state();
+        CK(cudaMallocHost(&I.h_in, 2 * sizeof(int32_t)));
+        CK(cudaMallocHost(&I.h_best, 4 * sizeof(float)));
+        if (const char* e = std::getenv("DUET_GRAPHS")) I.use_graphs = std::atoi(e) != 0;
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(g));
+            size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
+            if (opts.verbose) std::fprintf(stderr, "[duet] GPU%d: %.2f GiB used, %.2f GiB free\n", g, (tot - fr) / 1073741824.0, fr / 1073741824.0);
+        }
+        if (opts.verbose) std::fprintf(stderr, "[duet] loaded in %.1f s\n", now_s() - t0);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace duet

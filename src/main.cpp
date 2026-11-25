@@ -1,0 +1,138 @@
+// duet CLI: acc (KLD vs reference logits), gen (greedy stream), bench (decode speed)
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ink_engine.h"
+
+using namespace duet;
+
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+static std::vector<int32_t> read_ids(const std::string& p) {
+    std::vector<int32_t> v;
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) { std::fprintf(stderr, "cannot open %s\n", p.c_str()); std::exit(1); }
+    int32_t t;
+    while (std::fread(&t, 4, 1, f) == 1) v.push_back(t);
+    std::fclose(f);
+    return v;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr,
+            "usage: duet <acc|gen|bench> --pack PATH [--ids IDS] [--ref REF] [--prompt N] [--gen N] [--ctx N] [--out FILE]\n");
+        return 2;
+    }
+    const std::string mode = argv[1];
+    std::string pack, ids_path, ref_path, out_path;
+    int prompt = 512, gen = 128, ctx = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
+        if (a == "--pack") pack = next();
+        else if (a == "--ids") ids_path = next();
+        else if (a == "--ref") ref_path = next();
+        else if (a == "--out") out_path = next();
+        else if (a == "--prompt") prompt = std::atoi(next().c_str());
+        else if (a == "--gen") gen = std::atoi(next().c_str());
+        else if (a == "--ctx") ctx = std::atoi(next().c_str());
+        else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
+    }
+
+    // reference header decides the positions for acc
+    int P = prompt, E = gen, Vref = 0;
+    FILE* rf = nullptr;
+    if (mode == "acc") {
+        rf = std::fopen(ref_path.c_str(), "rb");
+        int32_t hdr[3];
+        if (!rf || std::fread(hdr, 4, 3, rf) != 3) { std::fprintf(stderr, "bad ref %s\n", ref_path.c_str()); return 1; }
+        P = hdr[0]; E = hdr[1]; Vref = hdr[2];
+    }
+    EngineOpts o;
+    o.max_ctx = ctx > 0 ? ctx : ((P + E + 1023) / 1024 + 1) * 1024;
+    InkEngine eng;
+    std::string err;
+    if (!eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+    const int V = eng.config().vocab;
+    std::vector<int32_t> ids;
+    if (!ids_path.empty()) ids = read_ids(ids_path);
+
+    if (mode == "acc") {
+        if (Vref != V) { std::fprintf(stderr, "vocab mismatch %d vs %d\n", Vref, V); return 1; }
+        std::vector<float> lg((size_t) V), rl((size_t) V);
+        double kld_sum = 0, kld_max = 0, nll_ref = 0, nll_got = 0;
+        int top1 = 0, n = 0, nonfinite = 0;
+        std::vector<double> klds;
+        const double t0 = now_s();
+        for (int t = 0; t < P + E; ++t) {
+            const bool want = t >= P;
+            if (!eng.decode(ids[t], t, want ? lg.data() : nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            if (!want) continue;
+            if (std::fread(rl.data(), 4, V, rf) != (size_t) V) { std::fprintf(stderr, "short ref\n"); return 1; }
+            if (t + 1 >= P + E) break;  // the last row predicts a token outside the window
+            bool ok = true;
+            for (int v = 0; v < V; ++v) if (!std::isfinite(lg[v])) { ok = false; break; }
+            if (!ok) { ++nonfinite; continue; }
+            const int bp = (int) (std::max_element(rl.begin(), rl.end()) - rl.begin());
+            const int bq = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            top1 += bp == bq;
+            double zp = 0, zq = 0;
+            for (int v = 0; v < V; ++v) { zp += std::exp((double) rl[v] - rl[bp]); zq += std::exp((double) lg[v] - lg[bq]); }
+            const double lzp = rl[bp] + std::log(zp), lzq = lg[bq] + std::log(zq);
+            double k = 0;
+            for (int v = 0; v < V; ++v) { const double lp = rl[v] - lzp, lq = lg[v] - lzq; k += std::exp(lp) * (lp - lq); }
+            kld_sum += k; kld_max = std::max(kld_max, k); klds.push_back(k);
+            nll_ref += -(rl[ids[t + 1]] - lzp); nll_got += -(lg[ids[t + 1]] - lzq);
+            ++n;
+        }
+        std::sort(klds.begin(), klds.end());
+        const double p99 = klds.empty() ? 0 : klds[(size_t) (0.99 * (klds.size() - 1))];
+        std::printf("[duet acc] P=%d n=%d | meanKLD=%.6f p99KLD=%.6f maxKLD=%.6f | top1=%.2f%% | PPL ref=%.4f got=%.4f | nonfinite=%d | %.1f s\n",
+                    P, n, n ? kld_sum / n : 0.0, p99, kld_max, n ? 100.0 * top1 / n : 0.0,
+                    std::exp(nll_ref / std::max(1, n)), std::exp(nll_got / std::max(1, n)), nonfinite, now_s() - t0);
+        return 0;
+    }
+    if (mode == "gen") {
+        int32_t next = 0;
+        for (int t = 0; t < P; ++t) {
+            if (!eng.decode(ids[t], t, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+        }
+        next = eng.last_argmax();
+        std::vector<int32_t> outt{next};
+        for (int i = 1; i < E; ++i) {
+            if (!eng.decode(next, P + i - 1, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            next = eng.last_argmax();
+            outt.push_back(next);
+        }
+        FILE* f = out_path.empty() ? stdout : std::fopen(out_path.c_str(), "w");
+        for (int32_t t : outt) std::fprintf(f, "%d\n", t);
+        if (f != stdout) std::fclose(f);
+        std::fprintf(stderr, "[duet gen] P=%d generated=%zu\n", P, outt.size());
+        return 0;
+    }
+    if (mode == "bench") {
+        std::vector<int32_t> pr(P);
+        for (int i = 0; i < P; ++i) pr[i] = ids.empty() ? 100 + i % 1000 : ids[i % ids.size()];
+        const double t0 = now_s();
+        for (int t = 0; t < P; ++t) if (!eng.decode(pr[t], t, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const double t1 = now_s();
+        int32_t next = eng.last_argmax();
+        for (int i = 0; i < E; ++i) {
+            if (!eng.decode(next, P + i, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            next = eng.last_argmax();
+        }
+        const double t2 = now_s();
+        std::printf("[duet bench] prompt=%d (token-by-token %.1f t/s) | decode=%.2f t/s (%d tokens, %.2f ms/token)\n",
+                    P, P / (t1 - t0), E / (t2 - t1), E, 1000.0 * (t2 - t1) / E);
+        return 0;
+    }
+    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
+    return 2;
+}

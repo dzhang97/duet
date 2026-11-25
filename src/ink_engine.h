@@ -1,0 +1,55 @@
+// ink_engine.h - Inkling-2-Mini on 2x P100: every op tensor-parallel across both GPUs.
+//
+// Split (per GPU g in {0,1}):
+//   attention  : Q/gate/R/sink rows of Q heads [12g, 12g+12); K/V (+ conv, cache) of KV heads [4g, 4g+4);
+//                wo columns of the local heads -> partial sums, P2P all-reduce
+//   experts    : every routed expert split inside: gate/up rows of n_ff [576g, 576g+576), down columns of the
+//                same range -> partial sums, P2P all-reduce (no per-token load imbalance)
+//   unembed    : vocab rows [100512g, 100512g+100512)
+//   replicated : norms, depth mixing, loop controllers, router, post-attention/MLP short convs (cheap, avoids syncs)
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace duet {
+
+struct InkConfig {
+    int n_phys = 24, core_start = 6, core_end = 18, passes = 3, rank = 64, block = 6;
+    int D = 2304, inter = 1152, n_head = 24, n_kv = 8, hd = 128, d_rel = 16, rel_extent = 1024, swa = 1024;
+    int n_exp = 128, top_k = 8, vocab_pad = 201024, vocab = 200058;
+    float eps = 1e-6f, qk_clip = 22.627417f, rel_clip = 8.0f, log_alpha = 0.1f, route_scale = 8.0f;
+    float situ_beta = 4.0f, situ_lb = 25.0f, softcap = 30.0f;
+    int log_floor = 8192;
+    std::vector<uint8_t> is_swa;   // [n_phys]
+    // visit schedule
+    std::vector<int> visit_phys, visit_pass, visit_kv;  // kv = index into the SWA or global pool
+    int n_visits = 0, n_swa_visits = 0, n_global_visits = 0;
+};
+
+struct EngineOpts {
+    int max_ctx = 8192;
+    bool verbose = true;
+};
+
+class InkEngine {
+public:
+    InkEngine();
+    ~InkEngine();
+    bool load(const std::string& pack_path, const EngineOpts& opts, std::string& err);
+    const InkConfig& config() const;
+
+    // Process one token at `pos` (positions must be fed in order). When `logits` is non-null the full
+    // unpadded vocabulary logits (softcapped) are written to it (host memory, config().vocab floats).
+    bool decode(int32_t token, int pos, float* logits, std::string& err);
+    // argmax of the last decode's logits, computed on the GPUs
+    int32_t last_argmax();
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace duet
