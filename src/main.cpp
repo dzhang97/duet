@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ink_engine.h"
+#include "tokenizer.h"
 
 using namespace duet;
 
@@ -31,8 +32,46 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string mode = argv[1];
+    if (mode == "tokenize") {   // duet tokenize GGUF (--text TEXT | --roundtrip IDS N)
+        if (argc < 4) { std::fprintf(stderr, "usage: duet tokenize GGUF --text TEXT | --roundtrip IDS N\n"); return 2; }
+        Tokenizer tk; std::string err;
+        if (!tk.load_gguf(argv[2], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (std::string(argv[3]) == "--text") {
+            for (int32_t id : tk.encode(argv[4])) std::printf("%d ", id);
+            std::printf("\n");
+            return 0;
+        }
+        // decode a window of reference ids to text, re-encode, and compare
+        const std::vector<int32_t> ref = read_ids(argv[4]);
+        const size_t n = std::min(ref.size(), (size_t) std::atol(argv[5]));
+        size_t pos = 0, segs = 0, bad = 0, toks = 0;
+        // split at special tokens (they are never produced by plain-text encoding)
+        while (pos < n) {
+            size_t e = pos;
+            while (e < n && !tk.is_special(ref[e])) ++e;
+            if (e > pos) {
+                std::vector<int32_t> seg(ref.begin() + pos, ref.begin() + e);
+                const std::vector<int32_t> got = tk.encode(tk.decode(seg));
+                ++segs; toks += seg.size();
+                if (got != seg) {
+                    if (bad < 5) {
+                        size_t k = 0; while (k < seg.size() && k < got.size() && seg[k] == got[k]) ++k;
+                        std::fprintf(stderr, "mismatch in segment %zu at token %zu: ref", segs, k);
+                        for (size_t q = k; q < std::min(seg.size(), k + 6); ++q) std::fprintf(stderr, " %d[%s]", seg[q], tk.decode(seg[q]).c_str());
+                        std::fprintf(stderr, " | got");
+                        for (size_t q = k; q < std::min(got.size(), k + 6); ++q) std::fprintf(stderr, " %d[%s]", got[q], tk.decode(got[q]).c_str());
+                        std::fprintf(stderr, "\n");
+                    }
+                    ++bad;
+                }
+            }
+            pos = e + 1;
+        }
+        std::printf("[tokenize] roundtrip: %zu segments, %zu tokens, %zu mismatched segments\n", segs, toks, bad);
+        return bad ? 1 : 0;
+    }
     std::string pack, ids_path, ref_path, out_path;
-    int prompt = 512, gen = 128, ctx = 0, batch = 512;
+    int prompt = 512, gen = 128, ctx = 0, batch = 2048;
     bool use_prefill = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -110,6 +149,24 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "pfcheck") { eng.debug_prefill_check(ids.data(), P); return 0; }
+    if (mode == "ckcheck") {   // checkpoint at P, decode E tokens past it, restore, compare the next logits with a fresh run
+        std::vector<float> a((size_t) V), b((size_t) V);
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (!eng.save_checkpoint(0, P, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        for (int t = P; t < P + E; ++t) eng.decode(ids[t], t, nullptr, err);
+        int pos = -1;
+        if (!eng.restore_checkpoint(0, pos, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        eng.decode(ids[pos], pos, a.data(), err);
+        eng.decode(ids[pos + 1], pos + 1, a.data(), err);
+        eng.reset();
+        eng.prefill(ids.data(), P, 0, nullptr, err);
+        eng.decode(ids[P], P, b.data(), err);
+        eng.decode(ids[P + 1], P + 1, b.data(), err);
+        double md = 0;
+        for (int v = 0; v < V; ++v) md = std::max(md, (double) std::fabs(a[v] - b[v]));
+        std::printf("[ckcheck] P=%d decoded %d past the checkpoint; restored pos %d; max |logit diff| = %g\n", P, E, pos, md);
+        return md == 0 ? 0 : 1;
+    }
     if (mode == "gen") {
         int32_t next = 0;
         for (int t = 0; t < P; ++t) {

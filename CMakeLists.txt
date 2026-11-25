@@ -17,6 +17,7 @@ find_package(CUDAToolkit REQUIRED)
 
 add_library(duet_core STATIC
   src/pack.cpp
+  src/tokenizer.cpp
   src/ink_engine.cu
 )
 target_include_directories(duet_core PUBLIC src)

@@ -94,6 +94,9 @@ struct InkEngine::Impl {
     cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
     PBuf pb[NG];
     unsigned pf_seq = 0;
+    // device checkpoints: conv histories + SWA window (last `swa` positions) at position `pos`
+    struct Ckpt { int pos = -1; float* hist[NG] = {}; __half* swa[NG] = {}; };
+    std::vector<Ckpt> ckpts;
     int32_t* h_in = nullptr;     // pinned: [tok, pos]
     float* h_best = nullptr;     // pinned: [bv0, bi0, bv1, bi1] (int bits for bi)
 
@@ -583,6 +586,72 @@ struct InkEngine::Impl {
         last_best = (bv[1] > bv[0]) ? bi[1] : bi[0];
     }
 
+
+    // ================================================================ checkpoints
+    size_t hist_floats() const { return (size_t) c.n_visits * 3 * (2 * LKD + 2 * D); }
+    size_t swa_halves() const { return (size_t) c.n_swa_visits * c.swa * LKD * 2; }
+    // copy the SWA window [pos - swa, pos) between the rings and a checkpoint buffer (to_ckpt: ring -> buffer)
+    void swa_window_copy(Shard& s, __half* buf, int pos, bool to_ckpt) {
+        const int ring = swa_ring(), w = c.swa;
+        const int p0 = pos - w;   // buffer row r <-> position p0 + r (rows with position < 0 are skipped)
+        for (int kv = 0; kv < 2; ++kv)
+            for (int vi = 0; vi < c.n_swa_visits; ++vi) {
+                __half* rb = (kv ? s.swa_v : s.swa_k) + (size_t) vi * ring * LKD;
+                __half* bb = buf + ((size_t) kv * c.n_swa_visits + vi) * w * LKD;
+                int r = std::max(0, -p0);
+                while (r < w) {
+                    const int slot = (p0 + r) % ring;
+                    const int n = std::min(w - r, ring - slot);
+                    __half* a = rb + (size_t) slot * LKD;
+                    __half* b = bb + (size_t) r * LKD;
+                    if (to_ckpt) CK(cudaMemcpyAsync(b, a, (size_t) n * LKD * 2, cudaMemcpyDeviceToDevice, s.st));
+                    else CK(cudaMemcpyAsync(a, b, (size_t) n * LKD * 2, cudaMemcpyDeviceToDevice, s.st));
+                    r += n;
+                }
+            }
+    }
+    void hist_copy(Shard& s, float* buf, bool to_ckpt) {
+        const size_t nk = (size_t) c.n_visits * 3 * LKD, nd = (size_t) c.n_visits * 3 * D;
+        float* parts[4] = {s.khist, s.vhist, s.ahist, s.mhist};
+        const size_t sz[4] = {nk, nk, nd, nd};
+        size_t off = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (to_ckpt) CK(cudaMemcpyAsync(buf + off, parts[i], sz[i] * 4, cudaMemcpyDeviceToDevice, s.st));
+            else CK(cudaMemcpyAsync(parts[i], buf + off, sz[i] * 4, cudaMemcpyDeviceToDevice, s.st));
+            off += sz[i];
+        }
+    }
+    bool ckpt_save(int slot, int pos, std::string& err) {
+        if (slot < 0 || slot >= o.max_checkpoints) { err = "checkpoint slot out of range"; return false; }
+        if ((int) ckpts.size() < o.max_checkpoints) ckpts.resize(o.max_checkpoints);
+        Ckpt& k = ckpts[slot];
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            if (!k.hist[g]) {
+                if (cudaMalloc(&k.hist[g], hist_floats() * 4) != cudaSuccess || cudaMalloc(&k.swa[g], swa_halves() * 2) != cudaSuccess) {
+                    (void) cudaGetLastError(); err = "out of GPU memory for checkpoints"; return false;
+                }
+            }
+            hist_copy(s, k.hist[g], true);
+            swa_window_copy(s, k.swa[g], pos, true);
+        }
+        k.pos = pos;
+        return true;
+    }
+    bool ckpt_restore(int slot, int& pos, std::string& err) {
+        if (slot < 0 || slot >= (int) ckpts.size() || ckpts[slot].pos < 0) { err = "no such checkpoint"; return false; }
+        Ckpt& k = ckpts[slot];
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            hist_copy(s, k.hist[g], false);
+            swa_window_copy(s, k.swa[g], k.pos, false);
+        }
+        pos = k.pos;
+        return true;
+    }
+
     // ================================================================ batched prefill
     void alloc_prefill() {
         const size_t MB = o.max_batch, RD = MB * D;
@@ -952,6 +1021,8 @@ void InkEngine::reset() {
 
 bool InkEngine::decode(int32_t token, int pos, float* logits, std::string& err) { return p_->decode(token, pos, logits, err); }
 void InkEngine::debug_prefill_check(const int32_t* tokens, int n) { p_->pf_check(tokens, n); }
+bool InkEngine::save_checkpoint(int slot, int pos, std::string& err) { return p_->ckpt_save(slot, pos, err); }
+bool InkEngine::restore_checkpoint(int slot, int& pos, std::string& err) { return p_->ckpt_restore(slot, pos, err); }
 bool InkEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
     return p_->prefill(tokens, n, pos, logits, err);
 }

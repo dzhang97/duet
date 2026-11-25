@@ -30,7 +30,8 @@ struct InkConfig {
 
 struct EngineOpts {
     int max_ctx = 8192;
-    int max_batch = 512;   // prefill chunk (tokens per batched forward)
+    int max_batch = 2048;  // prefill chunk (tokens per batched forward); also the rollback slack of the SWA rings
+    int max_checkpoints = 4;
     bool verbose = true;
 };
 
@@ -48,6 +49,11 @@ public:
     // exactly as n decode() calls would; `logits` (optional) receives the last token's logits; last_argmax() is set.
     bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err);
     void debug_prefill_check(const int32_t* tokens, int n);
+    // Checkpoints capture the recurrent state at position `pos` (conv histories + sliding-window KV) on the GPUs.
+    // Restoring one is valid while the live sequence still shares tokens [0, pos) with the one it was taken from
+    // (global-attention KV for those positions is append-only and is not copied).
+    bool save_checkpoint(int slot, int pos, std::string& err);
+    bool restore_checkpoint(int slot, int& pos, std::string& err);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
     void reset();
