@@ -519,6 +519,190 @@ __global__ void __launch_bounds__(256) gu_v8(ExpArgs a) {
     if (l == 0) a.act[k * LINTER + p] = 2.f * (g + u);
 }
 
+__global__ void gb_only(unsigned* ctr, int n) { for (int i = 0; i < n; ++i) grid_barrier(ctr, gridDim.x); }
+__global__ void fence_only(unsigned* ctr) { __syncthreads(); if (threadIdx.x == 0) { __threadfence(); atomicAdd(ctr, 1u); } }
+__global__ void ld_chain(const float* p, float* o, int n) { float v = 0; const float* q = p; for (int i = 0; i < n; ++i) { v += __ldcg(q); q = p + ((int) v & 1); } if (v == 12345.f) o[0] = v; }
+
+// ---- B: per-bank replicated nibble LUT (conflict-free), R rows per warp (R/2 gate/up pairs), fp32 exact
+template <int PAIRS>
+__global__ void __launch_bounds__(256) gu_b(ExpArgs a) {
+    __shared__ float lut[16 * 32];
+    __shared__ __align__(16) float4 xs[D / 4];
+    for (int i = threadIdx.x; i < 512; i += 256) lut[i] = e2m1_true(i >> 5);
+    for (int i = threadIdx.x; i < D / 4; i += 256) xs[i] = ((const float4*) a.x)[i];
+    __syncthreads();
+    const int wid = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int k = wid / (LINTER / PAIRS), p0 = (wid % (LINTER / PAIRS)) * PAIRS;
+    if (k >= TOPK) return;
+    const float* L = lut + l;
+    const uint8_t* E = a.base + (size_t) a.ids[k] * a.stride;
+    float g[PAIRS], u[PAIRS];
+#pragma unroll
+    for (int j = 0; j < PAIRS; ++j) g[j] = u[j] = 0.f;
+#pragma unroll 3
+    for (int it = 0; it < 9; ++it) {
+        const int w = it * 32 + l;
+        const float4 x0 = xs[2 * w], x1 = xs[2 * w + 1];
+#pragma unroll
+        for (int j = 0; j < PAIRS; ++j) {
+            const uint32_t* gp = (const uint32_t*) (E + (size_t) (2 * (p0 + j)) * 1152);
+            const uint8_t* gs = E + 1152 * 1152 + (size_t) (2 * (p0 + j)) * 144;
+            const uint32_t G = __ldg(gp + w), U = __ldg(gp + 288 + w);
+            const float sg = e4m3f(gs[w >> 1]), su = e4m3f(gs[144 + (w >> 1)]);
+#define NB(W, i) L[(((W) >> (4 * i)) & 15u) << 5]
+            g[j] += (NB(G,0) * x0.x + NB(G,1) * x0.y + NB(G,2) * x0.z + NB(G,3) * x0.w + NB(G,4) * x1.x + NB(G,5) * x1.y + NB(G,6) * x1.z + NB(G,7) * x1.w) * sg;
+            u[j] += (NB(U,0) * x0.x + NB(U,1) * x0.y + NB(U,2) * x0.z + NB(U,3) * x0.w + NB(U,4) * x1.x + NB(U,5) * x1.y + NB(U,6) * x1.z + NB(U,7) * x1.w) * su;
+#undef NB
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < PAIRS; ++j) {
+        const float gg = warp_sum(g[j]), uu = warp_sum(u[j]);
+        if (l == 0) a.act[k * LINTER + p0 + j] = 2.f * (gg + uu);
+    }
+}
+// ---- C: byte float2 LUT (current engine), PAIRS pairs per warp
+template <int PAIRS>
+__global__ void __launch_bounds__(256) gu_c(ExpArgs a) {
+    __shared__ float2 lut[256];
+    __shared__ __align__(16) float4 xs[D / 4];
+    for (int i = threadIdx.x; i < 256; i += 256) lut[i] = make_float2(e2m1_true(i & 15u), e2m1_true(i >> 4));
+    for (int i = threadIdx.x; i < D / 4; i += 256) xs[i] = ((const float4*) a.x)[i];
+    __syncthreads();
+    const int wid = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int k = wid / (LINTER / PAIRS), p0 = (wid % (LINTER / PAIRS)) * PAIRS;
+    if (k >= TOPK) return;
+    const uint8_t* E = a.base + (size_t) a.ids[k] * a.stride;
+    float g[PAIRS], u[PAIRS];
+#pragma unroll
+    for (int j = 0; j < PAIRS; ++j) g[j] = u[j] = 0.f;
+#pragma unroll 3
+    for (int it = 0; it < 9; ++it) {
+        const int w = it * 32 + l;
+        const float4 x0 = xs[2 * w], x1 = xs[2 * w + 1];
+#pragma unroll
+        for (int j = 0; j < PAIRS; ++j) {
+            const uint32_t* gp = (const uint32_t*) (E + (size_t) (2 * (p0 + j)) * 1152);
+            const uint8_t* gs = E + 1152 * 1152 + (size_t) (2 * (p0 + j)) * 144;
+            const uint32_t G = __ldg(gp + w), U = __ldg(gp + 288 + w);
+            const float sg = e4m3f(gs[w >> 1]), su = e4m3f(gs[144 + (w >> 1)]);
+            const float2 a0 = lut[G & 0xffu], a1 = lut[(G >> 8) & 0xffu], a2 = lut[(G >> 16) & 0xffu], a3 = lut[G >> 24];
+            const float2 b0 = lut[U & 0xffu], b1 = lut[(U >> 8) & 0xffu], b2 = lut[(U >> 16) & 0xffu], b3 = lut[U >> 24];
+            g[j] += (a0.x * x0.x + a0.y * x0.y + a1.x * x0.z + a1.y * x0.w + a2.x * x1.x + a2.y * x1.y + a3.x * x1.z + a3.y * x1.w) * sg;
+            u[j] += (b0.x * x0.x + b0.y * x0.y + b1.x * x0.z + b1.y * x0.w + b2.x * x1.x + b2.y * x1.y + b3.x * x1.z + b3.y * x1.w) * su;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < PAIRS; ++j) {
+        const float gg = warp_sum(g[j]), uu = warp_sum(u[j]);
+        if (l == 0) a.act[k * LINTER + p0 + j] = 2.f * (gg + uu);
+    }
+}
+// ---- D: no-LUT-traffic ceiling: decode replaced by integer->float of the nibble (wrong values, timing only)
+__global__ void __launch_bounds__(256) gu_d(ExpArgs a) {
+    __shared__ __align__(16) float4 xs[D / 4];
+    for (int i = threadIdx.x; i < D / 4; i += 256) xs[i] = ((const float4*) a.x)[i];
+    __syncthreads();
+    const int wid = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int k = wid / LINTER, p0 = wid % LINTER;
+    if (k >= TOPK) return;
+    const uint8_t* E = a.base + (size_t) a.ids[k] * a.stride;
+    float g = 0.f, u = 0.f;
+#pragma unroll 3
+    for (int it = 0; it < 9; ++it) {
+        const int w = it * 32 + l;
+        const float4 x0 = xs[2 * w], x1 = xs[2 * w + 1];
+        const uint32_t* gp = (const uint32_t*) (E + (size_t) (2 * p0) * 1152);
+        const uint32_t G = __ldg(gp + w), U = __ldg(gp + 288 + w);
+        g += __uint_as_float(G) * x0.x + __uint_as_float(G ^ 1) * x0.y + __uint_as_float(G ^ 2) * x0.z + __uint_as_float(G ^ 3) * x0.w + __uint_as_float(G^4) * x1.x + __uint_as_float(G^5) * x1.y + __uint_as_float(G^6) * x1.z + __uint_as_float(G^7) * x1.w;
+        u += __uint_as_float(U) * x0.x + __uint_as_float(U ^ 1) * x0.y + __uint_as_float(U ^ 2) * x0.z + __uint_as_float(U ^ 3) * x0.w + __uint_as_float(U^4) * x1.x + __uint_as_float(U^5) * x1.y + __uint_as_float(U^6) * x1.z + __uint_as_float(U^7) * x1.w;
+    }
+    g = warp_sum(g); u = warp_sum(u);
+    if (l == 0) a.act[k * LINTER + p0] = g + u;
+}
+
+
+// ---- E: conflict-free replicated byte LUT: entry e for half-warp lane i at float2 index e*16 + i (32 KB), 1024-thread
+// blocks (one per SM shares the table); warp per (k, pair), lanes over 4-byte words. Exact fp32.
+template <int NT>
+__global__ void __launch_bounds__(NT) gu_e(ExpArgs a) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    float2* lut = (float2*) smraw;                       // [256][16]
+    float4* xs = (float4*) (smraw + 256 * 16 * 8);       // [D/4]
+    for (int i = threadIdx.x; i < 256 * 16; i += NT) { const int e = i >> 4; lut[i] = make_float2(e2m1_true(e & 15u), e2m1_true(e >> 4)); }
+    for (int i = threadIdx.x; i < D / 4; i += NT) xs[i] = ((const float4*) a.x)[i];
+    __syncthreads();
+    const int l = threadIdx.x & 31;
+    const uint32_t lbase = (uint32_t) __cvta_generic_to_shared(lut) + (l & 15) * 8;
+    const int nwarps_total = gridDim.x * (NT / 32);
+    for (int wid = blockIdx.x * (NT / 32) + (threadIdx.x >> 5); wid < TOPK * LINTER; wid += nwarps_total) {
+        const int k = wid / LINTER, p = wid % LINTER;
+        const uint8_t* E = a.base + (size_t) a.ids[k] * a.stride;
+        const uint32_t* gp = (const uint32_t*) (E + (size_t) (2 * p) * 1152);
+        const uint8_t* gs = E + 1152 * 1152 + (size_t) (2 * p) * 144;
+        float g = 0.f, u = 0.f;
+#pragma unroll 3
+        for (int it = 0; it < 9; ++it) {
+            const int w = it * 32 + l;
+            const uint32_t G = __ldg(gp + w), U = __ldg(gp + 288 + w);
+            const float sg = e4m3f(__ldg(gs + (w >> 1))), su = e4m3f(__ldg(gs + 144 + (w >> 1)));
+            const float4 x0 = xs[2 * w], x1 = xs[2 * w + 1];
+            float2 v[8];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t og = ((b == 0 ? (G << 7) : (G >> (8 * b - 7))) & 0x7F80u) | lbase;
+                const uint32_t ou = ((b == 0 ? (U << 7) : (U >> (8 * b - 7))) & 0x7F80u) | lbase;
+                asm("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v[b].x), "=f"(v[b].y) : "r"(og));
+                asm("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v[4 + b].x), "=f"(v[4 + b].y) : "r"(ou));
+            }
+            g += (v[0].x * x0.x + v[0].y * x0.y + v[1].x * x0.z + v[1].y * x0.w + v[2].x * x1.x + v[2].y * x1.y + v[3].x * x1.z + v[3].y * x1.w) * sg;
+            u += (v[4].x * x0.x + v[4].y * x0.y + v[5].x * x0.z + v[5].y * x0.w + v[6].x * x1.x + v[6].y * x1.y + v[7].x * x1.z + v[7].y * x1.w) * su;
+        }
+        g = warp_sum(g); u = warp_sum(u);
+        if (l == 0) a.act[k * LINTER + p] = 2.f * (g + u);
+    }
+}
+
+
+// ---- F: down projection with replicated LUT (COPIES copies, lane & (COPIES-1)), persistent 1024-thread blocks
+template <int COPIES>
+__global__ void __launch_bounds__(1024) dn_f(ExpArgs a) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    float2* lut = (float2*) smraw;                                // [256][COPIES]
+    float4* sact = (float4*) (smraw + 256 * COPIES * 8);          // [8*576/4]
+    __shared__ const uint8_t* sbase[TOPK];
+    __shared__ float sw[TOPK];
+    for (int i = threadIdx.x; i < 256 * COPIES; i += 1024) { const int e = i / COPIES; lut[i] = make_float2(e2m1_true(e & 15u), e2m1_true(e >> 4)); }
+    for (int i = threadIdx.x; i < TOPK * LINTER / 4; i += 1024) sact[i] = ((const float4*) a.act)[i];
+    if (threadIdx.x < TOPK) { const int e = a.ids[threadIdx.x]; sbase[threadIdx.x] = a.base + (size_t) e * a.stride + 1152 * 1152 + 1152 * 144; sw[threadIdx.x] = a.wts[threadIdx.x] * a.outer[e].y; }
+    __syncthreads();
+    const int l = threadIdx.x & 31;
+    const uint32_t lbase = (uint32_t) __cvta_generic_to_shared(lut) + (l & (COPIES - 1)) * 8;
+    constexpr int SH = COPIES == 16 ? 7 : 6;   // byte * COPIES * 8
+    const uint32_t MASK = 0xFFu << SH;
+    for (int r = blockIdx.x * 32 + (threadIdx.x >> 5); r < D; r += gridDim.x * 32) {
+        float acc = 0.f;
+#pragma unroll 2
+        for (int c = l; c < TOPK * 72; c += 32) {
+            const int k = c / 72, w = c - k * 72;
+            const uint8_t* E = sbase[k];
+            const uint32_t W = __ldg((const uint32_t*) (E + (size_t) r * 288) + w);
+            const float sc = e4m3f(__ldg(E + 2304 * 288 + (size_t) r * 36 + (w >> 1)));
+            float2 v[4];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t o = ((8 * b < SH ? (W << (SH - 8 * b)) : (W >> (8 * b - SH))) & MASK) | lbase;
+                asm("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v[b].x), "=f"(v[b].y) : "r"(o));
+            }
+            const int xi = (k * LINTER + w * 8) / 4;
+            const float4 x0 = sact[xi], x1 = sact[xi + 1];
+            acc += (v[0].x * x0.x + v[0].y * x0.y + v[1].x * x0.z + v[1].y * x0.w + v[2].x * x1.x + v[2].y * x1.y + v[3].x * x1.z + v[3].y * x1.w) * sc * sw[k];
+        }
+        acc = warp_sum(acc);
+        if (l == 0) a.y[r] = acc;
+    }
+}
+
 // current engine kernel (V1) needs g/u raw too: wrap by calling with situ params that make situ ~ identity? Just time it.
 
 template <class F> float time_it(F f, int iters = 200) {
@@ -575,7 +759,46 @@ int main() {
     rep("gu V7 float2 LUT fp32 (exact)", time_it([&] { gu_v7<<<576, 256>>>(ea); }), bytes_gu);
     rep("gu V8 words half2 LUT", time_it([&] { gu_v8<true><<<576, 256>>>(ea); }), bytes_gu);
     rep("gu V8 words float2 LUT exact", time_it([&] { gu_v8<false><<<576, 256>>>(ea); }), bytes_gu);
-    rep("dn engine", time_it([&] { k_exp_dn<<<288, 256>>>(ea); }), bytes_dn);
+    rep("gu B nibLUT 1 pair", time_it([&] { gu_b<1><<<576, 256>>>(ea); }), bytes_gu);
+    rep("gu B nibLUT 2 pairs", time_it([&] { gu_b<2><<<288, 256>>>(ea); }), bytes_gu);
+    rep("gu C byteLUT 1 pair", time_it([&] { gu_c<1><<<576, 256>>>(ea); }), bytes_gu);
+    rep("gu C byteLUT 2 pairs", time_it([&] { gu_c<2><<<288, 256>>>(ea); }), bytes_gu);
+    rep("gu C byteLUT 4 pairs", time_it([&] { gu_c<4><<<144, 256>>>(ea); }), bytes_gu);
+    {
+        const int smem = 256 * 16 * 8 + D * 4;
+        CK(cudaFuncSetAttribute(gu_e<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        CK(cudaFuncSetAttribute(gu_e<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        rep("gu E repLUT 1024t x56", time_it([&] { gu_e<1024><<<56, 1024, smem>>>(ea); }), bytes_gu);
+        rep("gu E repLUT 1024t x112", time_it([&] { gu_e<1024><<<112, 1024, smem>>>(ea); }), bytes_gu);
+        rep("gu E repLUT 512t x56", time_it([&] { gu_e<512><<<56, 512, smem>>>(ea); }), bytes_gu);
+        rep("gu E repLUT 512t x144", time_it([&] { gu_e<512><<<144, 512, smem>>>(ea); }), bytes_gu);
+        std::vector<float> r0(TOPK * LINTER), r1(TOPK * LINTER);
+        gu_v0<<<576, 256>>>(ea); CK(cudaMemcpy(r0.data(), d_act, r0.size() * 4, cudaMemcpyDeviceToHost));
+        gu_e<1024><<<56, 1024, smem>>>(ea); CK(cudaMemcpy(r1.data(), d_act, r1.size() * 4, cudaMemcpyDeviceToHost));
+        double e = 0, nn = 0; for (size_t i = 0; i < r0.size(); ++i) { e += (r1[i] - r0[i]) * (r1[i] - r0[i]); nn += r0[i] * r0[i]; }
+        printf("  check E rel %.2e\n", sqrt(e / nn));
+    }
+    rep("gu D no decode (ceiling)", time_it([&] { gu_d<<<576, 256>>>(ea); }), bytes_gu);
+    { auto r0 = [&]{ std::vector<float> r(TOPK * LINTER); gu_v0<<<576, 256>>>(ea); CK(cudaMemcpy(r.data(), d_act, r.size() * 4, cudaMemcpyDeviceToHost)); return r; }();
+      auto chk = [&](const char* n, auto kern, int nb) { std::vector<float> r(TOPK * LINTER); kern<<<nb, 256>>>(ea); CK(cudaMemcpy(r.data(), d_act, r.size() * 4, cudaMemcpyDeviceToHost));
+        double e = 0, nn = 0; for (size_t i = 0; i < r.size(); ++i) { e += (r[i] - r0[i]) * (r[i] - r0[i]); nn += r0[i] * r0[i]; } printf("  check %s rel %.2e\n", n, sqrt(e / nn)); };
+      chk("B1", gu_b<1>, 576); chk("B2", gu_b<2>, 288); chk("C2", gu_c<2>, 288); chk("C4", gu_c<4>, 144); }
+    {
+        for (int cp : {8, 4}) {
+            const int smem = 256 * cp * 8 + TOPK * LINTER * 4;
+            auto kern = cp == 8 ? dn_f<8> : dn_f<4>;
+            CK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+            char nm[64]; snprintf(nm, 64, "dn F repLUT %d copies x56", cp);
+            rep(nm, time_it([&] { kern<<<56, 1024, smem>>>(ea); }), bytes_dn);
+        }
+        std::vector<float> y0(D), y1(D);
+        k_exp_dn<<<D / (DN_T / 32), DN_T>>>(ea); CK(cudaMemcpy(y0.data(), d_y, D * 4, cudaMemcpyDeviceToHost));
+        const int smem = 256 * 8 * 8 + TOPK * LINTER * 4;
+        dn_f<8><<<56, 1024, smem>>>(ea); CK(cudaMemcpy(y1.data(), d_y, D * 4, cudaMemcpyDeviceToHost));
+        double e = 0, nn = 0; for (int i = 0; i < D; ++i) { e += (y1[i] - y0[i]) * (y1[i] - y0[i]); nn += y0[i] * y0[i]; }
+        printf("  check F vs engine dn rel %.2e\n", sqrt(e / nn));
+    }
+    rep("dn engine", time_it([&] { k_exp_dn<<<D / (DN_T / 32), DN_T>>>(ea); }), bytes_dn);
     // accuracy vs V0 (V0, V3, V4 return 2x values; V2, V5 return true values)
     auto run = [&](auto kern) { std::vector<float> r(TOPK * LINTER); kern<<<576, 256>>>(ea); CK(cudaMemcpy(r.data(), d_act, r.size() * 4, cudaMemcpyDeviceToHost)); return r; };
     auto r0 = run(gu_v0), r2 = run(gu_v2), r4 = run(gu_v4), r5 = run(gu_v5), r6 = run(gu_v6), r7 = run(gu_v7);
@@ -592,10 +815,59 @@ int main() {
     printf("rel err vs fp32 V0: V2 %.2e  V4 %.2e  V5 %.2e\n", sqrt(e2 / n0), sqrt(e4 / n0), sqrt(e5 / n0));
     // mix latency
     float* d_states; CK(cudaMalloc(&d_states, 6 * D * 4)); CK(cudaMemcpy(d_states, x.data(), D * 4, cudaMemcpyHostToDevice));
-    float *d_q, *d_part, *d_out; CK(cudaMalloc(&d_q, 4 * D * 4)); CK(cudaMalloc(&d_part, MIX_NB * MIX_NV * 4)); CK(cudaMalloc(&d_out, 4 * D * 4));
+    float *d_q, *d_out, *d_part; unsigned* d_ctr; CK(cudaMalloc(&d_q, 4 * D * 4)); CK(cudaMalloc(&d_out, 4 * D * 4));
+    CK(cudaMalloc(&d_part, (MIX_NB * MIX_NV + MIX_NB * MIX_MAXQ) * 4)); CK(cudaMalloc(&d_ctr, 4)); CK(cudaMemset(d_ctr, 0, 4));
     CK(cudaMemset(d_q, 0, 4 * D * 4));
-    MixArgs ma{}; for (int s = 0; s < 5; ++s) ma.s[s] = d_states + s * D; ma.ns = 5; ma.q = d_q; ma.nq = 3; for (int q = 0; q < 3; ++q) ma.out[q] = d_out + q * D; ma.eps = 1e-6f; ma.part = d_part;
-    printf("%-28s %8.1f us\n", "mix a+b (5 states, 3 q)", time_it([&] { k_mix_a<<<MIX_NB, 256>>>(ma); k_mix_b<<<MIX_NB, 256>>>(ma); }));
+    MixArgs ma{}; for (int s = 0; s < 5; ++s) ma.s[s] = d_states + s * D; ma.ns = 5; ma.q = d_q; ma.nq = 3; for (int q = 0; q < 3; ++q) ma.out[q] = d_out + q * D; ma.eps = 1e-6f; ma.part = d_part; ma.ctr = d_ctr;
+    { unsigned* c2; CK(cudaMalloc(&c2, 64)); 
+      for (int nb : {1, 9}) for (int n : {1, 10}) { CK(cudaMemset(c2, 0, 4)); printf("grid barrier nb=%d x%d: %6.1f us\n", nb, n, time_it([&] { gb_only<<<nb, 64>>>(c2, n); })); }
+      printf("fence+atomic: %6.1f us\n", time_it([&] { fence_only<<<9, 64>>>(c2 + 8); })); }
+    for (int n : {1, 10, 100}) printf("ldcg chain x%d: %6.1f us\n", n, time_it([&] { ld_chain<<<1, 32>>>(d_x, d_out, n); }));
+    printf("%-28s %8.1f us\n", "mix (5 states, 3 q)", time_it([&] { k_mix<<<MIX_NB, MIX_T>>>(ma); }));
+    ma.ns = 12; for (int s = 5; s < 12; ++s) ma.s[s] = d_states;
+    printf("%-28s %8.1f us\n", "mix (12 states, 1 q)", time_it([&] { k_mix<<<MIX_NB, MIX_T>>>(ma); }));
+    for (int ns : {1, 2, 4, 8, 12}) { ma.ns = ns; printf("mix ns=%2d nq=1 %8.1f us\n", ns, time_it([&] { k_mix<<<MIX_NB, MIX_T>>>(ma); })); }
+    ma.ns = 12; ma.nw[0] = d_x; printf("mix ns=12 +norm %8.1f us\n", time_it([&] { k_mix<<<MIX_NB, MIX_T>>>(ma); }));
+    { cudaStream_t st; cudaStreamCreate(&st); cudaGraph_t gr; cudaGraphExec_t ge; cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
+      for (int i = 0; i < 100; ++i) k_mix<<<MIX_NB, MIX_T, 0, st>>>(ma);
+      cudaStreamEndCapture(st, &gr); cudaGraphInstantiate(&ge, gr, 0);
+      printf("mix ns=12 in graph x100: %8.1f us each\n", time_it([&] { cudaGraphLaunch(ge, st); }, 20) / 100);
+      cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
+      for (int i = 0; i < 100; ++i) k_step_begin<<<1, 32, 0, st>>>((unsigned*) d_ids);
+      cudaStreamEndCapture(st, &gr); cudaGraphInstantiate(&ge, gr, 0);
+      printf("empty in graph x100: %8.1f us each\n", time_it([&] { cudaGraphLaunch(ge, st); }, 20) / 100); }
     printf("%-28s %8.1f us\n", "empty kernel", time_it([&] { k_step_begin<<<1, 32>>>((unsigned*) d_ids); }));
+    { NormArgs n{}; n.n = 1; n.eps = 1e-6f; n.x[0] = d_x; n.w[0] = d_x; n.y[0] = d_out;
+      printf("rmsnorm 1 vec: %6.1f us\n", time_it([&] { k_rmsnorm3<<<1, 256>>>(n); }));
+      float* lg; CK(cudaMalloc(&lg, 128 * 4)); CK(cudaMemset(lg, 0, 512));
+      printf("topk: %6.1f us\n", time_it([&] { k_topk<<<1, 32>>>(lg, lg, d_ids, d_w, 128, 8.f); })); }
+    // ---- mix correctness vs CPU double reference
+    {
+        const int NS = 7, NQ = 3;
+        std::vector<float> hs(NS * D), hq(NQ * D), hn(NQ * D);
+        for (auto& v : hs) v = (rand() / (float) RAND_MAX - 0.5f) * 4.f;
+        for (int sI = 0; sI < NS; ++sI) for (int d = 0; d < D; ++d) hs[sI * D + d] *= 1.f + sI;   // different scales
+        for (auto& v : hq) v = (rand() / (float) RAND_MAX - 0.5f) * 0.3f;
+        for (auto& v : hn) v = 0.5f + rand() / (float) RAND_MAX;
+        float *ds, *dq2, *dn, *dout; CK(cudaMalloc(&ds, hs.size() * 4)); CK(cudaMalloc(&dq2, hq.size() * 4)); CK(cudaMalloc(&dn, hn.size() * 4)); CK(cudaMalloc(&dout, NQ * D * 4));
+        CK(cudaMemcpy(ds, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dq2, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dn, hn.data(), hn.size() * 4, cudaMemcpyHostToDevice));
+        for (int withnorm = 0; withnorm < 2; ++withnorm) {
+            MixArgs m{}; for (int k2 = 0; k2 < NS; ++k2) m.s[k2] = ds + k2 * D; m.ns = NS; m.q = dq2; m.nq = NQ; m.eps = 1e-6f; m.part = d_part; m.ctr = d_ctr;
+            for (int q = 0; q < NQ; ++q) { m.out[q] = dout + q * D; m.nw[q] = withnorm ? dn + q * D : nullptr; }
+            k_mix<<<MIX_NB, MIX_T>>>(m); std::vector<float> got(NQ * D); CK(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost));
+            double maxrel = 0;
+            for (int q = 0; q < NQ; ++q) {
+                std::vector<double> inv(NS), sc(NS); double mx = -1e300;
+                for (int k2 = 0; k2 < NS; ++k2) { double ss = 0, dd = 0; for (int d = 0; d < D; ++d) { ss += (double) hs[k2 * D + d] * hs[k2 * D + d]; dd += (double) hs[k2 * D + d] * hq[q * D + d]; }
+                    inv[k2] = 1.0 / sqrt(ss / D + 1e-6); sc[k2] = dd * inv[k2] / sqrt((double) D); mx = std::max(mx, sc[k2]); }
+                double sum = 0; for (auto& x2 : sc) { x2 = exp(x2 - mx); sum += x2; }
+                std::vector<double> o(D, 0.0); for (int d = 0; d < D; ++d) for (int k2 = 0; k2 < NS; ++k2) o[d] += sc[k2] / sum * inv[k2] * hs[k2 * D + d];
+                if (withnorm) { double ss = 0; for (double x2 : o) ss += x2 * x2; const double iv = 1.0 / sqrt(ss / D + 1e-6); for (int d = 0; d < D; ++d) o[d] *= iv * hn[q * D + d]; }
+                double num = 0, den = 0; for (int d = 0; d < D; ++d) { num += (got[q * D + d] - o[d]) * (got[q * D + d] - o[d]); den += o[d] * o[d]; }
+                maxrel = std::max(maxrel, sqrt(num / den));
+            }
+            printf("mix check (norm=%d): rel err %.2e\n", withnorm, maxrel);
+        }
+    }
     return 0;
 }

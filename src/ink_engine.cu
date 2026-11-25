@@ -63,10 +63,10 @@ struct Shard {
     float *pm, *pl, *po, *attn, *part, *red, *rlog, *wts, *act, *hnorm, *logits;
     int *ids, *pos, *tok;
     unsigned *step_base;
+    float *mixpart; unsigned *mixctr, *routerctr;
     float *recv; unsigned *flag;    // written by the peer
     float *bestv; int *besti;
-    float *mixpart;
-    int nsplit_glb = 1;
+    int nsplit_glb = 1, nsplit_swa = 16;
 };
 
 struct InkEngine::Impl {
@@ -216,7 +216,11 @@ struct InkEngine::Impl {
                 W.sink = upload(rows_of(sink, D, LQH * g, LQH).data(), (size_t) LQH * D);
                 W.qclip = upload(qcl.data() + (size_t) LQD * g, LQD);
                 W.rclip = upload(rcl.data() + (size_t) LQH * DREL * g, LQH * DREL);
-                W.relp = upload(relp.data(), relp.size());
+                {   // [16][1024] -> [1024][16]
+                    std::vector<float> rt(relp.size());
+                    for (int cc = 0; cc < DREL; ++cc) for (int d = 0; d < REL_EXT; ++d) rt[(size_t) d * DREL + cc] = relp[(size_t) cc * REL_EXT + d];
+                    W.relp = upload(rt.data(), rt.size());
+                }
                 W.kdyn = swa ? nullptr : upload(rows_of(kd, D, LKV * 4 * g, LKV * 4).data(), (size_t) LKV * 4 * D);
                 W.vdyn = swa ? nullptr : upload(rows_of(vd, D, LKV * 4 * g, LKV * 4).data(), (size_t) LKV * 4 * D);
                 W.kconv = upload(conv_static(lp, "k", g).data(), (size_t) LKD * 4);
@@ -349,8 +353,9 @@ struct InkEngine::Impl {
             for (auto& p : s.ctrl_out) p = dalloc<float>(D);
             s.q = dalloc<float>(LQD); s.gate = dalloc<float>(LQD); s.r = dalloc<float>(LQH * DREL); s.sink = dalloc<float>(LQH);
             s.kraw = dalloc<float>(LKD); s.vraw = dalloc<float>(LKD); s.kdyn = dalloc<float>(16); s.vdyn = dalloc<float>(16);
-            s.nsplit_glb = std::max(1, (o.max_ctx + 1023) / 1024);
-            const int ns = std::max(s.nsplit_glb, 4);
+            s.nsplit_glb = std::min(64, std::max(1, (o.max_ctx + ATT_CHUNK - 1) / ATT_CHUNK));
+            s.nsplit_swa = c.swa / ATT_CHUNK;
+            const int ns = std::max(s.nsplit_glb, s.nsplit_swa);
             s.pm = dalloc<float>((size_t) LQH * ns); s.pl = dalloc<float>((size_t) LQH * ns); s.po = dalloc<float>((size_t) LQH * ns * HD);
             s.attn = dalloc<float>(LQD); s.part = dalloc<float>(D); s.red = dalloc<float>(D);
             s.rlog = dalloc<float>(128); s.wts = dalloc<float>(TOPK); s.ids = dalloc<int>(TOPK); s.act = dalloc<float>(TOPK * LINTER);
@@ -358,7 +363,7 @@ struct InkEngine::Impl {
             s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.step_base = dalloc<unsigned>(1);
             s.recv = dalloc<float>(2 * (size_t) D); s.flag = dalloc<unsigned>(2);
             s.bestv = dalloc<float>(1); s.besti = dalloc<int>(1);
-            s.mixpart = dalloc<float>((size_t) MIX_NB * MIX_NV);
+            s.mixpart = dalloc<float>((size_t) MIX_NB * (MIX_NV + MIX_MAXQ)); s.mixctr = dalloc<unsigned>(1); s.routerctr = dalloc<unsigned>(1);
         }
     }
 
@@ -369,21 +374,22 @@ struct InkEngine::Impl {
         a.softcap = softcap;
         k_gemv<<<blk, GEMV_WARPS * 32, 0, s.st>>>(a);
     }
-    void allreduce(int g, const float* local, float* out) {
+    void allreduce(int g, const float* local, float* out, float* hist = nullptr, const float* cw = nullptr,
+                   float* cur = nullptr, float* block_dst = nullptr, int boundary = 0) {
         Shard& s = sh[g]; Shard& p = sh[1 - g];
-        ArArgs a{local, out, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, D};
+        ArArgs a{local, out, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, D, hist, cw, cur, block_dst, boundary};
         k_allreduce<<<1, 1024, 0, s.st>>>(a);
         ++ar_idx;
     }
-    void mix(Shard& s, const std::vector<const float*>& states, const float* q, int nq, std::vector<float*> outs) {
+    void mix(Shard& s, const std::vector<const float*>& states, const float* q, int nq, std::vector<float*> outs,
+             std::vector<const float*> nw = {}) {
         MixArgs a{};
         if ((int) states.size() > MIX_MAXS) throw std::runtime_error("mix: too many states");
         for (size_t i = 0; i < states.size(); ++i) a.s[i] = states[i];
         a.ns = (int) states.size(); a.q = q; a.nq = nq; a.eps = c.eps;
-        for (int i = 0; i < nq; ++i) a.out[i] = outs[i];
-        a.part = s.mixpart;
-        k_mix_a<<<MIX_NB, 256, 0, s.st>>>(a);
-        k_mix_b<<<MIX_NB, 256, 0, s.st>>>(a);
+        for (int i = 0; i < nq; ++i) { a.out[i] = outs[i]; a.nw[i] = i < (int) nw.size() ? nw[i] : nullptr; }
+        a.part = s.mixpart; a.ctr = s.mixctr;
+        k_mix<<<MIX_NB, MIX_T, 0, s.st>>>(a);
     }
 
     // ---------------------------------------------------------------- one visit on GPU g
@@ -402,19 +408,20 @@ struct InkEngine::Impl {
         std::vector<const float*> st;
         for (int b : pl.blocks) st.push_back(blk(b));
         st.push_back(s.cur);
-        // 1. depth mix -> in0..2
-        if (ip > 0) {
-            if (swa) mix(s, st, s.attn_q[ip], 1, {s.in[0]});
-            else mix(s, st, s.attn_q[ip], 3, {s.in[0], s.in[1], s.in[2]});
-        } else {
-            for (int j = 0; j < 3; ++j) CK(cudaMemcpyAsync(s.in[j], s.cur, D * 4, cudaMemcpyDeviceToDevice, s.st));
-        }
-        if (swa && ip > 0) {
-            CK(cudaMemcpyAsync(s.in[1], s.in[0], D * 4, cudaMemcpyDeviceToDevice, s.st));
-            CK(cudaMemcpyAsync(s.in[2], s.in[0], D * 4, cudaMemcpyDeviceToDevice, s.st));
-        }
-        // 2. loop controllers (passes > 0): messages from the previous pass
+        // 1. depth mix -> in0..2 (+ input norms fused when no controller follows)
         const bool ctrl = pass > 0;
+        const int nin = swa ? 1 : 3;   // distinct attention inputs before the controllers
+        std::vector<const float*> nws;
+        if (swa) nws = {W.attn_norm}; else nws = {W.qn, W.kn, W.vn};
+        if (ip > 0) {
+            mix(s, st, s.attn_q[ip], nin, {s.in[0], s.in[1], s.in[2]}, ctrl ? std::vector<const float*>{} : nws);
+        } else {
+            // layer 0 (prelude, never controlled): in_j = rmsnorm(cur) * w_j
+            NormArgs n{}; n.eps = c.eps; n.n = nin;
+            for (int j = 0; j < nin; ++j) { n.x[j] = s.cur; n.w[j] = nws[j]; n.y[j] = s.in[j]; }
+            k_rmsnorm3<<<n.n, 256, 0, s.st>>>(n);
+        }
+        // 2. loop controllers (passes > 0): messages from the previous pass, then the input norms
         if (ctrl) {
             std::vector<const float*> bs;
             for (int b : pl.bank) bs.push_back(blk(b));
@@ -422,27 +429,15 @@ struct InkEngine::Impl {
             mix(s, bs, s.msg_q[ip], 4, {s.msgs, s.msgs + D, s.msgs + 2 * D, s.msgs + 3 * D});
             CtrlArgs a{};
             for (int j = 0; j < 3; ++j) {
-                a.cur[j] = s.in[j]; a.msg[j] = s.msgs + (size_t) j * D;
+                a.cur[j] = s.in[swa ? 0 : j]; a.msg[j] = s.msgs + (size_t) j * D;
                 a.wd[j] = W.cw[j][0]; a.wg[j] = W.cw[j][1]; a.wf[j] = W.cw[j][2];
                 a.gate[j] = s.ctrl_gate + j * 64; a.out[j] = s.ctrl_out[j];
             }
             a.eps = c.eps;
             k_ctrl_down<<<dim3(64, 3), 256, 0, s.st>>>(a);
             k_ctrl_out<<<dim3(D / 8, 3), 256, 0, s.st>>>(a);
-            for (int j = 0; j < 3; ++j) CK(cudaMemcpyAsync(s.in[j], s.ctrl_out[j], D * 4, cudaMemcpyDeviceToDevice, s.st));
-        }
-        // 3. input norms
-        {
-            NormArgs n{};
-            n.eps = c.eps;
-            if (swa) {
-                if (ctrl) { n.n = 3; for (int j = 0; j < 3; ++j) { n.x[j] = s.in[j]; n.w[j] = W.attn_norm; n.y[j] = s.in[j]; } }
-                else { n.n = 1; n.x[0] = s.in[0]; n.w[0] = W.attn_norm; n.y[0] = s.in[0]; }
-            } else {
-                n.n = 3;
-                const float* ws[3] = {W.qn, W.kn, W.vn};
-                for (int j = 0; j < 3; ++j) { n.x[j] = s.in[j]; n.w[j] = ws[j]; n.y[j] = s.in[j]; }
-            }
+            NormArgs n{}; n.eps = c.eps; n.n = 3;
+            for (int j = 0; j < 3; ++j) { n.x[j] = s.ctrl_out[j]; n.w[j] = swa ? W.attn_norm : nws[j]; n.y[j] = s.in[j]; }
             k_rmsnorm3<<<n.n, 256, 0, s.st>>>(n);
         }
         const float* x0 = s.in[0];
@@ -460,29 +455,27 @@ struct InkEngine::Impl {
         // 5. conv / clip / KV store, attention, merge
         __half* kc = swa ? s.swa_k + (size_t) kvslot * c.swa * LKD : s.glb_k + (size_t) kvslot * o.max_ctx * LKD;
         __half* vc = swa ? s.swa_v + (size_t) kvslot * c.swa * LKD : s.glb_v + (size_t) kvslot * o.max_ctx * LKD;
-        PrepArgs pa{s.q, s.r, s.kraw, s.vraw, swa ? nullptr : s.kdyn, swa ? nullptr : s.vdyn, W.qclip, W.rclip, W.kconv, W.vconv,
-                    s.khist + (size_t) v * 3 * LKD, s.vhist + (size_t) v * 3 * LKD, kc, vc, s.pos, swa ? c.swa : o.max_ctx, swa ? 0 : 1,
-                    c.qk_clip, c.rel_clip, c.log_alpha, c.eps, c.log_floor};
-        k_attn_prep<<<LQH + LKV, 128, 0, s.st>>>(pa);
-        const int nsplit = swa ? 4 : s.nsplit_glb;
-        AttnArgs aa{s.q, s.r, W.relp, kc, vc, s.pos, swa ? c.swa : o.max_ctx, swa ? 0 : 1, nsplit, s.pm, s.pl, s.po};
-        k_attn_decode<<<dim3(LKV, nsplit), ATT_T, 0, s.st>>>(aa);
-        k_attn_merge<<<LQH, HD, 0, s.st>>>(s.pm, s.pl, s.po, s.sink, s.gate, s.attn, nsplit);
+        const int nsplit = swa ? s.nsplit_swa : s.nsplit_glb;
+        const int cap = swa ? c.swa : o.max_ctx;
+        Attn2Args aa{s.q, s.r, W.qclip, W.rclip, W.relp, s.kraw, s.vraw, swa ? nullptr : s.kdyn, swa ? nullptr : s.vdyn,
+                     W.kconv, W.vconv, s.khist + (size_t) v * 3 * LKD, s.vhist + (size_t) v * 3 * LKD, kc, vc, s.pos, cap, swa ? 0 : 1,
+                     nsplit, c.qk_clip, c.rel_clip, c.log_alpha, c.eps, c.log_floor, s.pm, s.pl, s.po};
+        k_attn<<<dim3(LKV, nsplit), ATT_T, 0, s.st>>>(aa);
+        k_attn_merge2<<<LQH, HD, 0, s.st>>>(s.pm, s.pl, s.po, s.sink, s.gate, s.attn, s.pos, cap, swa ? 0 : 1, nsplit);
         // 6. output projection (partial over local heads) + all-reduce + post conv + residual / block rule
         gemv(s, {{W.wo, s.attn, s.part, D, LQD, 0}});
-        allreduce(g, s.part, s.red);
         const bool boundary = ip % c.block == 0;
         int slot = -1;
         if (boundary) slot = pl.next_slot;  // same on both GPUs (committed after GPU 1)
-        k_sconv_res<<<D / 256, 256, 0, s.st>>>(s.red, s.ahist + (size_t) v * 3 * D, W.aconv, s.cur,
-                                                boundary ? s.blocks + (size_t) slot * D : nullptr, boundary ? 1 : 0);
+        allreduce(g, s.part, s.red, s.ahist + (size_t) v * 3 * D, W.aconv, s.cur, boundary ? s.blocks + (size_t) slot * D : nullptr,
+                  boundary ? 1 : 0);
         // 7. MLP input: depth mix (+ controller) + norm
         std::vector<const float*> st2;
         std::vector<int> blocks_now = pl.blocks;
         if (boundary) blocks_now.push_back(slot);
         for (int b : blocks_now) st2.push_back(blk(b));
         st2.push_back(s.cur);
-        mix(s, st2, s.mlp_q[ip], 1, {s.mlp_in});
+        mix(s, st2, s.mlp_q[ip], 1, {s.mlp_in}, ctrl ? std::vector<const float*>{} : std::vector<const float*>{W.mlp_norm});
         if (ctrl) {
             CtrlArgs a{};
             a.cur[0] = s.mlp_in; a.msg[0] = s.msgs + 3 * (size_t) D;
@@ -491,20 +484,15 @@ struct InkEngine::Impl {
             a.eps = c.eps;
             k_ctrl_down<<<dim3(64, 1), 256, 0, s.st>>>(a);
             k_ctrl_out<<<dim3(D / 8, 1), 256, 0, s.st>>>(a);
-            CK(cudaMemcpyAsync(s.mlp_in, s.ctrl_out[3], D * 4, cudaMemcpyDeviceToDevice, s.st));
-        }
-        {
-            NormArgs n{}; n.n = 1; n.eps = c.eps; n.x[0] = s.mlp_in; n.w[0] = W.mlp_norm; n.y[0] = s.mlp_in;
+            NormArgs n{}; n.n = 1; n.eps = c.eps; n.x[0] = s.ctrl_out[3]; n.w[0] = W.mlp_norm; n.y[0] = s.mlp_in;
             k_rmsnorm3<<<1, 256, 0, s.st>>>(n);
         }
         // 8. router + experts (local half of n_ff) + all-reduce + post conv + residual
-        gemv(s, {{W.router, s.mlp_in, s.rlog, c.n_exp, D, 1}});
-        k_topk<<<1, 32, 0, s.st>>>(s.rlog, W.rbias, s.ids, s.wts, c.n_exp, c.route_scale);
+        k_router<<<ROUTER_NB, 256, 0, s.st>>>(W.router, s.mlp_in, s.rlog, W.rbias, s.ids, s.wts, s.routerctr, c.route_scale);
         ExpArgs ea{W.experts, W.estride, W.efmt, W.eouter, s.ids, s.wts, s.mlp_in, s.act, s.part, c.situ_beta, c.situ_lb};
         k_exp_gu<<<TOPK * LINTER / 8, 256, 0, s.st>>>(ea);
-        k_exp_dn<<<D / 8, 256, 0, s.st>>>(ea);
-        allreduce(g, s.part, s.red);
-        k_sconv_res<<<D / 256, 256, 0, s.st>>>(s.red, s.mhist + (size_t) v * 3 * D, W.mconv, s.cur, nullptr, 0);
+        k_exp_dn<<<D / (DN_T / 32), DN_T, 0, s.st>>>(ea);
+        allreduce(g, s.part, s.red, s.mhist + (size_t) v * 3 * D, W.mconv, s.cur, nullptr, 0);
     }
 
     // the whole token on both GPUs (graph body); token and position are read from s.tok / s.pos
@@ -551,9 +539,7 @@ struct InkEngine::Impl {
             std::vector<const float*> st;
             for (int b : pl.blocks) st.push_back(s.blocks + (size_t) b * D);
             st.push_back(s.cur);
-            mix(s, st, s.out_query, 1, {s.hnorm});
-            NormArgs n{}; n.n = 1; n.eps = c.eps; n.x[0] = s.hnorm; n.w[0] = s.out_norm; n.y[0] = s.hnorm;
-            k_rmsnorm3<<<1, 256, 0, s.st>>>(n);
+            mix(s, st, s.out_query, 1, {s.hnorm}, {s.out_norm});
             gemv(s, {{s.unembed, s.hnorm, s.logits, VLOC, D, 0}}, c.softcap);
             const int nvalid = std::min(VLOC, c.vocab - VLOC * g);
             k_argmax<<<1, 1024, 0, s.st>>>(s.logits, nvalid, VLOC * g, s.bestv, s.besti);
