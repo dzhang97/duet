@@ -22,6 +22,9 @@ add_library(duet_core STATIC
 target_include_directories(duet_core PUBLIC src)
 target_link_libraries(duet_core PUBLIC CUDA::cudart :libzstd.so.1 pthread)
 set_target_properties(duet_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
+# kernel headers: make every .cu rebuild when any of them changes (nvcc depfiles are not always picked up)
+file(GLOB DUET_KERNEL_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h)
+set_source_files_properties(src/ink_engine.cu PROPERTIES OBJECT_DEPENDS "${DUET_KERNEL_HEADERS}")
 
 add_executable(duet src/main.cpp)
 target_link_libraries(duet PRIVATE duet_core)

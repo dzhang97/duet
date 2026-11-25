@@ -118,7 +118,7 @@ __global__ void k_splitk_reduce(const float* __restrict__ P, float* __restrict__
 // row of that assignment. gate/up: act[row][576] = situ(x_t . gate_p, x_t . up_p); down: ybuf[row][2304].
 struct MoeArgs {
     const uint8_t* base; size_t stride; int fmt; const float2* outer;
-    const int* cnt; const int* off; const int* list; const int* tiles;
+    const int* cnt; const int* off; const int* list; const int* tiles; int ntile0;   // ntile0: first n-tile of this launch
     const float* x;      // [M][D]
     float* act;          // [M*8][576]
     float* ybuf;         // [M*8][D]
@@ -164,15 +164,22 @@ template <bool DOWN, int BM>
 __global__ void __launch_bounds__(BM * 4) k_moe_gemm(MoeArgs a) {
     constexpr int NT = BM * 4;
     __shared__ __align__(16) float As[2][GM_BK][BM + 4];
-    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
+    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];   // unscaled weights
+    __shared__ __align__(16) float Ss[2][GM_BN];              // per-row scale of the k-step (one SF4 block / half MX8 block)
+    __shared__ float2 lut2[256];                               // SF4: byte -> (lo, hi) E2M1 values
+    __shared__ float lut8[256];                                // MX8: byte -> E4M3 value
     __shared__ int rows_tok[BM];
     const int tile = a.tiles[blockIdx.y];
     if (tile < 0) return;
     const int e = tile & 255, cnt = a.cnt[e];
-    const int m0 = tile >> 8, n0 = blockIdx.x * GM_BN;
+    const int m0 = tile >> 8, n0 = (blockIdx.x + a.ntile0) * GM_BN;
     const int base_row = a.off[e] + m0;
     const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
     if (t < BM) rows_tok[t] = (m0 + t < cnt) ? (DOWN ? base_row + t : a.list[base_row + t]) : -1;
+    for (int i = t; i < 256; i += NT) {
+        if (a.fmt == 0) lut2[i] = make_float2(e2m1_val(i & 15u), e2m1_val(i >> 4));
+        else lut8[i] = e4m3f((uint32_t) i);
+    }
     __syncthreads();
     const uint8_t* E = a.base + (size_t) e * a.stride;
     const int K = DOWN ? LINTER : D;
@@ -186,22 +193,46 @@ __global__ void __launch_bounds__(BM * 4) k_moe_gemm(MoeArgs a) {
         W = E + gu; rowbytes = a.fmt == 0 ? 288 : 576;
         S = W + (size_t) 2304 * rowbytes; srow = a.fmt == 0 ? 36 : 18;
     }
-    // A: thread loads 4 consecutive k of row t>>2. B: BM=64 -> row t>>1, 8 k; BM=32 -> row t, 16 k
+    // A: thread loads 4 consecutive k of row t>>2. B: BM=64 -> row t>>1, 8 k; BM=32 -> row t, 16 k (raw bytes)
     constexpr int BKW = GM_BN * GM_BK / NT;   // weights per thread per k-step (8 or 16)
     const int ar = t >> 2, ak = (t & 3) * 4;
     const int br = BKW == 8 ? t >> 1 : t, bk = BKW == 8 ? (t & 1) * 8 : 0;
     const int arow = rows_tok[ar];
     const float* Ap = arow < 0 ? nullptr : (DOWN ? a.act + (size_t) arow * LINTER : a.x + (size_t) arow * D) + ak;
-    float4 ra; float rb[BKW];
+    const uint8_t* Wr = W + (size_t) (n0 + br) * rowbytes;
+    const uint8_t* Sr = S + (size_t) (n0 + br) * srow;
+    float4 ra; uint4 rw; uint32_t rs;
     auto load = [&](int k0) {
         ra = Ap ? *(const float4*) (Ap + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
-        if (BKW == 8) moe_decode8(a.fmt, W, S, n0 + br, rowbytes, srow, k0 + bk, rb);
-        else moe_decode16(a.fmt, W, S, n0 + br, rowbytes, srow, k0, rb);
+        const int kb = k0 + bk;
+        if (a.fmt == 0) {
+            if (BKW == 8) rw.x = __ldg((const uint32_t*) (Wr + (kb >> 1)));
+            else { const uint2 v = __ldg((const uint2*) (Wr + (kb >> 1))); rw.x = v.x; rw.y = v.y; }
+            rs = __ldg(Sr + (k0 >> 4));
+        } else {
+            if (BKW == 8) { const uint2 v = __ldg((const uint2*) (Wr + kb)); rw.x = v.x; rw.y = v.y; }
+            else rw = __ldg((const uint4*) (Wr + kb));
+            rs = __ldg(Sr + (k0 >> 5));
+        }
     };
     auto store = [&](int b) {
         As[b][ak + 0][ar] = ra.x; As[b][ak + 1][ar] = ra.y; As[b][ak + 2][ar] = ra.z; As[b][ak + 3][ar] = ra.w;
+        if (a.fmt == 0) {
 #pragma unroll
-        for (int i = 0; i < BKW; ++i) Bs[b][bk + i][br] = rb[i];
+            for (int i = 0; i < BKW / 2; ++i) {
+                const uint32_t wv = i < 4 ? rw.x : rw.y;
+                const float2 v = lut2[(wv >> (8 * (i & 3))) & 0xffu];
+                Bs[b][bk + 2 * i][br] = v.x; Bs[b][bk + 2 * i + 1][br] = v.y;
+            }
+            if (bk == 0) Ss[b][br] = e4m3f(rs);
+        } else {
+#pragma unroll
+            for (int i = 0; i < BKW; ++i) {
+                const uint32_t wv = (i >> 2) == 0 ? rw.x : (i >> 2) == 1 ? rw.y : (i >> 2) == 2 ? rw.z : rw.w;
+                Bs[b][bk + i][br] = lut8[(wv >> (8 * (i & 3))) & 0xffu];
+            }
+            if (bk == 0) Ss[b][br] = ue8m0f(rs);
+        }
     };
     float acc[4][8];
 #pragma unroll
@@ -215,18 +246,31 @@ __global__ void __launch_bounds__(BM * 4) k_moe_gemm(MoeArgs a) {
     for (int k0 = 0; k0 < K; k0 += GM_BK) {
         const bool more = k0 + GM_BK < K;
         if (more) load(k0 + GM_BK);
-        if (wact)
-#pragma unroll
-        for (int kk = 0; kk < GM_BK; ++kk) {
-            const float4 av4 = *(const float4*) &As[buf][kk][ty * 4];
-            const float4 b0 = *(const float4*) &Bs[buf][kk][tx * 4];
-            const float4 b1 = *(const float4*) &Bs[buf][kk][64 + tx * 4];
-            const float av[4] = {av4.x, av4.y, av4.z, av4.w};
-            const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        if (wact) {
+            float p[4][8];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[i][j] += av[i] * bv[j];
+                for (int j = 0; j < 8; ++j) p[i][j] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < GM_BK; ++kk) {
+                const float4 av4 = *(const float4*) &As[buf][kk][ty * 4];
+                const float4 b0 = *(const float4*) &Bs[buf][kk][tx * 4];
+                const float4 b1 = *(const float4*) &Bs[buf][kk][64 + tx * 4];
+                const float av[4] = {av4.x, av4.y, av4.z, av4.w};
+                const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) p[i][j] += av[i] * bv[j];
+            }
+            const float4 s0 = *(const float4*) &Ss[buf][tx * 4];
+            const float4 s1 = *(const float4*) &Ss[buf][64 + tx * 4];
+            const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += p[i][j] * sv[j];
         }
         if (more) { store(buf ^ 1); __syncthreads(); buf ^= 1; }
     }
@@ -300,6 +344,44 @@ __global__ void k_moe_reduce(const float* __restrict__ ybuf, const int* __restri
         }
         ((float4*) (y + (size_t) tkn * D))[c] = s;
     }
+}
+
+// column group [col0, col0+cg) of y: out[t][c] (ld cg) = sum_k w[t][k] * ybuf[posof[t*8+k]][col0 + c]
+__global__ void k_moe_reduce_cols(const float* __restrict__ ybuf, const int* __restrict__ posof, const float* __restrict__ wts,
+                                  float* __restrict__ out, int col0, int cg) {
+    const int tkn = blockIdx.x;
+    __shared__ int pr[TOPK];
+    __shared__ float pw[TOPK];
+    if (threadIdx.x < TOPK) { pr[threadIdx.x] = posof[tkn * TOPK + threadIdx.x]; pw[threadIdx.x] = wts[tkn * TOPK + threadIdx.x]; }
+    __syncthreads();
+    for (int c = threadIdx.x; c < cg / 4; c += blockDim.x) {
+        float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const float4 v = ((const float4*) (ybuf + (size_t) pr[k] * D + col0))[c];
+            s.x += pw[k] * v.x; s.y += pw[k] * v.y; s.z += pw[k] * v.z; s.w += pw[k] * v.w;
+        }
+        ((float4*) (out + (size_t) tkn * cg))[c] = s;
+    }
+}
+// all-reduce epilogue for a column group: x = part + recv (both [M][cg]); red[t][col0+c] = x;
+// a = (x + conv4(x)) / sqrt(5) (rows t-1..t-3 recomputed from part + recv, or hist); boundary: block_dst = cur, cur = a;
+// else cur += a
+__global__ void k_ar_sum_conv(const float* __restrict__ part, const float* __restrict__ recv, int cg, int col0, int M,
+                              const float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ cur,
+                              float* __restrict__ block_dst, int boundary, float* __restrict__ red) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M * cg) return;
+    const int t = i / cg, cl = i - t * cg, c = col0 + cl;
+    auto X = [&](int r) -> float { return r >= 0 ? part[(size_t) r * cg + cl] + __ldcv(recv + (size_t) r * cg + cl) : hist[(size_t) (3 + r) * D + c]; };
+    const float xv = X(t);
+    const float4 sw = ((const float4*) w)[c];
+    const float av = (xv + X(t - 3) * sw.x + X(t - 2) * sw.y + X(t - 1) * sw.z + xv * sw.w) * 0.4472135954999579f;
+    red[(size_t) t * D + c] = xv;
+    const size_t o = (size_t) t * D + c;
+    const float r = cur[o];
+    if (boundary) { block_dst[o] = r; cur[o] = av; }
+    else cur[o] = r + av;
 }
 
 // ---------------------------------------------------------------- per-token depth mix (block per token, 576 threads)

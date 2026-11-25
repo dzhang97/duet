@@ -47,7 +47,8 @@ struct LayerW {  // per GPU, per physical layer
 
 struct Shard {
     int dev = 0;
-    cudaStream_t st = nullptr;
+    cudaStream_t st = nullptr, cst = nullptr;     // compute, peer-copy streams
+    cudaEvent_t ev_ready[2][3] = {}, ev_sent[2][3] = {}; // [attention|MoE][column group] of a prefill all-reduce
     std::vector<LayerW> L;
     uint16_t *embed = nullptr, *unembed = nullptr;
     float *embed_norm = nullptr, *out_norm = nullptr, *out_query = nullptr;
@@ -657,35 +658,63 @@ struct InkEngine::Impl {
         const int n = M * D;
         k_ctrl_out_m<<<(n + 255) / 256, 256, 0, s.st>>>(b.cG, b.cF, cur, msg, out, n);
     }
-    void pvisit(int g, int v, Plan& pl, int M, int pos0, unsigned seq0) {
+    // ---- prefill all-reduce with column groups: group h's partial is copied to the peer by the copy engine while the
+    // next group computes; the receiver sums (part + recv) inside the conv/residual epilogue.
+    static constexpr int AR_ATT_G = 2, AR_MOE_G = 3;
+    float* pgrp(PBuf& b, int M, int ng, int h) { return b.part + (size_t) h * M * (D / ng); }
+    float* rgrp(PBuf& b, unsigned seq, int M, int ng, int h) { return b.recv + (size_t) (seq & 1) * o.max_batch * D + (size_t) h * M * (D / ng); }
+    void ar_send(int g, int kind, int M, int ng, int h, unsigned seq) {
+        Shard& s = sh[g]; Shard& p = sh[1 - g];
+        const size_t bytes = (size_t) M * (D / ng) * 4;
+        CK(cudaEventRecord(s.ev_ready[kind][h], s.st));
+        CK(cudaStreamWaitEvent(s.cst, s.ev_ready[kind][h], 0));
+        CK(cudaMemcpyPeerAsync(rgrp(pb[1 - g], seq, M, ng, h), p.dev, pgrp(pb[g], M, ng, h), s.dev, bytes, s.cst));
+        CK(cudaEventRecord(s.ev_sent[kind][h], s.cst));
+    }
+    void ar_finish(int g, int kind, int M, int ng, unsigned seq, float* hist, const float* w, float* block_dst, int boundary) {
+        Shard& s = sh[g]; Shard& p = sh[1 - g]; PBuf& b = pb[g];
+        const int cg = D / ng;
+        for (int h = 0; h < ng; ++h) {
+            CK(cudaStreamWaitEvent(s.st, p.ev_sent[kind][h], 0));
+            const int n = M * cg;
+            k_ar_sum_conv<<<(n + 255) / 256, 256, 0, s.st>>>(pgrp(b, M, ng, h), rgrp(b, seq, M, ng, h), cg, h * cg, M, hist, w,
+                                                             b.cur, block_dst, boundary, b.red);
+        }
+        k_hist_update<<<(D + 255) / 256, 256, 0, s.st>>>(hist, b.red, M, D);
+    }
+    struct PV { int ip, pass, kvslot; bool swa, ctrl, boundary; int slot; };
+    PV pv_info(int v, const Plan& pl) {
+        PV x; x.ip = c.visit_phys[v]; x.pass = c.visit_pass[v]; x.kvslot = c.visit_kv[v]; x.swa = c.is_swa[x.ip];
+        x.ctrl = x.pass > 0; x.boundary = x.ip % c.block == 0; x.slot = x.boundary ? pl.next_slot : -1;
+        return x;
+    }
+    // phase A: depth mix, controllers, projections, attention, wo (column groups) + sends
+    void pvisit_a(int g, int v, Plan& pl, int M, int pos0, unsigned seq) {
         Shard& s = sh[g]; PBuf& b = pb[g];
-        const int ip = c.visit_phys[v], pass = c.visit_pass[v], kvslot = c.visit_kv[v];
-        const LayerW& W = s.L[ip];
-        const bool swa = c.is_swa[ip];
+        const PV x = pv_info(v, pl);
+        const LayerW& W = s.L[x.ip];
+        const bool swa = x.swa, ctrl = x.ctrl;
         const size_t RD = (size_t) o.max_batch * D;
         auto blk = [&](int i) -> float* { return b.blocks + (size_t) i * RD; };
         std::vector<const float*> st;
-        for (int x : pl.blocks) st.push_back(blk(x));
+        for (int y : pl.blocks) st.push_back(blk(y));
         st.push_back(b.cur);
-        const bool ctrl = pass > 0;
         const int nin = swa ? 1 : 3;
         std::vector<const float*> nws;
         if (swa) nws = {W.attn_norm}; else nws = {W.qn, W.kn, W.vn};
-        // 1-2. depth mix (+ norms) and controllers
-        if (ip > 0) mix_m(s, st, s.attn_q[ip], nin, {b.in[0], b.in[1], b.in[2]}, ctrl ? std::vector<const float*>{} : nws, M);
+        if (x.ip > 0) mix_m(s, st, s.attn_q[x.ip], nin, {b.in[0], b.in[1], b.in[2]}, ctrl ? std::vector<const float*>{} : nws, M);
         else for (int j = 0; j < nin; ++j) k_rmsnorm_m<<<M, 256, 0, s.st>>>(b.cur, nws[j], b.in[j], D, c.eps);
         if (ctrl) {
             std::vector<const float*> bs;
-            for (int x : pl.bank) bs.push_back(blk(x));
+            for (int y : pl.bank) bs.push_back(blk(y));
             bs.push_back(b.bank_out);
-            mix_m(s, bs, s.msg_q[ip], 4, {b.msgs, b.msgs + RD, b.msgs + 2 * RD, b.msgs + 3 * RD}, {}, M);
+            mix_m(s, bs, s.msg_q[x.ip], 4, {b.msgs, b.msgs + RD, b.msgs + 2 * RD, b.msgs + 3 * RD}, {}, M);
             for (int j = 0; j < 3; ++j) ctrl_m(s, b, W.cw[j], b.in[swa ? 0 : j], b.msgs + j * RD, b.ctrl_out[j], M);
             for (int j = 0; j < 3; ++j) k_rmsnorm_m<<<M, 256, 0, s.st>>>(b.ctrl_out[j], swa ? W.attn_norm : nws[j], b.in[j], D, c.eps);
         }
         const float* x0 = b.in[0];
         const float* x1 = (swa && !ctrl) ? b.in[0] : b.in[1];
         const float* x2 = (swa && !ctrl) ? b.in[0] : b.in[2];
-        // 3. projections
         if (swa) sgemm_grouped(s, {{x0, D, W.wq, 0, b.q, LQD, LQD, D}, {x0, D, W.wg, 0, b.gate, LQD, LQD, D},
                                    {x0, D, W.wr, 0, b.r, LQH * DREL, LQH * DREL, D}, {x0, D, W.sink, 1, b.sink, LQH, LQH, D},
                                    {x1, D, W.wk, 0, b.kraw, LKD, LKD, D}, {x2, D, W.wv, 0, b.vraw, LKD, LKD, D}}, M);
@@ -693,9 +722,8 @@ struct InkEngine::Impl {
                                {x0, D, W.wr, 0, b.r, LQH * DREL, LQH * DREL, D}, {x0, D, W.sink, 1, b.sink, LQH, LQH, D},
                                {x1, D, W.wk, 0, b.kraw, LKD, LKD, D}, {x2, D, W.wv, 0, b.vraw, LKD, LKD, D},
                                {x1, D, W.kdyn, 1, b.kdyn, 16, 16, D}, {x2, D, W.vdyn, 1, b.vdyn, 16, 16, D}}, M);
-        // 4. attention
-        __half* kc = kcache(s, swa, kvslot);
-        __half* vc = vcache(s, swa, kvslot);
+        __half* kc = kcache(s, swa, x.kvslot);
+        __half* vc = vcache(s, swa, x.kvslot);
         const int ring = swa ? swa_ring() : o.max_ctx;
         float* kh = s.khist + (size_t) v * 3 * LKD;
         float* vh = s.vhist + (size_t) v * 3 * LKD;
@@ -706,43 +734,51 @@ struct InkEngine::Impl {
         k_hist_update<<<(LKD + 127) / 128, 128, 0, s.st>>>(vh, b.vraw, M, LKD);
         FlashArgs fa{b.q, b.r, kc, vc, W.relp, b.sink, b.gate, b.attn, M, pos0, ring, swa ? c.swa : o.max_ctx + 1};
         k_flash<<<dim3((M + FA_BQ - 1) / FA_BQ, LQH), 128, 0, s.st>>>(fa);
-        // 5-6. output projection, all-reduce, post conv + residual / block rule
-        sgemm<0>(s, b.attn, LQD, W.wo, LQD, b.part, D, M, D, LQD);
-        allreduce_m(g, b.part, b.red, M, seq0);
-        const bool boundary = ip % c.block == 0;
-        const int slot = boundary ? pl.next_slot : -1;
-        float* ah = s.ahist + (size_t) v * 3 * D;
-        k_sconv_res_m<<<(M * D + 255) / 256, 256, 0, s.st>>>(b.red, ah, W.aconv, b.cur, boundary ? blk(slot) : nullptr, boundary ? 1 : 0, M);
-        k_hist_update<<<(D + 255) / 256, 256, 0, s.st>>>(ah, b.red, M, D);
-        // 7. MLP input
+        const int cg = D / AR_ATT_G;
+        for (int h = 0; h < AR_ATT_G; ++h) {
+            sgemm<0>(s, b.attn, LQD, W.wo + (size_t) h * cg * LQD, LQD, pgrp(b, M, AR_ATT_G, h), cg, M, cg, LQD);
+            ar_send(g, 0, M, AR_ATT_G, h, seq);
+        }
+    }
+    // phase B: attention all-reduce epilogue, MLP mix/controller, router, experts (down in column groups) + sends
+    void pvisit_b(int g, int v, Plan& pl, int M, unsigned seq) {
+        Shard& s = sh[g]; PBuf& b = pb[g];
+        const PV x = pv_info(v, pl);
+        const LayerW& W = s.L[x.ip];
+        const size_t RD = (size_t) o.max_batch * D;
+        auto blk = [&](int i) -> float* { return b.blocks + (size_t) i * RD; };
+        ar_finish(g, 0, M, AR_ATT_G, seq, s.ahist + (size_t) v * 3 * D, W.aconv, x.boundary ? blk(x.slot) : nullptr, x.boundary ? 1 : 0);
         std::vector<const float*> st2;
-        for (int x : pl.blocks) st2.push_back(blk(x));
-        if (boundary) st2.push_back(blk(slot));
+        for (int y : pl.blocks) st2.push_back(blk(y));
+        if (x.boundary) st2.push_back(blk(x.slot));
         st2.push_back(b.cur);
-        mix_m(s, st2, s.mlp_q[ip], 1, {b.mlp_in}, ctrl ? std::vector<const float*>{} : std::vector<const float*>{W.mlp_norm}, M);
-        if (ctrl) {
+        mix_m(s, st2, s.mlp_q[x.ip], 1, {b.mlp_in}, x.ctrl ? std::vector<const float*>{} : std::vector<const float*>{W.mlp_norm}, M);
+        if (x.ctrl) {
             ctrl_m(s, b, W.cw[3], b.mlp_in, b.msgs + 3 * RD, b.ctrl_out[0], M);
             k_rmsnorm_m<<<M, 256, 0, s.st>>>(b.ctrl_out[0], W.mlp_norm, b.mlp_in, D, c.eps);
         }
-        // 8. router, grouped experts, combine, all-reduce, post conv + residual
         sgemm<1>(s, b.mlp_in, D, W.router, D, b.rlog, 128, M, 128, D);
         k_topk_m<<<(M + 7) / 8, 256, 0, s.st>>>(b.rlog, W.rbias, b.ids, b.wts, M, c.route_scale);
         const int bm = M * TOPK / c.n_exp >= 16 ? 64 : 32;
         const int tcap = M * TOPK / bm + c.n_exp;     // >= sum_e ceil(cnt_e / bm)
         k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, bm, tcap);
-        MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
-        if (bm == 64) {
-            k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
-            k_moe_gemm<true, 64><<<dim3(D / GM_BN, tcap), 256, 0, s.st>>>(ma);
-        } else {
-            k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
-            k_moe_gemm<true, 32><<<dim3(D / GM_BN, tcap), 128, 0, s.st>>>(ma);
+        MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, 0, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
+        if (bm == 64) k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
+        else k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
+        const int cg = D / AR_MOE_G, tpg = cg / GM_BN;
+        for (int h = 0; h < AR_MOE_G; ++h) {
+            ma.ntile0 = h * tpg;
+            if (bm == 64) k_moe_gemm<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma);
+            else k_moe_gemm<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma);
+            k_moe_reduce_cols<<<M, 192, 0, s.st>>>(b.ybuf, b.posof, b.wts, pgrp(b, M, AR_MOE_G, h), h * cg, cg);
+            ar_send(g, 1, M, AR_MOE_G, h, seq + 1);
         }
-        k_moe_reduce<<<M, 256, 0, s.st>>>(b.ybuf, b.posof, b.wts, b.part);
-        allreduce_m(g, b.part, b.red, M, seq0 + 1);
-        float* mh = s.mhist + (size_t) v * 3 * D;
-        k_sconv_res_m<<<(M * D + 255) / 256, 256, 0, s.st>>>(b.red, mh, W.mconv, b.cur, nullptr, 0, M);
-        k_hist_update<<<(D + 255) / 256, 256, 0, s.st>>>(mh, b.red, M, D);
+    }
+    // phase C: MLP all-reduce epilogue
+    void pvisit_c(int g, int v, Plan& pl, int M, unsigned seq) {
+        Shard& s = sh[g];
+        const PV x = pv_info(v, pl);
+        ar_finish(g, 1, M, AR_MOE_G, seq, s.mhist + (size_t) v * 3 * D, s.L[x.ip].mconv, nullptr, 0);
     }
     bool prefill_chunk(const int32_t* toks, int M, int pos0, bool head, std::string& err) {
         for (int g = 0; g < NG; ++g) {
@@ -769,7 +805,9 @@ struct InkEngine::Impl {
                 pl.blocks = pl.prelude_blocks;
             }
             const unsigned seq0 = pf_seq + 1;
-            for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); pvisit(g, v, pl, M, pos0, seq0); }
+            for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); pvisit_a(g, v, pl, M, pos0, seq0); }
+            for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); pvisit_b(g, v, pl, M, seq0); }
+            for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); pvisit_c(g, v, pl, M, seq0 + 1); }
             pf_seq += 2;
             if (ip % c.block == 0) { pl.blocks.push_back(pl.next_slot++); if (pl.next_slot > 16) { err = "block slots"; return false; } }
         }
@@ -931,6 +969,12 @@ bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::strin
             I.sh[g].dev = g;
             CK(cudaSetDevice(g));
             CK(cudaStreamCreateWithFlags(&I.sh[g].st, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&I.sh[g].cst, cudaStreamNonBlocking));
+            for (int k2 = 0; k2 < 2; ++k2)
+                for (int h = 0; h < 3; ++h) {
+                    CK(cudaEventCreateWithFlags(&I.sh[g].ev_ready[k2][h], cudaEventDisableTiming));
+                    CK(cudaEventCreateWithFlags(&I.sh[g].ev_sent[k2][h], cudaEventDisableTiming));
+                }
             int can = 0;
             CK(cudaDeviceCanAccessPeer(&can, g, 1 - g));
             if (!can) { err = "GPUs cannot access each other (P2P)"; return false; }
