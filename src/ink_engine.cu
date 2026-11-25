@@ -751,9 +751,15 @@ struct InkEngine::Impl {
         int splits = 1;
         while (tiles * splits < 112 && splits < 16 && tiles * splits * 2 < 224 && K % (GM_BK * splits * 2) == 0) splits *= 2;
         dim3 grid((N + GM_BN - 1) / GM_BN, (M + GM_BM - 1) / GM_BM, splits);
-        if (splits == 1) { k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, C, ldc, M, N, K); return; }
+        const bool h = BT == 0 && o.fp16_trunk;
+        if (splits == 1) {
+            if (h) k_sgemm_nt_x<2><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, C, ldc, M, N, K);
+            else k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, C, ldc, M, N, K);
+            return;
+        }
         PBuf& b = pb[s.dev];
-        k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, b.splitk, N, M, N, K);
+        if (h) k_sgemm_nt_x<2><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, b.splitk, N, M, N, K);
+        else k_sgemm_nt<BT><<<grid, 256, 0, s.st>>>(A, lda, B, ldb, b.splitk, N, M, N, K);
         const int n = M * N;
         k_splitk_reduce<<<(n + 255) / 256, 256, 0, s.st>>>(b.splitk, C, n, splits, M, N, ldc);
     }
@@ -764,7 +770,7 @@ struct InkEngine::Impl {
         int tiles = 0;
         for (const GJob& j : jobs) {
             if (a.nseg == GG_MAXSEG) throw std::runtime_error("sgemm_grouped: too many segments");
-            a.s[a.nseg++] = GSeg{j.A, j.B, j.C, j.lda, j.K, j.ldc, j.N, j.K, j.bt, tiles};
+            a.s[a.nseg++] = GSeg{j.A, j.B, j.C, j.lda, j.K, j.ldc, j.N, j.K, (j.bt == 0 && o.fp16_trunk) ? 2 : j.bt, tiles};
             tiles += (j.N + GM_BN - 1) / GM_BN;
         }
         a.M = M;
@@ -899,13 +905,18 @@ struct InkEngine::Impl {
         const int tcap = M * TOPK / bm + c.n_exp;     // >= sum_e ceil(cnt_e / bm)
         k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, bm, tcap);
         MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, 0, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
-        if (bm == 64) k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
-        else k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
+        const bool h16 = o.fp16_moe && W.efmt == 0;
+        if (bm == 64) { if (h16) k_moe_gemm_h<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
+                        else k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma); }
+        else { if (h16) k_moe_gemm_h<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
+               else k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma); }
         const int cg = D / AR_MOE_G, tpg = cg / GM_BN;
         for (int h = 0; h < AR_MOE_G; ++h) {
             ma.ntile0 = h * tpg;
-            if (bm == 64) k_moe_gemm<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma);
-            else k_moe_gemm<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma);
+            if (bm == 64) { if (h16) k_moe_gemm_h<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma);
+                            else k_moe_gemm<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma); }
+            else { if (h16) k_moe_gemm_h<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma);
+                   else k_moe_gemm<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma); }
             k_moe_reduce_cols<<<M, 192, 0, s.st>>>(b.ybuf, b.posof, b.wts, pgrp(b, M, AR_MOE_G, h), h * cg, cg);
             ar_send(g, 1, M, AR_MOE_G, h, seq + 1);
         }
@@ -1701,6 +1712,8 @@ bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::strin
         CK(cudaMallocHost(&I.h_in, 2 * sizeof(int32_t)));
         CK(cudaMallocHost(&I.h_best, 4 * sizeof(float)));
         if (const char* e = std::getenv("DUET_GRAPHS")) I.use_graphs = std::atoi(e) != 0;
+        if (const char* e = std::getenv("DUET_FP16_MOE")) I.o.fp16_moe = std::atoi(e) != 0;
+        if (const char* e = std::getenv("DUET_FP16_TRUNK")) I.o.fp16_trunk = std::atoi(e) != 0;
         for (int g = 0; g < NG; ++g) {
             CK(cudaSetDevice(g));
             size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));

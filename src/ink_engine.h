@@ -33,6 +33,8 @@ struct EngineOpts {
     int max_batch = 2048;  // prefill chunk (tokens per batched forward); also the rollback slack of the SWA rings
     int max_checkpoints = 4;
     bool drafter = false;  // load the pack's DSpark drafter (speculative decoding); its context is kept for every token
+    bool fp16_moe = true;     // prefill: SF4 expert GEMMs in fp16 (HFMA2, fp32 accumulation across 16-k blocks); decode stays fp32
+    bool fp16_trunk = false;  // prefill: bf16 trunk GEMMs in fp16 (same scheme)
     bool verbose = true;
 };
 

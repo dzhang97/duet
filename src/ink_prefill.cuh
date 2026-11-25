@@ -1,6 +1,7 @@
 // ink_prefill.cuh - batched (M tokens) kernels for Inkling-2-Mini prefill on sm_60. fp32 math throughout; weights are
 // decoded on the fly (bf16 trunk, SF4/MX8 experts) exactly as in the decode path.
 #pragma once
+#include <cuda_fp16.h>
 #include "ink_kernels.cuh"
 
 namespace duet {
@@ -88,6 +89,91 @@ __global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ A, i
     __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
     sgemm_tile<BT>(A, lda, Bv, ldb, C, ldc, M, N, K, blockIdx.y, blockIdx.x, blockIdx.z, gridDim.z, As, Bs);
 }
+// fp16 tile for bf16 weights: As = activations as duplicated half2, Bs = weights converted to half; HFMA2 partial
+// sums over each 16-k step, accumulated in fp32. Same thread mapping / split-K as sgemm_tile.
+__device__ __forceinline__ void sgemm_tile_h(const float* __restrict__ A, int lda, const void* __restrict__ Bv, int ldb,
+                                             float* __restrict__ C, int ldc, int M, int N, int K, int mt, int nt, int kz, int nz,
+                                             __half2 (*As)[GM_BK][GM_BM], __half (*Bs)[GM_BK][GM_BN]) {
+    const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    const int m0 = mt * GM_BM, n0 = nt * GM_BN;
+    const int ar = t >> 2, ak = (t & 3) * 4;
+    const int br = t >> 1, bk = (t & 1) * 8;
+    const bool aok = m0 + ar < M, bok = n0 + br < N;
+    const int kspan = K / nz, kofs = kz * kspan;
+    K = kspan;
+    C += (size_t) kz * M * ldc;
+    const float* Ap = A + (size_t) (m0 + ar) * lda + ak + kofs;
+    const uint16_t* Bp = (const uint16_t*) Bv + (size_t) (n0 + br) * ldb + bk + kofs;
+    float4 ra; uint4 rb;
+    auto load = [&](int k0) {
+        ra = aok ? *(const float4*) (Ap + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
+        rb = bok ? __ldg((const uint4*) (Bp + k0)) : make_uint4(0, 0, 0, 0);
+    };
+    auto store = [&](int b) {
+        As[b][ak + 0][ar] = __float2half2_rn(ra.x); As[b][ak + 1][ar] = __float2half2_rn(ra.y);
+        As[b][ak + 2][ar] = __float2half2_rn(ra.z); As[b][ak + 3][ar] = __float2half2_rn(ra.w);
+        const uint32_t u[4] = {rb.x, rb.y, rb.z, rb.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            Bs[b][bk + 2 * i][br] = __float2half_rn(bf16f(u[i] & 0xffffu));
+            Bs[b][bk + 2 * i + 1][br] = __float2half_rn(bf16f(u[i] >> 16));
+        }
+    };
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    load(0); store(0);
+    __syncthreads();
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += GM_BK) {
+        const bool more = k0 + GM_BK < K;
+        if (more) load(k0 + GM_BK);
+        __half2 p[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) p[i][j] = __float2half2_rn(0.f);
+#pragma unroll
+        for (int kk = 0; kk < GM_BK; ++kk) {
+            const uint4 av4 = *(const uint4*) &As[buf][kk][ty * 4];
+            const uint2 b0 = *(const uint2*) &Bs[buf][kk][tx * 4];
+            const uint2 b1 = *(const uint2*) &Bs[buf][kk][64 + tx * 4];
+            const __half2 av[4] = {*(const __half2*) &av4.x, *(const __half2*) &av4.y, *(const __half2*) &av4.z, *(const __half2*) &av4.w};
+            const __half2 bv[4] = {*(const __half2*) &b0.x, *(const __half2*) &b0.y, *(const __half2*) &b1.x, *(const __half2*) &b1.y};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(p[i][j]); acc[i][2 * j] += f.x; acc[i][2 * j + 1] += f.y; }
+        if (more) { store(buf ^ 1); __syncthreads(); buf ^= 1; }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);
+            if (n < N) C[(size_t) m * ldc + n] = acc[i][j];
+        }
+    }
+}
+// BT 2 = bf16 weights with the fp16 tile
+template <int BT>
+__global__ void __launch_bounds__(256) k_sgemm_nt_x(const float* __restrict__ A, int lda, const void* __restrict__ Bv, int ldb,
+                                                    float* __restrict__ C, int ldc, int M, int N, int K) {
+    __shared__ __align__(16) unsigned char sm[sizeof(float) * 2 * GM_BK * (GM_BM + 4 + GM_BN + 4)];
+    if (BT == 2) sgemm_tile_h(A, lda, Bv, ldb, C, ldc, M, N, K, blockIdx.y, blockIdx.x, blockIdx.z, gridDim.z,
+                              (__half2 (*)[GM_BK][GM_BM]) sm, (__half (*)[GM_BK][GM_BN]) (sm + sizeof(__half2) * 2 * GM_BK * GM_BM));
+    else sgemm_tile<BT>(A, lda, Bv, ldb, C, ldc, M, N, K, blockIdx.y, blockIdx.x, blockIdx.z, gridDim.z,
+                        (float (*)[GM_BK][GM_BM + 4]) sm, (float (*)[GM_BK][GM_BN + 4]) (sm + sizeof(float) * 2 * GM_BK * (GM_BM + 4)));
+}
 // several independent GEMMs (same M) in one launch: blockIdx.x walks the concatenated n-tiles of the segments
 constexpr int GG_MAXSEG = 8;
 struct GSeg { const float* A; const void* B; float* C; int lda, ldb, ldc, N, K, bt, tile0; };
@@ -98,9 +184,12 @@ __global__ void __launch_bounds__(256) k_sgemm_grouped(GGArgs a) {
     for (int i = 1; i < a.nseg; ++i) if ((int) blockIdx.x >= a.s[i].tile0) si = i;
     const GSeg& g = a.s[si];
     const int nt = blockIdx.x - g.tile0;
-    __shared__ __align__(16) float As[2][GM_BK][GM_BM + 4];
-    __shared__ __align__(16) float Bs[2][GM_BK][GM_BN + 4];
+    __shared__ __align__(16) unsigned char sm[sizeof(float) * 2 * GM_BK * (GM_BM + 4 + GM_BN + 4)];
+    float (*As)[GM_BK][GM_BM + 4] = (float (*)[GM_BK][GM_BM + 4]) sm;
+    float (*Bs)[GM_BK][GM_BN + 4] = (float (*)[GM_BK][GM_BN + 4]) (sm + sizeof(float) * 2 * GM_BK * (GM_BM + 4));
     if (g.bt == 0) sgemm_tile<0>(g.A, g.lda, g.B, g.ldb, g.C, g.ldc, a.M, g.N, g.K, blockIdx.y, nt, 0, 1, As, Bs);
+    else if (g.bt == 2) sgemm_tile_h(g.A, g.lda, g.B, g.ldb, g.C, g.ldc, a.M, g.N, g.K, blockIdx.y, nt, 0, 1,
+                                     (__half2 (*)[GM_BK][GM_BM]) sm, (__half (*)[GM_BK][GM_BN]) (sm + sizeof(__half2) * 2 * GM_BK * GM_BM));
     else sgemm_tile<1>(g.A, g.lda, g.B, g.ldb, g.C, g.ldc, a.M, g.N, g.K, blockIdx.y, nt, 0, 1, As, Bs);
 }
 // C[i] = sum_z P[z][i] (fixed order), n = M*N
@@ -283,6 +372,115 @@ __global__ void __launch_bounds__(BM * 4) k_moe_gemm(MoeArgs a) {
 #pragma unroll
             for (int j = 0; j < 8; j += 2) {
                 const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);   // even = gate, odd = up
+                a.act[(size_t) row * LINTER + (n >> 1)] = situ(acc[i][j] * ou.x, acc[i][j + 1] * ou.x, a.situ_beta, a.situ_lb);
+            }
+        } else {
+            float* y = a.ybuf + (size_t) row * D + n0;
+            *(float4*) (y + tx * 4) = make_float4(acc[i][0] * ou.y, acc[i][1] * ou.y, acc[i][2] * ou.y, acc[i][3] * ou.y);
+            *(float4*) (y + 64 + tx * 4) = make_float4(acc[i][4] * ou.y, acc[i][5] * ou.y, acc[i][6] * ou.y, acc[i][7] * ou.y);
+        }
+    }
+}
+// fp16 MoE GEMM (SF4 experts): tiles BM x 128 x 16 in half (A duplicated as half2, B = raw E2M1 values as row pairs),
+// HFMA2 partial over each 16-k step (one E4M3 scale block), then fp32 accumulation with the block scale.
+template <bool DOWN, int BM>
+__global__ void __launch_bounds__(BM * 4) k_moe_gemm_h(MoeArgs a) {
+    constexpr int NT = BM * 4;
+    __shared__ __align__(16) __half2 As[2][GM_BK][BM];
+    __shared__ __align__(16) __half Bs[2][GM_BK][GM_BN];
+    __shared__ __align__(16) float Ss[2][GM_BN];
+    __shared__ __half2 lut[256];
+    __shared__ int rows_tok[BM];
+    const int tile = a.tiles[blockIdx.y];
+    if (tile < 0) return;
+    const int e = tile & 255, cnt = a.cnt[e];
+    const int m0 = tile >> 8, n0 = (blockIdx.x + a.ntile0) * GM_BN;
+    const int base_row = a.off[e] + m0;
+    const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    if (t < BM) rows_tok[t] = (m0 + t < cnt) ? (DOWN ? base_row + t : a.list[base_row + t]) : -1;
+    for (int i = t; i < 256; i += NT) lut[i] = __floats2half2_rn(e2m1_val(i & 15u), e2m1_val(i >> 4));
+    __syncthreads();
+    const uint8_t* E = a.base + (size_t) e * a.stride;
+    const int K = DOWN ? LINTER : D;
+    const uint8_t *W, *S; int rowbytes, srow;
+    if (!DOWN) { W = E; rowbytes = 1152; S = E + (size_t) 1152 * 1152; srow = 144; }
+    else { W = E + (size_t) 1152 * 1152 + 1152 * 144; rowbytes = 288; S = W + (size_t) 2304 * 288; srow = 36; }
+    constexpr int BKW = GM_BN * GM_BK / NT;
+    const int ar = t >> 2, ak = (t & 3) * 4;
+    const int br = BKW == 8 ? t >> 1 : t, bk = BKW == 8 ? (t & 1) * 8 : 0;
+    const int arow = rows_tok[ar];
+    const float* Ap = arow < 0 ? nullptr : (DOWN ? a.act + (size_t) arow * LINTER : a.x + (size_t) arow * D) + ak;
+    const uint8_t* Wr = W + (size_t) (n0 + br) * rowbytes;
+    const uint8_t* Sr = S + (size_t) (n0 + br) * srow;
+    float4 ra; uint2 rw; uint32_t rs;
+    auto load = [&](int k0) {
+        ra = Ap ? *(const float4*) (Ap + k0) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const int kb = k0 + bk;
+        if (BKW == 8) rw.x = __ldg((const uint32_t*) (Wr + (kb >> 1)));
+        else rw = __ldg((const uint2*) (Wr + (kb >> 1)));
+        rs = __ldg(Sr + (k0 >> 4));
+    };
+    auto store = [&](int b) {
+        As[b][ak + 0][ar] = __float2half2_rn(ra.x); As[b][ak + 1][ar] = __float2half2_rn(ra.y);
+        As[b][ak + 2][ar] = __float2half2_rn(ra.z); As[b][ak + 3][ar] = __float2half2_rn(ra.w);
+#pragma unroll
+        for (int i = 0; i < BKW / 2; ++i) {
+            const uint32_t wv = i < 4 ? rw.x : rw.y;
+            const __half2 v = lut[(wv >> (8 * (i & 3))) & 0xffu];
+            Bs[b][bk + 2 * i][br] = __low2half(v);
+            Bs[b][bk + 2 * i + 1][br] = __high2half(v);
+        }
+        if (bk == 0) Ss[b][br] = e4m3f(rs);
+    };
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    load(0); store(0);
+    __syncthreads();
+    int buf = 0;
+    const bool wact = m0 + (t >> 5) * 8 < cnt;
+    for (int k0 = 0; k0 < K; k0 += GM_BK) {
+        const bool more = k0 + GM_BK < K;
+        if (more) load(k0 + GM_BK);
+        if (wact) {
+            __half2 p[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __float2half2_rn(0.f);
+#pragma unroll
+            for (int kk = 0; kk < GM_BK; ++kk) {
+                const uint4 av4 = *(const uint4*) &As[buf][kk][ty * 4];
+                const uint2 b0 = *(const uint2*) &Bs[buf][kk][tx * 4];
+                const uint2 b1 = *(const uint2*) &Bs[buf][kk][64 + tx * 4];
+                const __half2 av[4] = {*(const __half2*) &av4.x, *(const __half2*) &av4.y, *(const __half2*) &av4.z, *(const __half2*) &av4.w};
+                const __half2 bv[4] = {*(const __half2*) &b0.x, *(const __half2*) &b0.y, *(const __half2*) &b1.x, *(const __half2*) &b1.y};
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+            }
+            const float4 s0 = *(const float4*) &Ss[buf][tx * 4];
+            const float4 s1 = *(const float4*) &Ss[buf][64 + tx * 4];
+            const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(p[i][j]); acc[i][2 * j] += f.x * sv[2 * j]; acc[i][2 * j + 1] += f.y * sv[2 * j + 1]; }
+        }
+        if (more) { store(buf ^ 1); __syncthreads(); buf ^= 1; }
+    }
+    const float2 ou = a.outer[e];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (m0 + ty * 4 + i >= cnt) continue;
+        const int row = base_row + ty * 4 + i;
+        if (!DOWN) {
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);
                 a.act[(size_t) row * LINTER + (n >> 1)] = situ(acc[i][j] * ou.x, acc[i][j + 1] * ou.x, a.situ_beta, a.situ_lb);
             }
         } else {
