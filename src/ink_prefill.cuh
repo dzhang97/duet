@@ -526,10 +526,10 @@ __global__ void k_sconv_res_m(const float* __restrict__ X, const float* __restri
 // q/r clip + tau (+ 1/sqrt(128) folded into q), in place. grid (M, 12), 128 threads
 __global__ void k_qr_prep_m(float* __restrict__ q, float* __restrict__ r, const float* __restrict__ qclip,
                             const float* __restrict__ rclip, int pos0, int global, float qk_clip, float rel_clip,
-                            float alpha, int log_floor) {
+                            float alpha, int log_floor, const int* __restrict__ ppos = nullptr) {
     __shared__ float red[32];
     const int tkn = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
-    const int pos = pos0 + tkn;
+    const int pos = (ppos ? *ppos : pos0) + tkn;
     const float tau = global ? 1.f + alpha * logf(fmaxf(1.f, (float) (pos + 1) / (float) log_floor)) : 1.f;
     float* qp = q + (size_t) tkn * LQD + h * HD;
     float v = qp[t] * qclip[h * HD + t];
@@ -544,10 +544,10 @@ __global__ void k_qr_prep_m(float* __restrict__ q, float* __restrict__ r, const 
 __global__ void k_kv_m(const float* __restrict__ kraw, const float* __restrict__ vraw, const float* __restrict__ kdyn,
                        const float* __restrict__ vdyn, const float* __restrict__ kw, const float* __restrict__ vw,
                        const float* __restrict__ khist, const float* __restrict__ vhist, __half* kc, __half* vc,
-                       int pos0, int ring, int global, float qk_clip, float eps) {
+                       int pos0, int ring, int global, float qk_clip, float eps, const int* __restrict__ ppos = nullptr) {
     __shared__ float red[32];
     const int tkn = blockIdx.x, h = blockIdx.y, t = threadIdx.x, c = h * HD + t;
-    const int pos = pos0 + tkn;
+    const int pos = (ppos ? *ppos : pos0) + tkn;
     const size_t slot = (size_t) (pos % ring) * LKD + c;
     const float scale = global ? (1.f / 3.f) : rsqrtf(5.f);
 #pragma unroll

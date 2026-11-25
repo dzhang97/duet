@@ -32,6 +32,7 @@
 #include "chat.h"
 #include "ink_engine.h"
 #include "jsonv.h"
+#include "spec.h"
 #include "tokenizer.h"
 
 using namespace duet;
@@ -134,37 +135,6 @@ struct Sse {
 };
 
 // ---------------------------------------------------------------- sampling
-struct SampleParams { double temperature = 0.6, top_p = 0.95, min_p = 0.0; int top_k = 0; uint64_t seed = 0; bool has_seed = false; };
-
-int32_t sample(const std::vector<float>& logits, int n, const SampleParams& sp, std::mt19937_64& rng) {
-    if (sp.temperature <= 0.0) return (int32_t) (std::max_element(logits.begin(), logits.begin() + n) - logits.begin());
-    // candidates: top_k (or a generous bound) by logit
-    const int k = sp.top_k > 0 ? std::min(sp.top_k, n) : std::min(n, 1024);
-    std::vector<int32_t> idx(n);
-    for (int i = 0; i < n; ++i) idx[i] = i;
-    std::nth_element(idx.begin(), idx.begin() + (k - 1), idx.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
-    idx.resize(k);
-    std::sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
-    std::vector<double> p(k);
-    const double mx = logits[idx[0]];
-    double sum = 0;
-    for (int i = 0; i < k; ++i) { p[i] = std::exp((logits[idx[i]] - mx) / sp.temperature); sum += p[i]; }
-    // min_p, top_p
-    int keep = k;
-    if (sp.min_p > 0) { const double thr = sp.min_p * p[0]; keep = 1; while (keep < k && p[keep] >= thr) ++keep; }
-    if (sp.top_p < 1.0) {
-        double acc = 0; int kk = 0;
-        while (kk < keep) { acc += p[kk] / sum; ++kk; if (acc >= sp.top_p) break; }
-        keep = std::max(1, kk);
-    }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[i];
-    std::uniform_real_distribution<double> U(0.0, tot);
-    double r = U(rng);
-    for (int i = 0; i < keep; ++i) { r -= p[i]; if (r <= 0) return idx[i]; }
-    return idx[keep - 1];
-}
-
 // ---------------------------------------------------------------- engine service (one live sequence)
 struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; };
 struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; };
@@ -229,12 +199,59 @@ public:
     bool step(int32_t tok, std::vector<float>* logits, int32_t& argmax, std::string& err) {
         const int pos = (int) live_.size();
         if (pos >= max_ctx) { err = "context full"; return false; }
+        const double t0 = now_s();
         if (!eng.decode(tok, pos, logits ? logits->data() : nullptr, err)) { live_.clear(); return false; }
+        if (spec_on) pol.on_plain(now_s() - t0);
         live_.push_back(tok);
         argmax = eng.last_argmax();
         return true;
     }
     size_t live_size() const { return live_.size(); }
+
+    // speculative round: draft nd tokens after `anchor` (unprocessed, next position), verify, accept (greedy or lossless
+    // sampling), commit. emitted = accepted drafts + the following token (the new unprocessed anchor, last).
+    SpecPolicy pol, lpol;   // DSpark rounds, prompt-lookup rounds
+    bool spec_on = false;
+    std::vector<float> vrows;
+    // draft plan for the next round: nd > 0 drafts (lookup: drafts filled from the context), 0 = plain decode
+    int plan(int32_t anchor, int room, int32_t* lk, bool& lookup) {
+        lookup = false;
+        if (!spec_on || room < 1) return 0;
+        lpol.t_plain = pol.t_plain;
+        live_.push_back(anchor);
+        const int k = lookup_draft(live_, 4, std::min(7, room), lk);
+        live_.pop_back();
+        int bl = 0; double br = 0;
+        for (int nd = 1; nd <= k; ++nd) { const double r = lpol.rate(nd); if (r > br) { br = r; bl = nd; } }
+        const int nd = pol.choose(std::min(7, room));
+        const double dr = nd > 0 ? pol.rate(nd) : pol.plain_rate();
+        if (bl > 0 && br > dr && br > pol.plain_rate() * 1.03) { lookup = true; return bl; }
+        return nd;
+    }
+    bool spec_step(int32_t anchor, int nd, const int32_t* lk, const SampleParams& sp, std::mt19937_64& rng, std::vector<int32_t>& emitted,
+                   std::string& err) {
+        const int pos = (int) live_.size();
+        int32_t drafts[16], am[16];
+        const bool greedy = sp.temperature <= 0.0;
+        if (!greedy) vrows.resize((size_t) (nd + 1) * vocab);
+        const double t0 = now_s();
+        if (lk) {
+            int32_t toks[16]; toks[0] = anchor;
+            for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
+            if (!eng.verify(toks, nd + 1, pos, greedy ? nullptr : vrows.data(), am, err)) { live_.clear(); return false; }
+        } else if (!eng.spec_round(anchor, pos, nd, drafts, am, greedy ? nullptr : vrows.data(), err)) { live_.clear(); return false; }
+        int32_t next = 0;
+        const int k = accept_round(nd, drafts, am, greedy ? nullptr : vrows.data(), vocab, sp, rng, next);
+        if (!eng.commit(k + 1, err)) { live_.clear(); return false; }
+        (lk ? lpol : pol).on_round(nd, k, now_s() - t0);
+        live_.push_back(anchor);
+        emitted.clear();
+        for (int i = 0; i < k; ++i) { live_.push_back(drafts[i]); emitted.push_back(drafts[i]); }
+        emitted.push_back(next);
+        stats_rounds++; stats_tokens += k + 1;
+        return true;
+    }
+    uint64_t stats_rounds = 0, stats_tokens = 0;
 
 private:
     std::vector<int32_t> live_;
@@ -295,7 +312,7 @@ JV usage_json(const PrepStats& ps, int completion, double gen_ms) {
     (void) gen_ms;
     return u;
 }
-JV timings_json(const PrepStats& ps, int completion, double gen_ms) {
+JV timings_json(const PrepStats& ps, int completion, double gen_ms, int drafted, int accepted) {
     JV t = JV::obj();
     t.set("cache_n", JV::num(ps.cached));
     t.set("prompt_n", JV::num(ps.prefilled));
@@ -304,26 +321,46 @@ JV timings_json(const PrepStats& ps, int completion, double gen_ms) {
     t.set("predicted_n", JV::num(completion));
     t.set("predicted_ms", JV::real(gen_ms));
     t.set("predicted_per_second", JV::real(completion > 0 && gen_ms > 0 ? completion / (gen_ms / 1e3) : 0.0));
+    t.set("draft_n", JV::num(drafted));
+    t.set("draft_n_accepted", JV::num(accepted));
     return t;
 }
 
 // generation loop shared by both endpoints. on_token(tok) returns false to stop (client gone / stop string).
-struct GenResult { int n = 0; std::string finish = "stop"; double ms = 0; std::string err; };
+struct GenResult { int n = 0; std::string finish = "stop"; double ms = 0; std::string err; int drafted = 0, accepted = 0; };
 template <class F>
 GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const SampleParams& sp, F on_token) {
     GenResult R;
     std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
     const bool greedy = sp.temperature <= 0.0;
-    int32_t tok = sample(logits, S.vocab, sp, rng);
+    int32_t tok = sample(logits.data(), S.vocab, sp, rng);
     const double t0 = now_s();
+    std::vector<int32_t> em;
     for (;;) {
         ++R.n;
         if (!on_token(tok)) break;
         if (R.n >= max_tokens) { R.finish = "length"; break; }
         if ((int) S.live_size() + 1 >= S.max_ctx) { R.finish = "length"; break; }
+        // draft length: bounded by the remaining budget and context (the drafter block needs 8 free positions)
+        const int room = std::min(max_tokens - R.n, S.max_ctx - (int) S.live_size() - 8);
+        int32_t lk[8]; bool lookup = false;
+        const int nd = S.plan(tok, room, lk, lookup);
+        if (nd > 0) {
+            if (!S.spec_step(tok, nd, lookup ? lk : nullptr, sp, rng, em, R.err)) break;
+            R.drafted += nd; R.accepted += (int) em.size() - 1;
+            bool go = true;
+            for (size_t i = 0; i + 1 < em.size(); ++i) {
+                ++R.n;
+                if (!on_token(em[i])) { go = false; break; }
+                if (R.n >= max_tokens) { R.finish = "length"; go = false; break; }
+            }
+            if (!go) break;
+            tok = em.back();
+            continue;
+        }
         int32_t am = -1;
         if (!S.step(tok, greedy ? nullptr : &logits, am, R.err)) break;
-        tok = greedy ? am : sample(logits, S.vocab, sp, rng);
+        tok = greedy ? am : sample(logits.data(), S.vocab, sp, rng);
     }
     R.ms = (now_s() - t0) * 1e3;
     return R;
@@ -441,7 +478,7 @@ void handle_chat(int fd, const JV& req) {
     if (stream) {
         JV d = JV::obj();
         JV c = JV::parse(chunk_json(d, finish.c_str()));
-        c.set("timings", timings_json(ps, R.n, R.ms));
+        c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
         sse.event(c.dump());
         if (include_usage) {
             JV u = JV::obj();
@@ -470,7 +507,7 @@ void handle_chat(int fd, const JV& req) {
     JV out = JV::obj();
     out.set("id", JV::str(id)); out.set("object", JV::str("chat.completion")); out.set("created", JV::num(created));
     out.set("model", JV::str(S.model_name)); out.set("choices", choices);
-    out.set("usage", usage_json(ps, R.n, R.ms)); out.set("timings", timings_json(ps, R.n, R.ms));
+    out.set("usage", usage_json(ps, R.n, R.ms)); out.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
     respond(fd, 200, out.dump());
 }
 
@@ -527,11 +564,11 @@ void handle_completion(int fd, const JV& req) {
     });
     const std::string finish = stopped ? "stop" : R.finish;
     if (stream) {
-        JV c = chunk("", finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms));
+        JV c = chunk("", finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
         sse.event(c.dump()); sse.end();
         return;
     }
-    JV c = chunk(text, finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms));
+    JV c = chunk(text, finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
     respond(fd, 200, c.dump());
 }
 
@@ -563,6 +600,7 @@ void handle_conn(int fd) {
 int main(int argc, char** argv) {
     std::string pack, tok_path, host = "127.0.0.1", name = "inkling-2-mini";
     int port = 8080, ctx = 32768, batch = 2048, ckpts = 4;
+    bool spec = true;
     Service* svc = new Service();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -579,23 +617,26 @@ int main(int argc, char** argv) {
         else if (a == "--top-p") svc->defaults.top_p = std::atof(next().c_str());
         else if (a == "--top-k") svc->defaults.top_k = std::atoi(next().c_str());
         else if (a == "--min-p") svc->defaults.min_p = std::atof(next().c_str());
+        else if (a == "--no-spec") spec = false;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (pack.empty() || tok_path.empty()) {
         std::fprintf(stderr, "usage: duet-server --pack MODEL.strata --tokenizer MODEL.gguf [--host H] [--port P] [--ctx N] [--batch N]\n"
-                             "                   [--checkpoints N] [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P]\n");
+                             "                   [--checkpoints N] [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
     std::string err;
     if (!svc->tk.load_gguf(tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
     EngineOpts o;
-    o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts;
+    o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec;
     if (!svc->eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
     svc->max_ctx = ctx; svc->vocab = svc->eng.config().vocab; svc->model_name = name;
     svc->set_slots(ckpts);
+    svc->spec_on = spec && svc->eng.has_drafter();
     g_svc = svc;
     // warm up (graph capture, first-launch costs)
-    { std::vector<float> lg; PrepStats ps; std::vector<int32_t> w = svc->tk.encode("Hello"); svc->prepare(w, lg, ps, err); int32_t am; svc->step(w[0], nullptr, am, err); }
+    { std::vector<float> lg; PrepStats ps; std::vector<int32_t> w = svc->tk.encode("Hello"); svc->prepare(w, lg, ps, err); int32_t am; svc->step(w[0], nullptr, am, err);
+      if (svc->spec_on && !svc->eng.prepare_speculative(err)) { std::fprintf(stderr, "spec graphs: %s\n", err.c_str()); svc->spec_on = false; } }
 
     signal(SIGPIPE, SIG_IGN);
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -606,7 +647,8 @@ int main(int argc, char** argv) {
     addr.sin_port = htons((uint16_t) port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad host %s\n", host.c_str()); return 1; }
     if (::bind(srv, (sockaddr*) &addr, sizeof addr) != 0 || ::listen(srv, 64) != 0) { std::perror("bind/listen"); return 1; }
-    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (ctx %d, batch %d, %d checkpoints)\n", name.c_str(), host.c_str(), port, ctx, batch, ckpts);
+    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (ctx %d, batch %d, %d checkpoints, speculative %s)\n", name.c_str(),
+                 host.c_str(), port, ctx, batch, ckpts, svc->spec_on ? "on" : "off");
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;

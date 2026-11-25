@@ -32,6 +32,7 @@ struct EngineOpts {
     int max_ctx = 8192;
     int max_batch = 2048;  // prefill chunk (tokens per batched forward); also the rollback slack of the SWA rings
     int max_checkpoints = 4;
+    bool drafter = false;  // load the pack's DSpark drafter (speculative decoding); its context is kept for every token
     bool verbose = true;
 };
 
@@ -56,6 +57,19 @@ public:
     bool restore_checkpoint(int slot, int& pos, std::string& err);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
+
+    // ---- speculative decoding
+    // Forward of m <= 16 tokens at [pos, pos + m) without advancing the conv histories: argmax[i] (and optionally
+    // logits rows, m x vocab) is the prediction after tokens[0..i]. KV for all m positions is written.
+    bool verify(const int32_t* tokens, int m, int pos, float* logits, int32_t* argmax, std::string& err);
+    // Accept the first n tokens of the last verify (1 <= n <= m): the state then equals n decode() calls.
+    bool commit(int n, std::string& err);
+    // DSpark: draft nd <= 7 tokens after `anchor` (input token at `pos`, not yet processed) and verify [anchor, drafts]
+    // in one forward (state as after verify(); call commit()).
+    bool spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err);
+    bool has_drafter() const;
+    // record the draft graph and the verify graphs (m = 2..8) ahead of time
+    bool prepare_speculative(std::string& err);
     void reset();
 
 private:
