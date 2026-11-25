@@ -18,6 +18,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(duet_core STATIC
   src/pack.cpp
   src/tokenizer.cpp
+  src/chat.cpp
   src/ink_engine.cu
 )
 target_include_directories(duet_core PUBLIC src)
@@ -29,3 +30,6 @@ set_source_files_properties(src/ink_engine.cu PROPERTIES OBJECT_DEPENDS "${DUET_
 
 add_executable(duet src/main.cpp)
 target_link_libraries(duet PRIVATE duet_core)
+
+add_executable(duet-server src/server.cpp)
+target_link_libraries(duet-server PRIVATE duet_core)
