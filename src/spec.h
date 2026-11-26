@@ -26,10 +26,13 @@ struct SpecPolicy {
     int plain_run = 0;
     int probe_every = 32;               // plain steps between probe rounds; doubles after each probe that does not pay
     bool probing = false;
+    int probe_nd = 1;                   // drafts per probe (a 2-token verify costs ~1.6 plain tokens, a 4-token one ~2.5)
     int max_nd = 7;                     // DSpark drafts at most 7; prompt lookup up to ND_MAX
 
-    double pooled() const {             // pooled hazard with an optimistic prior (1 rejection per 7 drafts)
-        double r = 7.0, f = 1.0;
+    double prior_r = 7.0, prior_f = 1.0;   // pooled-hazard prior (draws, rejections)
+    double decay = 0.9;                 // per-round decay of the acceptance evidence
+    double pooled() const {             // pooled hazard with a prior (default optimistic: 1 rejection per 7 drafts)
+        double r = prior_r, f = prior_f;
         for (int k = 1; k <= ND_MAX; ++k) { r += risk[k]; f += fail[k]; }
         return f / r;
     }
@@ -68,14 +71,14 @@ struct SpecPolicy {
             const double r = expect(nd) / round_time(nd);
             if (r > best_rate) { best_rate = r; best = nd; }
         }
-        if (best == 0 && ++plain_run >= probe_every) { plain_run = 0; probing = true; return std::min(limit, 3); }   // probe
+        if (best == 0 && ++plain_run >= probe_every) { plain_run = 0; probing = true; return std::min(limit, probe_nd); }   // probe
         if (best) plain_run = 0;
         return best;
     }
     double rate(int nd) const { return expect(nd) / round_time(nd); }
     double plain_rate() const { return 1.0 / (t_plain > 0 ? t_plain : 0.0123); }
     void on_round(int nd, int accepted, double dt) {
-        for (int k = 1; k <= ND_MAX; ++k) { risk[k] *= 0.9; fail[k] *= 0.9; }
+        for (int k = 1; k <= ND_MAX; ++k) { risk[k] *= decay; fail[k] *= decay; }
         for (int k = 1; k <= std::min(accepted + 1, nd); ++k) risk[k] += 1.0;
         if (accepted < nd) fail[accepted + 1] += 1.0;
         t_round[nd] = t_round[nd] > 0 ? 0.8 * t_round[nd] + 0.2 * dt : dt;
@@ -97,7 +100,7 @@ struct SpecPolicy {
     }
 };
 
-inline SpecPolicy lookup_policy() { SpecPolicy p; p.draft_cost = 0.0; p.max_nd = SpecPolicy::ND_MAX; return p; }
+inline SpecPolicy lookup_policy() { SpecPolicy p; p.draft_cost = 0.0; p.max_nd = SpecPolicy::ND_MAX; p.probe_nd = 3; return p; }
 // prompt-lookup rounds keep separate statistics for short and long matched suffixes: a long match (copying code or a
 // quoted passage) is far more reliable than a 4-gram hit in prose
 constexpr int LOOKUP_LONG = 12;

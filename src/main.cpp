@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
         const char* vm = std::getenv("DUET_VM");
         for (int m = vm ? std::atoi(vm) : 1; m <= (vm ? std::atoi(vm) : 16); ++m) {
             eng.verify(ids.data() + P, m, P, nullptr, am.data(), err);
-            const int iters = vm ? 50 : 10;
+            const int iters = std::getenv("DUET_VITERS") ? std::atoi(std::getenv("DUET_VITERS")) : vm ? 50 : 10;
             const double t0 = now_s();
             for (int it = 0; it < iters; ++it) eng.verify(ids.data() + P, m, P, nullptr, am.data(), err);
             std::printf("[vcheck] verify M=%2d: %.2f ms\n", m, (now_s() - t0) * 1000.0 / iters);

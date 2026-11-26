@@ -97,6 +97,8 @@ struct VBuf {
     float *pm, *pl, *po;
     float *sk, *sv, *sa, *sm;      // staged conv inputs [n_visits][VMT][C]
     float* recv; unsigned* flag;   // [2][VMT*D], [2][ARV_NB] (written by the peer)
+    unsigned* flag2;               // [2][VMT][16] per-row slice flags of k_armix_v (written by the peer)
+    float *msgs_all, *mt, *minv, *mmpart, *cin[3], *cmlp; unsigned *mmctr, *ctrctr;   // per-pass controller messages (fuse_ctrl)
     float* taps[4];                // [VMT][D] target hidden states at visits 5, 23, 41 and the final norm
     unsigned* routectr;   // k_route_v ticket
     float *gc, *gm, *inv, *mixpart; unsigned* mixctr;   // controller halves [4][VMT][64], inverse RMS [8][VMT], mix scratch
@@ -450,6 +452,8 @@ struct InkEngine::Impl {
     bool attn_small = [] { const char* e = std::getenv("DUET_ATTN_SMALL"); return !e || std::atoi(e) != 0; }();
     int attn_small4 = [] { const char* e = std::getenv("DUET_ATTN4"); return e ? std::atoi(e) : 16; }();
     int attn_small2 = [] { const char* e = std::getenv("DUET_ATTN2"); return e ? std::atoi(e) : 2; }();
+    int gu_tg4 = [] { const char* e = std::getenv("DUET_GUTG4"); return e ? std::atoi(e) : 7; }();
+    bool route_v4 = [] { const char* e = std::getenv("DUET_ROUTE_V4"); return !e || std::atoi(e) != 0; }();
     bool route_v = [] { const char* e = std::getenv("DUET_ROUTE_V"); return !e || std::atoi(e) != 0; }();
     bool router3 = [] { const char* e = std::getenv("DUET_ROUTER3"); return !e || std::atoi(e) != 0; }();
     int fuse_ar = [] { const char* e = std::getenv("DUET_FUSE_AR"); return e ? std::atoi(e) : 1; }();
@@ -1192,11 +1196,15 @@ struct InkEngine::Impl {
             b.pm = dalloc<float>(np); b.pl = dalloc<float>(np); b.po = dalloc<float>(np * HD);
             b.sk = dalloc<float>((size_t) c.n_visits * VMT * LKD); b.sv = dalloc<float>((size_t) c.n_visits * VMT * LKD);
             b.sa = dalloc<float>((size_t) c.n_visits * RD); b.sm = dalloc<float>((size_t) c.n_visits * RD);
-            b.recv = dalloc<float>(2 * RD); b.flag = dalloc<unsigned>(2 * ARV_NB);
+            b.recv = dalloc<float>(2 * RD); b.flag = dalloc<unsigned>(2 * ARV_NB); b.flag2 = dalloc<unsigned>(2 * VMT * 16);
             for (auto& p : b.taps) p = dalloc<float>(RD);
             gv_part[g] = dalloc<float>(GV_PART); gv_ctr[g] = dalloc<unsigned>(GV_CTRS);
             b.gc = dalloc<float>(4 * VMT * 64); b.gm = dalloc<float>(4 * VMT * 64); b.inv = dalloc<float>(8 * VMT);
             b.mixpart = dalloc<float>((size_t) VMT * MIX_PART); b.mixctr = dalloc<unsigned>(VMT);
+            b.msgs_all = dalloc<float>(48 * RD); b.mt = dalloc<float>(48 * CMT); b.minv = dalloc<float>(48 * VMT);
+            b.mmpart = dalloc<float>((size_t) 12 * VMT * MIX_PART); b.mmctr = dalloc<unsigned>(12 * VMT);
+            for (auto& p : b.cin) p = dalloc<float>(RD);
+            b.cmlp = dalloc<float>(RD); b.ctrctr = dalloc<unsigned>(32);
         }
         CK(cudaMallocHost(&h_vio, 64 * sizeof(int32_t)));
         CK(cudaMallocHost(&h_vbest, 4 * VMT * sizeof(float)));
@@ -1210,6 +1218,41 @@ struct InkEngine::Impl {
     void gemv_v(Shard& s, std::initializer_list<GV> segs, int M, float softcap = 0.f) { gemv_vec(s, std::vector<GV>(segs), M, softcap); }
     void gemv_vec(Shard& s, const std::vector<GV>& segs, int M, float softcap = 0.f) {
         const int MT = gv_mt(M);
+        if (M <= 4) {   // warp-per-row kernels: 2 rows per warp up to 3 tokens, 4 at 4 (measured), int8 rows 1 per warp
+            bool ok = true, nofmt2 = true;
+            for (const GV& g : segs) { ok = ok && g.cols % 8 == 0 && g.ldw % 8 == 0 && g.ldx % 4 == 0; nofmt2 = nofmt2 && g.fmt != 2; }
+            if (ok && nofmt2) {
+                const int rp = M <= 3 ? 2 : 4, rpb = 8 * rp;
+                GvArgs a{}; int blk = 0;
+                for (const GV& g : segs) {
+                    if (a.nseg == GV_MAXSEG) throw std::runtime_error("gemv_v: too many segments");
+                    a.s[a.nseg++] = GvSeg{g.W, g.sc, g.x, g.y, g.rows, g.cols, g.ldw, g.ldx, g.ldy, g.fmt, g.accum, g.cols, 1,
+                                          (g.rows + rpb - 1) / rpb, rpb, blk, nullptr, nullptr};
+                    blk += (g.rows + rpb - 1) / rpb;
+                }
+                a.M = M; a.softcap = softcap;
+                if (M == 1) k_gemv_wr<1, 2><<<blk, 256, 0, s.st>>>(a);
+                else if (M == 2) k_gemv_wr<2, 2><<<blk, 256, 0, s.st>>>(a);
+                else if (M == 3) k_gemv_wr<3, 2><<<blk, 256, 0, s.st>>>(a);
+                else k_gemv_wr<4, 4><<<blk, 256, 0, s.st>>>(a);
+                return;
+            }
+            if (ok && M <= 2) {
+                GvArgs a{}; int blk = 0;
+                for (const GV& g : segs) {
+                    if (a.nseg == GV_MAXSEG) throw std::runtime_error("gemv_v: too many segments");
+                    a.s[a.nseg++] = GvSeg{g.W, g.sc, g.x, g.y, g.rows, g.cols, g.ldw, g.ldx, g.ldy, g.fmt, g.accum, g.cols, 1,
+                                          (g.rows + 7) / 8, 8, blk, nullptr, nullptr};
+                    blk += (g.rows + 7) / 8;
+                }
+                a.M = M; a.softcap = softcap;
+                if (M == 1) k_gemv_w<1><<<blk, 256, 0, s.st>>>(a);
+                else if (M == 2) k_gemv_w<2><<<blk, 256, 0, s.st>>>(a);
+                else if (M == 3) k_gemv_w<3><<<blk, 256, 0, s.st>>>(a);
+                else k_gemv_w<4><<<blk, 256, 0, s.st>>>(a);
+                return;
+            }
+        }
         if (gv_rowlane && MT >= 8) {   // measured: wins at 16 tokens from ~1k rows, at 8 tokens only for the unembed
             int rows = 0;
             for (const GV& g : segs) rows += g.rows;
@@ -1297,7 +1340,24 @@ struct InkEngine::Impl {
             a.out[i] = outs[i]; a.nw[i] = i < (int) nw.size() ? nw[i] : nullptr; a.inv[i] = i < (int) inv.size() ? inv[i] : nullptr;
         }
         a.part = b.mixpart; a.ctr = b.mixctr;
+        const int g = (int) (&s - sh);
+        if (vpend[g].on) {   // the pending all-reduce runs in the same kernel
+            vpend[g].on = false;
+            vpend[g].a.m = a;
+            k_armix_v<<<dim3(MIX_NB, M), MIX_T, 0, s.st>>>(vpend[g].a);
+            return;
+        }
         k_mix_v<<<dim3(MIX_NB, M), MIX_T, 0, s.st>>>(a);
+    }
+    // verify all-reduces are deferred into the next depth mix (k_armix_v); anything else in between flushes them first
+    struct PendArV { bool on = false; ArMixVArgs a; int M = 0; };
+    PendArV vpend[NG];
+    int fuse_arv = [] { const char* e = std::getenv("DUET_FUSE_ARV"); return e ? std::atoi(e) : 1; }();
+    void flush_arv(int g) {
+        if (!vpend[g].on) return;
+        vpend[g].on = false;
+        vpend[g].a.m.ns = 0;
+        k_armix_v<<<dim3(MIX_NB, vpend[g].M), MIX_T, 0, sh[g].st>>>(vpend[g].a);
     }
     // controllers j in js: out_j = (1 - tanh(Wf g)) cur_j + tanh(Wg g) msg_j, g = Wd [rms(cur_j), rms(msg_j)];
     // the Wd halves run as GEMV segments on the raw rows, the inverse RMS (ic, im) comes from the mixes
@@ -1320,9 +1380,54 @@ struct InkEngine::Impl {
     }
     void ar_v(int g, int idx, int M, float* hist, const float* cw, float* cur, float* block_dst, int boundary, float* stage, bool moe = false) {
         VBuf& b = vb[g]; VBuf& p = vb[1 - g];
+        flush_arv(g);
+        if (fuse_arv) {
+            ArMixVArgs f{};
+            f.local = b.part; f.peer_recv = p.recv; f.own_recv = b.recv; f.peer_flag = p.flag2; f.own_flag = b.flag2;
+            f.base = b.base; f.idx = idx; f.hist = hist; f.cw = cw; f.cur = cur; f.block_dst = block_dst; f.boundary = boundary;
+            f.stage = stage; f.tap = nullptr;
+            if (moe) { f.ybuf = b.ybuf; f.posof = b.posof; f.wts = b.wts; }
+            vpend[g].on = true; vpend[g].a = f; vpend[g].M = M;
+            return;
+        }
         ArVArgs a{b.part, p.recv, b.recv, p.flag, b.flag, b.base, idx, M, hist, cw, cur, block_dst, boundary, stage, nullptr,
                   moe ? b.ybuf : nullptr, b.posof, b.wts};
         k_ar_v<<<ARV_NB, ARV_T, 0, sh[g].st>>>(a);
+    }
+    int cdown_max = [] { const char* e = std::getenv("DUET_CDOWN"); return e ? std::atoi(e) : 4; }();
+    int cmsg_max = [] { const char* e = std::getenv("DUET_CMSG"); return e ? std::atoi(e) : 2; }();
+    int ctrlv_max = [] { const char* e = std::getenv("DUET_CTRLV"); return e ? std::atoi(e) : 16; }();
+    void pass_messages_v(int g, const Plan& pl, int M) {
+        Shard& s = sh[g]; VBuf& b = vb[g];
+        const size_t RD = (size_t) VMT * D;
+        const int ncore = c.core_end - c.core_start;
+        if (ncore > 12) throw std::runtime_error("pass_messages: too many core layers");
+        MixVMultiArgs mm{};
+        std::vector<GV> segs;
+        for (int i = 0; i < ncore; ++i) {
+            MixVArgs& a = mm.m[i];
+            int ns = 0;
+            for (int y : pl.bank) a.s[ns++] = b.blocks + (size_t) y * RD;
+            a.s[ns++] = b.bank_out;
+            if (ns > MIX_MAXS) throw std::runtime_error("mix: too many states");
+            a.ns = ns; a.q = s.msg_q[c.core_start + i]; a.nq = 4; a.eps = c.eps;
+            for (int j = 0; j < 4; ++j) {
+                const int ci = i * 4 + j;
+                a.out[j] = b.msgs_all + (size_t) ci * RD; a.inv[j] = b.minv + ci * VMT;
+                segs.push_back(GV{s.L[c.core_start + i].cw[j][0] + D, nullptr, a.out[j], b.mt + (size_t) ci * CMT, 64, D, 2 * D, D, 65, 1, 0});
+            }
+            a.part = b.mmpart + (size_t) i * VMT * MIX_PART; a.ctr = b.mmctr + i * VMT;
+        }
+        k_mix_multi_v<<<dim3(MIX_NB, M, ncore), MIX_T, 0, s.st>>>(mm);
+        if (M <= cmsg_max) {
+            CtrlMsgVArgs cm{};
+            for (int i = 0; i < ncore * 4; ++i) { cm.msg[i] = segs[i].x; cm.wd[i] = (const float*) segs[i].W - D; }
+            cm.mt = b.mt; cm.M = M;
+            k_ctrl_msg_v<<<dim3(64, ncore * 4), 256, 0, s.st>>>(cm);
+            return;
+        }
+        for (size_t i0 = 0; i0 < segs.size(); i0 += GV_MAXSEG)
+            gemv_vec(s, std::vector<GV>(segs.begin() + i0, segs.begin() + std::min(segs.size(), i0 + GV_MAXSEG)), M);
     }
     void vvisit(int g, int v, Plan& pl, int M, int ar0) {
         Shard& s = sh[g]; VBuf& b = vb[g];
@@ -1340,14 +1445,49 @@ struct InkEngine::Impl {
         float* inv_in = b.inv;                 // [3][VMT]
         float* inv_msg = b.inv + 3 * VMT;      // [4][VMT]
         float* inv_mlp = b.inv + 7 * VMT;
+        const bool cf = ctrl && fuse_ctrl && M <= ctrlv_max;
         if (x.ip > 0) mix_v(s, b, st, s.attn_q[x.ip], nin, {b.in[0], b.in[1], b.in[2]}, ctrl ? std::vector<const float*>{} : nws,
-                            ctrl ? std::vector<float*>{inv_in, inv_in + VMT, inv_in + 2 * VMT} : std::vector<float*>{}, M);
+                            ctrl && !(cf && M <= cdown_max) ? std::vector<float*>{inv_in, inv_in + VMT, inv_in + 2 * VMT} : std::vector<float*>{}, M);
         else {
+            flush_arv(g);
             NormArgs n{}; n.eps = c.eps; n.n = nin;
             for (int j = 0; j < nin; ++j) { n.x[j] = b.cur; n.w[j] = nws[j]; n.y[j] = b.in[j]; }
             k_rmsnorm_mv<<<dim3(M, nin), 256, 0, s.st>>>(n);
         }
-        if (ctrl) {
+        auto ctrlx = [&](std::initializer_list<int> js, const float* const* cu, const float* const* ic, float* const* y, int ci0) {
+            const int li = x.ip - c.core_start;
+            CtrlM3Args a{};
+            std::vector<GV> segs;
+            int i = 0;
+            for (int j : js) {
+                const int ci = li * 4 + j;
+                float* gc = b.gc + (size_t) i * VMT * 64;
+                segs.push_back(GV{W.cw[j][0], nullptr, cu[i], gc, 64, D, 2 * D, D, 64, 1, 0});
+                a.cur[i] = cu[i]; a.msg[i] = b.msgs_all + (size_t) ci * RD; a.wg[i] = W.cw[j][1]; a.wf[i] = W.cw[j][2];
+                a.gc[i] = gc; a.mt[i] = b.mt + (size_t) ci * CMT; a.ic[i] = ic[i]; a.im[i] = b.minv + ci * VMT;
+                a.out[i] = b.ctrl_out[i]; a.y[i] = y[i]; a.nw[i] = j == 3 ? W.mlp_norm : swa ? W.attn_norm : nws[j];
+                ++i;
+            }
+            a.eps = c.eps; a.ctr = b.ctrctr + ci0; a.M = M;
+            if (M <= cdown_max) {   // decode-style: block per gate row (split K), all tokens
+                CtrlXVArgs d{};
+                for (int k = 0; k < i; ++k) { d.cur[k] = a.cur[k]; d.wd[k] = (const float*) segs[k].W; d.mt[k] = a.mt[k]; d.im[k] = a.im[k]; }
+                d.gate = b.cgate; d.eps = c.eps; d.M = M;
+                k_ctrl_down2_v<<<dim3(64, i), 256, 0, s.st>>>(d);
+                a.gate = b.cgate;
+            } else gemv_vec(s, segs, M);
+            const dim3 gr(D / 8, i);
+            if (M == 1) k_ctrl_out3_v<1><<<gr, 256, 0, s.st>>>(a);
+            else if (M == 2) k_ctrl_out3_v<2><<<gr, 256, 0, s.st>>>(a);
+            else if (M <= 4) k_ctrl_out3_v<4><<<gr, 256, 0, s.st>>>(a);
+            else if (M <= 8) k_ctrl_out3_v<8><<<gr, 256, 0, s.st>>>(a);
+            else k_ctrl_out3_v<16><<<gr, 256, 0, s.st>>>(a);
+        };
+        if (cf) {
+            const float* cu[3] = {b.in[0], b.in[swa ? 0 : 1], b.in[swa ? 0 : 2]};
+            const float* ic[3] = {inv_in, inv_in + (swa ? 0 : 1) * VMT, inv_in + (swa ? 0 : 2) * VMT};
+            ctrlx({0, 1, 2}, cu, ic, b.cin, 0);
+        } else if (ctrl) {
             std::vector<const float*> bs;
             for (int y : pl.bank) bs.push_back(blk(y));
             bs.push_back(b.bank_out);
@@ -1363,9 +1503,9 @@ struct InkEngine::Impl {
             for (int j = 0; j < 3; ++j) { n.x[j] = b.ctrl_out[j]; n.w[j] = swa ? W.attn_norm : nws[j]; n.y[j] = b.in[j]; }
             k_rmsnorm_mv<<<dim3(M, 3), 256, 0, s.st>>>(n);
         }
-        const float* x0 = b.in[0];
-        const float* x1 = (swa && !ctrl) ? b.in[0] : b.in[1];
-        const float* x2 = (swa && !ctrl) ? b.in[0] : b.in[2];
+        const float* x0 = cf ? b.cin[0] : b.in[0];
+        const float* x1 = cf ? b.cin[1] : (swa && !ctrl) ? b.in[0] : b.in[1];
+        const float* x2 = cf ? b.cin[2] : (swa && !ctrl) ? b.in[0] : b.in[2];
         float* skv = b.sk + (size_t) v * VMT * LKD;
         float* svv = b.sv + (size_t) v * VMT * LKD;
         if (swa) gemv_v(s, {{W.wq, nullptr, x0, b.q, LQD, D, D, D, LQD, 0, 0}, {W.wg, nullptr, x0, b.gate, LQD, D, D, D, LQD, 0, 0},
@@ -1392,8 +1532,13 @@ struct InkEngine::Impl {
         if (x.boundary) st2.push_back(blk(x.slot));
         st2.push_back(b.cur);
         mix_v(s, b, st2, s.mlp_q[x.ip], 1, {b.mlp_in}, ctrl ? std::vector<const float*>{} : std::vector<const float*>{W.mlp_norm},
-              ctrl ? std::vector<float*>{inv_mlp} : std::vector<float*>{}, M);
-        if (ctrl) {
+              ctrl && !(cf && M <= cdown_max) ? std::vector<float*>{inv_mlp} : std::vector<float*>{}, M);
+        if (cf) {
+            const float* cu[1] = {b.mlp_in};
+            float* y[1] = {b.cmlp};
+            const float* ic[1] = {inv_mlp};
+            ctrlx({3}, cu, ic, y, 16);
+        } else if (ctrl) {
             const float* cu[1] = {b.mlp_in};
             const float* ms[1] = {b.msgs + 3 * RD};
             const float* ic[1] = {inv_mlp};
@@ -1402,21 +1547,26 @@ struct InkEngine::Impl {
             NormArgs n{}; n.eps = c.eps; n.n = 1; n.x[0] = b.ctrl_out[0]; n.w[0] = W.mlp_norm; n.y[0] = b.mlp_in;
             k_rmsnorm_mv<<<dim3(M, 1), 256, 0, s.st>>>(n);
         }
+        const float* mlp_x = cf ? b.cmlp : b.mlp_in;
         if (route_v && M <= 4) {   // one kernel; its per-token loop loses to the batched GEMV beyond 4 tokens
-            RouteVArgs ra{W.router, b.mlp_in, b.rlog, W.rbias, b.ids, b.wts, b.routectr, c.route_scale, M, b.cnt, b.off, b.list, b.posof, b.tiles};
-            k_route_v<<<32, 128, 0, s.st>>>(ra);
+            RouteVArgs ra{W.router, mlp_x, b.rlog, W.rbias, b.ids, b.wts, b.routectr, c.route_scale, M, b.cnt, b.off, b.list, b.posof, b.tiles};
+            if (route_v4) k_route_v4<<<8, 512, 0, s.st>>>(ra);
+            else k_route_v<<<32, 128, 0, s.st>>>(ra);
         } else {
-            gemv_v(s, {{W.router, nullptr, b.mlp_in, b.rlog, 128, D, D, D, 128, 1, 0}}, M);
+            gemv_v(s, {{W.router, nullptr, mlp_x, b.rlog, 128, D, D, D, 128, 1, 0}}, M);
             k_topk_m<<<(M + 7) / 8, 256, 0, s.st>>>(b.rlog, W.rbias, b.ids, b.wts, M, c.route_scale);
             k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, VMT, M * TOPK);
         }
-        ExpMArgs ea{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, M * TOPK, b.mlp_in, b.act, b.ybuf,
+        ExpMArgs ea{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, M * TOPK, mlp_x, b.act, b.ybuf,
                     c.situ_beta, c.situ_lb};
         if (W.efmt == 0) {
             if (exp_v2) {   // single-token tiles exactly as decode, the rest with the weights decoded once per token pair
                 k_exp_gu_m1<<<dim3(LINTER / 16, M * TOPK), 256, 0, s.st>>>(ea);
                 ExpMArgs eb = ea; eb.skip1 = 1;
-                k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(eb);
+                if (M > 1) {
+                    if (M >= gu_tg4) k_exp_gu_m<0, 4><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(eb);
+                    else k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(eb);
+                }
             } else k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(ea);
             if (exp_v2) k_exp_dn_m2<<<dim3(D / 256, M * TOPK), 256, 0, s.st>>>(ea);
             else k_exp_dn_m<0><<<dim3(D / DN_RB, M * TOPK), 256, 0, s.st>>>(ea);
@@ -1440,21 +1590,27 @@ struct InkEngine::Impl {
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.visit_phys[v], pass = c.visit_pass[v];
             if (v == c.core_start) {
-                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaMemcpyAsync(vb[g].prelude, vb[g].cur, nb, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); flush_arv(g); CK(cudaMemcpyAsync(vb[g].prelude, vb[g].cur, nb, cudaMemcpyDeviceToDevice, sh[g].st)); }
                 pl.prelude_blocks = pl.blocks;
             }
             if (ip == c.core_start && pass > 0) {
                 pl.bank.assign(pl.blocks.begin() + pl.prelude_blocks.size() + 1, pl.blocks.end());
                 for (int g = 0; g < NG; ++g) {
                     CK(cudaSetDevice(sh[g].dev));
+                    flush_arv(g);
                     CK(cudaMemcpyAsync(vb[g].bank_out, vb[g].cur, nb, cudaMemcpyDeviceToDevice, sh[g].st));
                     CK(cudaMemcpyAsync(vb[g].cur, vb[g].prelude, nb, cudaMemcpyDeviceToDevice, sh[g].st));
+                    if (fuse_ctrl && M <= ctrlv_max) pass_messages_v(g, pl, M);
                 }
                 pl.blocks = pl.prelude_blocks;
             }
             const int tap = tap_index(v);
             if (tap >= 0 && ds_on)
-                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaMemcpyAsync(vb[g].taps[tap], vb[g].cur, nb, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                for (int g = 0; g < NG; ++g) {
+                    CK(cudaSetDevice(sh[g].dev));
+                    if (vpend[g].on && !vpend[g].a.tap) vpend[g].a.tap = vb[g].taps[tap];
+                    else { flush_arv(g); CK(cudaMemcpyAsync(vb[g].taps[tap], vb[g].cur, nb, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                }
             for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); vvisit(g, v, pl, M, ar); }
             ar += 2;
             if (ip % c.block == 0) { pl.blocks.push_back(pl.next_slot++); if (pl.next_slot > 16) { err = "block slots"; return false; } }
@@ -1471,6 +1627,7 @@ struct InkEngine::Impl {
             k_argmax_m<<<M, 1024, 0, s.st>>>(b.logits, VLOC, nvalid, VLOC * g, b.bestv, b.besti);
             if (ds_on) ds_ingest(g, (const float* const*) b.taps, b.hn, M, b.pos, 0);
         }
+        for (int g = 0; g < NG; ++g) if (vpend[g].on) { err = "unconsumed verify all-reduce"; return false; }
         return true;
     }
     // record (without running) the verify graphs for M = 2..8 and the draft graph

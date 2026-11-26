@@ -11,9 +11,9 @@ batched GEMM prefill, and an OpenAI-compatible server with prefix reuse.
 |---|---|---|---|
 | decode, 512 ctx | **89.5 t/s** | 62.6 t/s | plain decode (one token per forward) |
 | decode, 32k ctx | **77.4 t/s** | 52.0 t/s | |
-| speculative (DSpark), predictable text (corpus, P=512, 128 tokens) | **176 t/s** | 131 t/s on `real512` | 8 tokens / round, output identical to greedy; prompts differ |
-| speculative, code edit that echoes its input (server, `rename`) | **148–163 t/s** greedy, 142–145 t/s at T=0.6 | 186 t/s on `real512` + lookup | prompt lookup verifies up to 16 tokens / round; plain decode is 90 |
-| speculative, ordinary chat (server) | 84–85 t/s greedy, 78–81 t/s sampled | 72.6 t/s (C++ chat) | drafting rarely pays; `--no-spec` gives 91 / 82 |
+| speculative (DSpark), predictable text (corpus, P=512, 128 tokens) | **179 t/s** | 131 t/s on `real512` | 8 tokens / round, output identical to greedy; prompts differ |
+| speculative, code edit that echoes its input (server, `rename`) | **164–182 t/s** greedy, 143–151 t/s at T=0.6 | 186 t/s on `real512` + lookup | prompt lookup verifies up to 16 tokens / round; plain decode is 90 |
+| speculative, ordinary chat (server) | 87–90 t/s greedy, 79–82 t/s sampled | 72.6 t/s (C++ chat) | drafting rarely pays; `--no-spec` gives 91 / 82 |
 | prefill, 512-token prompt | **877–882 t/s** | 878 t/s | one 512-token chunk |
 | prefill, 2k–8k prompt | **829–888 t/s** | — | 2048-token chunks |
 | prefill, 32k prompt | **814 t/s** (942 t/s with `DUET_FP16_ATTN=1`) | 790 t/s | |
@@ -50,9 +50,14 @@ kernel, 32k prefill 814 → 942 t/s, but the 32k p99 KLD rises from 0.011 to 0.0
   norm) is ingested for every target token, in decode, prefill and verification. A draft round forwards the 8-slot block,
   screens the vocabulary half on each GPU with an int8 copy of the unembedding, and walks the Markov head over the
   candidates, exchanging each step's winner with the peer. Verification is a forward of up to 16 tokens in one CUDA graph
-  per length (multi-row GEMV — a row-per-lane kernel streaming 128-byte lines at 9–16 tokens —, multi-query split-K
-  attention in tiles of 2 or 4 tokens, token-grouped expert kernels — experts selected by a single token use the decode
-  kernel, a row-per-lane down projection —, routing + grouping in one kernel for up to 4 tokens, P2P all-reduce) that writes
+  per length, structured like decode: each all-reduce runs in the same kernel as the following depth mix (rows exchanged
+  per column slice; a row waits for the peer's slices of the 3 rows before it, which the causal short conv reads), the
+  controller messages and their gate halves are computed once per pass, a controller is two kernels per visit (gate,
+  then all tokens' output rows with the input norms done by the last block). GEMVs keep the decode kernel's layout up to
+  4 tokens (2–4 rows per warp so each activation load serves several rows), then a multi-row kernel staging x in shared
+  memory, and a row-per-lane kernel streaming 128-byte lines at 9–16 tokens. Attention is multi-query split-K in tiles of
+  2 or 4 tokens; experts are token-grouped (experts selected by a single token use the decode kernel, a row-per-lane down
+  projection); routing + top-8 + grouping run in one 512-thread kernel for up to 4 tokens. The forward writes
   KV for every row but stages conv-history inputs until the accepted count is committed, so a partial accept leaves
   exactly the state of that many decode steps (checked against sequential decode: KLD ~1e-9). Prompt-lookup drafts
   (n-gram continuation from the context, up to 15 tokens) are verified the same way. An adaptive policy keeps decayed
@@ -113,17 +118,21 @@ duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokeni
   sequence shares their prefix; a host-memory store with global-attention KV would let unrelated conversations
   share a cached system prompt.
 * Short prompt suffixes pay ~100 ms of launch overhead in the prefill path (eager launches).
-* Speculation pays on predictable or copied text; on ordinary chat (DSpark acceptance ~0.45 greedy, ~0.1 sampled) a
-  verify costs about 16.5 ms + 3–4 ms per extra token (vs 11.2 ms per plain token), so the policy mostly decodes plainly
-  and loses 3–7 % to probing; `--no-spec` avoids that. The token-grouped gate/up expert kernel of the verify path is
-  the largest remaining verify cost (all attempted rewrites were slower).
+* Speculation pays on predictable or copied text. On ordinary chat (DSpark acceptance ~0.45 greedy, ~0.1 sampled) it
+  cannot: a verify costs 13.7 / 18.3 / 27.5 / 40.8 / 66 ms for 1 / 2 / 4 / 8 / 16 tokens against 11.2 ms per plain
+  token, and drafting adds ~4 ms, so a 1-draft round at best ties two plain tokens. The policy decodes plainly and
+  probes with single drafts (0–4 % below `--no-spec`). Beyond the second token most of a verify's extra cost is expert
+  weights (distinct experts grow almost linearly with the tokens).
+* Expert gate/up for tiles shared by several tokens costs about as much per token as single-token tiles (~4 µs per
+  token-expert at 16 tokens, instruction-bound: nibble decode, activation reads and scales cost as much as streaming the
+  weight). Kernels that keep the weights in registers and loop the tokens (activations staged in shared memory,
+  decoded once per token group, 1–4 rows per activation load) all measured equal or slower; groups of 4 tokens instead
+  of 2 from 7 tokens up is the only gain kept. GEMVs at 9–16 tokens cost ~1.7x those at 8.
 * Decode is latency-bound: the weight reads (~2.35 GB per GPU per token) take about 40 % of a step. Fusing the attention
   merge into the attention kernel (last-block merge) and the router into the gate/up kernel (spin on a flag) both
   measured slower; prefetching the next projection's weights into L2 during the small kernels does not pay with the
   P100's 4 MB L2 (the prefetched lines are evicted by the GEMV's other rows before use). The SF4 gate/up kernel runs at
   ~36 µs per visit against ~29 µs for its loads alone; layouts that cut its shared-memory traffic gained under 5 %.
-* The verification path still issues ~2x the kernels of decode per visit (separate all-reduce and mix kernels,
-  per-visit message mixes); a 1-token verify costs 16.5 ms against 11.2 ms for a decode step.
 * 512-token prefill is bound by the fp16 expert GEMMs (~7 TFLOPS); 32k prefill by flash attention (fp32, 2.7 TFLOPS).
 * Qwen3.8-27B (Gated DeltaNet + gated attention, GGUF Q6_K) is not supported yet.
 * Images are not supported.
