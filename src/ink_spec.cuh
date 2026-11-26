@@ -631,7 +631,7 @@ __device__ __forceinline__ void am_span(const AttnMArgs& a, int P, int& k_lo, in
 }
 template <int MT>
 __global__ void __launch_bounds__(128) k_attn_m(AttnMArgs a) {
-    constexpr int NR = 3 * MT, RPT = NR / 8;
+    constexpr int NR = 3 * MT, RPT = (NR + 7) / 8;   // score rows per thread (g + 8i, the last group partial for MT < 8)
     __shared__ __align__(16) float qs[NR][HD + 4];
     __shared__ __align__(16) float ks[AM_KT][HD + 4];
     __shared__ __align__(16) float vs[AM_KT][HD];
@@ -645,7 +645,6 @@ __global__ void __launch_bounds__(128) k_attn_m(AttnMArgs a) {
     am_span(a, P, k_lo, k_hi, per, nact);
     if (sp >= nact) return;
     const int k0 = k_lo + sp * per, k1 = min(k_hi + 1, k0 + per);
-    static_assert(NR % 8 == 0, "rows");
     for (int i = t; i < NR * (HD / 4); i += 128) {
         const int row = i / (HD / 4), d4 = i % (HD / 4), m = row / 3, hq = kvh * 3 + row % 3;
         ((float4*) qs[row])[d4] = m < M ? *(const float4*) (a.q + (size_t) (m0 + m) * a.q_ld + hq * HD + 4 * d4) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -697,6 +696,7 @@ __global__ void __launch_bounds__(128) k_attn_m(AttnMArgs a) {
                 const float4 kv = ((const float4*) ks[kk])[d4];
 #pragma unroll
                 for (int i = 0; i < RPT; ++i) {
+                    if (g + 8 * i >= NR) break;
                     const float4 qv = ((const float4*) qs[g + 8 * i])[d4];
                     sc[i] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
                 }
@@ -704,6 +704,7 @@ __global__ void __launch_bounds__(128) k_attn_m(AttnMArgs a) {
 #pragma unroll
             for (int i = 0; i < RPT; ++i) {
                 const int row = g + 8 * i;
+                if (row >= NR) break;
                 const bool ok = kp < k1 && kp >= s_lo[row] && kp <= s_hi[row];
                 float b = 0.f;
                 if (ok && a.relpT) {
@@ -878,6 +879,7 @@ struct ExpMArgs {
     float* act;          // [M*8][576] in grouped order
     float* ybuf;         // [M*8][D]
     float situ_beta, situ_lb;
+    int skip1;           // k_exp_gu_m: leave the single-token tiles (to k_exp_gu_m1)
 };
 // Experts for a few tokens. Grids (row blocks, distinct experts): every weight word is decoded once (shared-memory
 // byte tables) and applied to all of the expert's tokens, whose activations are read through L1 (the block's warps
@@ -893,6 +895,7 @@ __global__ void __launch_bounds__(256) k_exp_gu_m(ExpMArgs a) {
     exp_luts_init(L);
     __syncthreads();
     const int e = tile & 255, n = a.cnt[e], o = a.off[e];
+    if (a.skip1 && n == 1) return;
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, p0 = (blockIdx.x * 8 + w) * GU_PW;
     const uint8_t* E = a.base + (size_t) e * a.stride;
     const float og = FMT == 0 ? a.outer[e].x : 1.f;
@@ -956,6 +959,107 @@ __global__ void __launch_bounds__(256) k_exp_gu_m(ExpMArgs a) {
                 const float gg = warp_sum(g[q][jj]) * og, uu = warp_sum(u[q][jj]) * og;
                 if (l == 0) a.act[(size_t) (o + j0 + jj) * LINTER + p0 + q] = situ(gg, uu, a.situ_beta, a.situ_lb);
             }
+    }
+}
+// Routing of M <= 16 tokens in one kernel: router logits (warp per expert row, the weights loaded once, each token's dot
+// in k_router3's order, so verification routes exactly like decode), then in the last block: rank-based top-8 per token
+// and the expert grouping of k_moe_group (tiles of up to 16 rows; deterministic list order). grid 32, 128 threads.
+struct RouteVArgs { const float* W; const float* x; float* logits; const float* bias; int* ids; float* wts; unsigned* ctr;
+                    float route_scale; int M; int* cnt; int* off; int* list; int* posof; int* tiles; };
+__global__ void __launch_bounds__(128) k_route_v(RouteVArgs a) {
+    __shared__ bool last;
+    __shared__ int sid[VMT * TOPK], h[128], o[128];
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, row = blockIdx.x * 4 + w, M = a.M;
+    {
+        const float4* wr = (const float4*) (a.W + (size_t) row * D);
+        float4 u[18];
+#pragma unroll
+        for (int k = 0; k < 18; ++k) u[k] = __ldg(wr + l + 32 * k);
+        for (int m = 0; m < M; ++m) {
+            const float4* x4 = (const float4*) (a.x + (size_t) m * D);
+            float4 xv[18];
+#pragma unroll
+            for (int k = 0; k < 18; ++k) xv[k] = x4[l + 32 * k];
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < 18; ++k) acc += u[k].x * xv[k].x + u[k].y * xv[k].y + u[k].z * xv[k].z + u[k].w * xv[k].w;
+            acc = warp_sum(acc);
+            if (l == 0) a.logits[m * 128 + row] = acc;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { __threadfence(); last = (atomicAdd(a.ctr, 1u) % 32u) == 31u; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int m = 0; m < M; ++m) {
+        topk_block128(a.logits + m * 128, a.bias, a.ids + m * TOPK, a.wts + m * TOPK, a.route_scale);
+        __syncthreads();
+    }
+    const int t = threadIdx.x, n = M * TOPK;
+    h[t] = 0;
+    __syncthreads();
+    if (t < n) { sid[t] = __ldcg(a.ids + t); atomicAdd(&h[sid[t]], 1); }
+    __syncthreads();
+    if (t == 0) { int s2 = 0; for (int e = 0; e < 128; ++e) { o[e] = s2; s2 += h[e]; } }
+    __syncthreads();
+    a.cnt[t] = h[t]; a.off[t] = o[t];
+    // tiles: one per expert present (<= 16 tokens each), in expert order; the rest -1
+    {
+        int ti = 0;
+        for (int e = 0; e < t; ++e) ti += h[e] > 0;
+        if (h[t] > 0) a.tiles[ti] = t;
+        int nt = 0;
+        for (int e = 0; e < 128; ++e) nt += h[e] > 0;
+        if (t >= nt && t < n) a.tiles[t] = -1;
+    }
+    if (t < n) {
+        const int e = sid[t];
+        int r = o[e];
+        for (int j = 0; j < t; ++j) r += sid[j] == e;
+        a.list[r] = t / TOPK;
+        a.posof[t] = r;
+    }
+}
+// gate/up for the tiles with a single token: k_exp_gu2's body verbatim (bit-identical to decode). grid (576 / 16, tiles)
+__global__ void __launch_bounds__(256) k_exp_gu_m1(ExpMArgs a) {
+    __shared__ Sf4Lut L;
+    __shared__ __align__(16) float xs[D + D / 8];
+    const int tile = a.tiles[blockIdx.y];
+    if (tile < 0) return;
+    const int e = tile & 255;
+    if (a.cnt[e] != 1) return;
+    const int o = a.off[e];
+    sf4_lut_init(L);
+    const float* xr = a.x + (size_t) a.list[o] * D;
+    for (int i = threadIdx.x; i < D / 4; i += 256) *(float4*) (xs + xpad(4 * i)) = ((const float4*) xr)[i];
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int p0 = blockIdx.x * 16 + 2 * w;
+    const uint8_t* E = a.base + (size_t) e * a.stride;
+    const uint4* wp = (const uint4*) (E + (size_t) (2 * p0) * 1152);
+    const uint16_t* sp = (const uint16_t*) (E + 1152 * 1152 + (size_t) (2 * p0) * 144);
+    uint4 u[9]; uint32_t sc[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, rho = q / 72, c = q - rho * 72;
+        u[j] = __ldg(wp + q);
+        sc[j] = __ldg(sp + rho * 72 + c);
+    }
+    __syncthreads();
+    const float lv = e2m1_val((uint32_t) l & 15u);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, rho = q / 72, c = q - rho * 72;
+        const float v = sf4_chunk(L, lv, u[j], xs + 36 * c, sc[j]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] += rho == r ? v : 0.f;
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_sum(acc[r]);
+    if (l < 2) {
+        const float og = a.outer[e].x;
+        a.act[(size_t) o * LINTER + p0 + l] = situ(acc[2 * l] * og, acc[2 * l + 1] * og, a.situ_beta, a.situ_lb);
     }
 }
 // down: grid (D/32, tiles); 8 lanes per output row, warp = 4 rows; tokens in groups of 8

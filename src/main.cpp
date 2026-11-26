@@ -125,6 +125,8 @@ int main(int argc, char** argv) {
         int top1 = 0, n = 0, nonfinite = 0;
         std::vector<double> klds;
         const double t0 = now_s();
+        FILE* dump = out_path.empty() ? nullptr : std::fopen(out_path.c_str(), "wb");   // own logits in the reference format
+        if (dump) { const int32_t h[3] = {P, E, V}; std::fwrite(h, 4, 3, dump); }
         int tstart = 0;
         if (use_prefill) {   // batched prefill of tokens [0, P]: its logits are the first reference row
             if (!eng.prefill(ids.data(), P + 1, 0, lg.data(), err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
@@ -136,6 +138,7 @@ int main(int argc, char** argv) {
             if (!(use_prefill && t == P) && !eng.decode(ids[t], t, want ? lg.data() : nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
             if (!want) continue;
             if (std::fread(rl.data(), 4, V, rf) != (size_t) V) { std::fprintf(stderr, "short ref\n"); return 1; }
+            if (dump) std::fwrite(lg.data(), 4, V, dump);
             if (t + 1 >= P + E) break;  // the last row predicts a token outside the window
             bool ok = true;
             for (int v = 0; v < V; ++v) if (!std::isfinite(lg[v])) { ok = false; break; }
@@ -152,6 +155,7 @@ int main(int argc, char** argv) {
             nll_ref += -(rl[ids[t + 1]] - lzp); nll_got += -(lg[ids[t + 1]] - lzq);
             ++n;
         }
+        if (dump) std::fclose(dump);
         std::sort(klds.begin(), klds.end());
         const double p99 = klds.empty() ? 0 : klds[(size_t) (0.99 * (klds.size() - 1))];
         std::printf("[duet acc] P=%d n=%d | meanKLD=%.6f p99KLD=%.6f maxKLD=%.6f | top1=%.2f%% | PPL ref=%.4f got=%.4f | nonfinite=%d | %.1f s\n",

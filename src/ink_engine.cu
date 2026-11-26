@@ -68,6 +68,10 @@ struct Shard {
     unsigned *step_base;
     float *mixpart; unsigned *mixctr, *routerctr;
     float *recv; unsigned *flag;    // written by the peer
+    unsigned *flag2;                // [2][16] per-slice flags of the fused all-reduce + mix (k_armix)
+    float *cin[3], *cmlp;           // controller outputs (normalized) when fused: k_ctrl_out2 must not write its inputs
+    float *msgs_all, *mt, *mmpart;  // per pass: messages [12][4][D], message gate halves [48][65], k_mix_multi scratch
+    unsigned *ctrctr, *mmctr;       // last-block tickets of k_ctrl_out2 [4]; k_mix_multi barriers [12]
     float *bestv; int *besti;
     int nsplit_glb = 1, nsplit_swa = 16;
 };
@@ -94,6 +98,7 @@ struct VBuf {
     float *sk, *sv, *sa, *sm;      // staged conv inputs [n_visits][VMT][C]
     float* recv; unsigned* flag;   // [2][VMT*D], [2][ARV_NB] (written by the peer)
     float* taps[4];                // [VMT][D] target hidden states at visits 5, 23, 41 and the final norm
+    unsigned* routectr;   // k_route_v ticket
     float *gc, *gm, *inv, *mixpart; unsigned* mixctr;   // controller halves [4][VMT][64], inverse RMS [8][VMT], mix scratch
 };
 
@@ -422,9 +427,11 @@ struct InkEngine::Impl {
             s.rlog = dalloc<float>(128); s.wts = dalloc<float>(TOPK); s.ids = dalloc<int>(TOPK); s.act = dalloc<float>(TOPK * LINTER);
             s.hnorm = dalloc<float>(D); s.logits = dalloc<float>(VLOC);
             s.pos = dalloc<int>(1); s.tok = dalloc<int>(1); s.step_base = dalloc<unsigned>(1);
-            s.recv = dalloc<float>(2 * (size_t) D); s.flag = dalloc<unsigned>(2);
+            s.recv = dalloc<float>(2 * (size_t) D); s.flag = dalloc<unsigned>(2); s.flag2 = dalloc<unsigned>(32);
             s.bestv = dalloc<float>(1); s.besti = dalloc<int>(1);
             s.mixpart = dalloc<float>((size_t) MIX_NB * (MIX_NV + MIX_MAXQ)); s.mixctr = dalloc<unsigned>(1); s.routerctr = dalloc<unsigned>(1);
+            s.msgs_all = dalloc<float>((size_t) 48 * D); s.mt = dalloc<float>(48 * 65);
+            s.mmpart = dalloc<float>((size_t) 12 * MIX_NB * (MIX_NV + MIX_MAXQ)); s.ctrctr = dalloc<unsigned>(4); for (auto& p : s.cin) p = dalloc<float>(D); s.cmlp = dalloc<float>(D); s.mmctr = dalloc<unsigned>(12);
         }
     }
 
@@ -435,12 +442,32 @@ struct InkEngine::Impl {
         a.softcap = softcap;
         k_gemv<<<blk, GEMV_WARPS * 32, 0, s.st>>>(a);
     }
+    // Decode all-reduces with the fused epilogue are deferred: the next depth mix on the same GPU runs them in the same
+    // kernel (k_armix); anything else issued in between calls flush_ar() first.
+    struct PendAr { bool on = false; ArArgs a; float* tap = nullptr; };
+    PendAr pend[NG];
+    bool fuse_ctrl = [] { const char* e = std::getenv("DUET_FUSE_CTRL"); return !e || std::atoi(e) != 0; }();
+    bool attn_small = [] { const char* e = std::getenv("DUET_ATTN_SMALL"); return !e || std::atoi(e) != 0; }();
+    int attn_small4 = [] { const char* e = std::getenv("DUET_ATTN4"); return e ? std::atoi(e) : 16; }();
+    int attn_small2 = [] { const char* e = std::getenv("DUET_ATTN2"); return e ? std::atoi(e) : 2; }();
+    bool route_v = [] { const char* e = std::getenv("DUET_ROUTE_V"); return !e || std::atoi(e) != 0; }();
+    bool router3 = [] { const char* e = std::getenv("DUET_ROUTER3"); return !e || std::atoi(e) != 0; }();
+    int fuse_ar = [] { const char* e = std::getenv("DUET_FUSE_AR"); return e ? std::atoi(e) : 1; }();
     void allreduce(int g, const float* local, float* out, float* hist = nullptr, const float* cw = nullptr,
                    float* cur = nullptr, float* block_dst = nullptr, int boundary = 0) {
         Shard& s = sh[g]; Shard& p = sh[1 - g];
         ArArgs a{local, out, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, D, hist, cw, cur, block_dst, boundary};
-        k_allreduce<<<1, 1024, 0, s.st>>>(a);
         ++ar_idx;
+        flush_ar(g);
+        if (fuse_ar && hist) { pend[g].on = true; pend[g].a = a; pend[g].tap = nullptr; return; }
+        k_allreduce<<<1, 1024, 0, s.st>>>(a);
+    }
+    void flush_ar(int g) {
+        if (!pend[g].on) return;
+        Shard& s = sh[g];
+        pend[g].on = false;
+        k_allreduce<<<1, 1024, 0, s.st>>>(pend[g].a);
+        if (pend[g].tap) CK(cudaMemcpyAsync(pend[g].tap, pend[g].a.cur, D * 4, cudaMemcpyDeviceToDevice, s.st));
     }
     void mix(Shard& s, const std::vector<const float*>& states, const float* q, int nq, std::vector<float*> outs,
              std::vector<const float*> nw = {}) {
@@ -450,6 +477,17 @@ struct InkEngine::Impl {
         a.ns = (int) states.size(); a.q = q; a.nq = nq; a.eps = c.eps;
         for (int i = 0; i < nq; ++i) { a.out[i] = outs[i]; a.nw[i] = i < (int) nw.size() ? nw[i] : nullptr; }
         a.part = s.mixpart; a.ctr = s.mixctr;
+        const int g = (int) (&s - sh);
+        if (pend[g].on) {
+            const ArArgs& r = pend[g].a;
+            Shard& p = sh[1 - g];
+            ArMixArgs f{r.local, p.recv, s.recv, p.flag2, s.flag2, s.step_base, r.idx, r.hist, r.cw, r.cur, r.block_dst, r.boundary,
+                        pend[g].tap, a};
+            pend[g].on = false;
+            if (fuse_ar & 2) { f.m.ns = 0; k_armix<<<MIX_NB, MIX_T, 0, s.st>>>(f); k_mix<<<MIX_NB, MIX_T, 0, s.st>>>(a); return; }
+            k_armix<<<MIX_NB, MIX_T, 0, s.st>>>(f);
+            return;
+        }
         k_mix<<<MIX_NB, MIX_T, 0, s.st>>>(a);
     }
 
@@ -478,12 +516,24 @@ struct InkEngine::Impl {
             mix(s, st, s.attn_q[ip], nin, {s.in[0], s.in[1], s.in[2]}, ctrl ? std::vector<const float*>{} : nws);
         } else {
             // layer 0 (prelude, never controlled): in_j = rmsnorm(cur) * w_j
+            flush_ar(g);
             NormArgs n{}; n.eps = c.eps; n.n = nin;
             for (int j = 0; j < nin; ++j) { n.x[j] = s.cur; n.w[j] = nws[j]; n.y[j] = s.in[j]; }
             k_rmsnorm3<<<n.n, 256, 0, s.st>>>(n);
         }
         // 2. loop controllers (passes > 0): messages from the previous pass, then the input norms
-        if (ctrl) {
+        if (ctrl && fuse_ctrl) {
+            const int li = ip - c.core_start;
+            CtrlXArgs a{};
+            for (int j = 0; j < 3; ++j) {
+                a.cur[j] = s.in[swa ? 0 : j]; a.msg[j] = s.msgs_all + (size_t) (li * 4 + j) * D; a.mt[j] = s.mt + (li * 4 + j) * 65;
+                a.wd[j] = W.cw[j][0]; a.wg[j] = W.cw[j][1]; a.wf[j] = W.cw[j][2];
+                a.nw[j] = swa ? W.attn_norm : nws[j]; a.y[j] = s.cin[j]; a.out[j] = s.ctrl_out[j];
+            }
+            a.gate = s.ctrl_gate; a.eps = c.eps; a.ctr = s.ctrctr;
+            k_ctrl_down2<<<dim3(64, 3), 256, 0, s.st>>>(a);
+            k_ctrl_out2<<<dim3(D / 8, 3), 256, 0, s.st>>>(a);
+        } else if (ctrl) {
             std::vector<const float*> bs;
             for (int b : pl.bank) bs.push_back(blk(b));
             bs.push_back(s.bank_out);
@@ -501,9 +551,10 @@ struct InkEngine::Impl {
             for (int j = 0; j < 3; ++j) { n.x[j] = s.ctrl_out[j]; n.w[j] = swa ? W.attn_norm : nws[j]; n.y[j] = s.in[j]; }
             k_rmsnorm3<<<n.n, 256, 0, s.st>>>(n);
         }
-        const float* x0 = s.in[0];
-        const float* x1 = (swa && !ctrl) ? s.in[0] : s.in[1];
-        const float* x2 = (swa && !ctrl) ? s.in[0] : s.in[2];
+        const bool cf = ctrl && fuse_ctrl;
+        const float* x0 = cf ? s.cin[0] : s.in[0];
+        const float* x1 = cf ? s.cin[1] : (swa && !ctrl) ? s.in[0] : s.in[1];
+        const float* x2 = cf ? s.cin[2] : (swa && !ctrl) ? s.in[0] : s.in[2];
         // 4. projections (local heads)
         if (swa) {
             gemv(s, {{W.wq, x0, s.q, LQD, D, 0}, {W.wg, x0, s.gate, LQD, D, 0}, {W.wr, x0, s.r, LQH * DREL, D, 0},
@@ -538,7 +589,16 @@ struct InkEngine::Impl {
         for (int b : blocks_now) st2.push_back(blk(b));
         st2.push_back(s.cur);
         mix(s, st2, s.mlp_q[ip], 1, {s.mlp_in}, ctrl ? std::vector<const float*>{} : std::vector<const float*>{W.mlp_norm});
-        if (ctrl) {
+        if (ctrl && fuse_ctrl) {
+            const int li = ip - c.core_start;
+            CtrlXArgs a{};
+            a.cur[0] = s.mlp_in; a.msg[0] = s.msgs_all + (size_t) (li * 4 + 3) * D; a.mt[0] = s.mt + (li * 4 + 3) * 65;
+            a.wd[0] = W.cw[3][0]; a.wg[0] = W.cw[3][1]; a.wf[0] = W.cw[3][2];
+            a.nw[0] = W.mlp_norm; a.y[0] = s.cmlp; a.out[0] = s.ctrl_out[3];
+            a.gate = s.ctrl_gate + 3 * 64; a.eps = c.eps; a.ctr = s.ctrctr + 3;
+            k_ctrl_down2<<<dim3(64, 1), 256, 0, s.st>>>(a);
+            k_ctrl_out2<<<dim3(D / 8, 1), 256, 0, s.st>>>(a);
+        } else if (ctrl) {
             CtrlArgs a{};
             a.cur[0] = s.mlp_in; a.msg[0] = s.msgs + 3 * (size_t) D;
             a.wd[0] = W.cw[3][0]; a.wg[0] = W.cw[3][1]; a.wf[0] = W.cw[3][2];
@@ -550,8 +610,10 @@ struct InkEngine::Impl {
             k_rmsnorm3<<<1, 256, 0, s.st>>>(n);
         }
         // 8. router + experts (local half of n_ff) + all-reduce + post conv + residual
-        k_router<<<ROUTER_NB, 256, 0, s.st>>>(W.router, s.mlp_in, s.rlog, W.rbias, s.ids, s.wts, s.routerctr, c.route_scale);
-        ExpArgs ea{W.experts, W.estride, W.efmt, W.eouter, s.ids, s.wts, s.mlp_in, s.act, s.part, c.situ_beta, c.situ_lb};
+        const float* mlp_x = cf ? s.cmlp : s.mlp_in;
+        ExpArgs ea{W.experts, W.estride, W.efmt, W.eouter, s.ids, s.wts, mlp_x, s.act, s.part, c.situ_beta, c.situ_lb};
+        if (router3) k_router3<<<32, 128, 0, s.st>>>(W.router, mlp_x, s.rlog, W.rbias, s.ids, s.wts, s.routerctr, c.route_scale);
+        else k_router<<<ROUTER_NB, 256, 0, s.st>>>(W.router, mlp_x, s.rlog, W.rbias, s.ids, s.wts, s.routerctr, c.route_scale);
         if (W.efmt == 0 && exp_v2) {
             k_exp_gu2<<<TOPK * LINTER / 16, 256, 0, s.st>>>(ea);
             k_exp_dn2<<<D / 16, 256, 0, s.st>>>(ea);
@@ -560,6 +622,32 @@ struct InkEngine::Impl {
             k_exp_dn<<<D / (DN_T / 32), DN_T, 0, s.st>>>(ea);
         }
         allreduce(g, s.part, s.red, s.mhist + (size_t) v * 3 * D, W.mconv, s.cur, nullptr, 0);
+    }
+
+    // messages of every core layer for the pass that starts now (they depend only on the bank) and the message halves
+    // of the controller gates
+    void pass_messages(int g, const Plan& pl) {
+        Shard& s = sh[g];
+        const int ncore = c.core_end - c.core_start;
+        if (ncore > 12) throw std::runtime_error("pass_messages: too many core layers");
+        MixMultiArgs mm{};
+        CtrlMsgArgs cm{};
+        for (int i = 0; i < ncore; ++i) {
+            MixArgs& a = mm.m[i];
+            int ns = 0;
+            for (int b : pl.bank) a.s[ns++] = s.blocks + (size_t) b * D;
+            a.s[ns++] = s.bank_out;
+            if (ns > MIX_MAXS) throw std::runtime_error("mix: too many states");
+            a.ns = ns; a.q = s.msg_q[c.core_start + i]; a.nq = 4; a.eps = c.eps;
+            for (int j = 0; j < 4; ++j) {
+                a.out[j] = s.msgs_all + (size_t) (i * 4 + j) * D; a.nw[j] = nullptr;
+                cm.msg[i * 4 + j] = a.out[j]; cm.wd[i * 4 + j] = s.L[c.core_start + i].cw[j][0];
+            }
+            a.part = s.mmpart + (size_t) i * MIX_NB * (MIX_NV + MIX_MAXQ); a.ctr = s.mmctr + i;
+        }
+        cm.mt = s.mt;
+        k_mix_multi<<<dim3(MIX_NB, ncore), MIX_T, 0, s.st>>>(mm);
+        k_ctrl_msg<<<dim3(64, ncore * 4), 256, 0, s.st>>>(cm);
     }
 
     // the whole token on both GPUs (graph body); token and position are read from s.tok / s.pos
@@ -577,15 +665,17 @@ struct InkEngine::Impl {
             const int ip = c.visit_phys[v], pass = c.visit_pass[v];
             // pass transitions (host bookkeeping + device copies), identical on both GPUs
             if (v == c.core_start) {
-                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaMemcpyAsync(sh[g].prelude, sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); flush_ar(g); CK(cudaMemcpyAsync(sh[g].prelude, sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st)); }
                 pl.prelude_blocks = pl.blocks;
             }
             if (ip == c.core_start && pass > 0) {
                 pl.bank.assign(pl.blocks.begin() + pl.prelude_blocks.size() + 1, pl.blocks.end());
                 for (int g = 0; g < NG; ++g) {
                     CK(cudaSetDevice(sh[g].dev));
+                    flush_ar(g);
                     CK(cudaMemcpyAsync(sh[g].bank_out, sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st));
                     CK(cudaMemcpyAsync(sh[g].cur, sh[g].prelude, D * 4, cudaMemcpyDeviceToDevice, sh[g].st));
+                    if (fuse_ctrl) pass_messages(g, pl);
                 }
                 pl.blocks = pl.prelude_blocks;
             }
@@ -594,7 +684,10 @@ struct InkEngine::Impl {
             const int tap = tap_index(v);
             for (int g = 0; g < NG; ++g) {
                 CK(cudaSetDevice(sh[g].dev));
-                if (tap >= 0 && ds_on) CK(cudaMemcpyAsync(vb[g].taps[tap], sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st));
+                if (tap >= 0 && ds_on) {
+                    if (pend[g].on && !pend[g].tap) pend[g].tap = vb[g].taps[tap];
+                    else { flush_ar(g); CK(cudaMemcpyAsync(vb[g].taps[tap], sh[g].cur, D * 4, cudaMemcpyDeviceToDevice, sh[g].st)); }
+                }
                 ar_idx = ar0;
                 visit(g, v, pl, v == 0);
             }
@@ -614,6 +707,7 @@ struct InkEngine::Impl {
             k_argmax<<<1, 1024, 0, s.st>>>(s.logits, nvalid, VLOC * g, s.bestv, s.besti);
             if (ds_on) ds_ingest(g, (const float* const*) vb[g].taps, s.hnorm, 1, s.pos, 0);
         }
+        for (int g = 0; g < NG; ++g) if (pend[g].on) { err = "unconsumed all-reduce"; return false; }
         return true;
     }
 
@@ -1090,7 +1184,7 @@ struct InkEngine::Impl {
             b.attn = dalloc<float>(VMT * LQD); b.part = dalloc<float>(RD); b.rlog = dalloc<float>(VMT * 128);
             b.wts = dalloc<float>(VMT * TOPK); b.ids = dalloc<int>(VMT * TOPK);
             b.cnt = dalloc<int>(128); b.off = dalloc<int>(128); b.list = dalloc<int>(VMT * TOPK); b.posof = dalloc<int>(VMT * TOPK);
-            b.tiles = dalloc<int>(VMT * TOPK + 16);
+            b.tiles = dalloc<int>(VMT * TOPK + 16); b.routectr = dalloc<unsigned>(1);
             b.act = dalloc<float>((size_t) VMT * TOPK * LINTER); b.ybuf = dalloc<float>((size_t) VMT * TOPK * D);
             b.hn = dalloc<float>(RD); b.logits = dalloc<float>((size_t) VMT * VLOC);
             b.bestv = dalloc<float>(VMT); b.besti = dalloc<int>(VMT);
@@ -1187,7 +1281,9 @@ struct InkEngine::Impl {
         else k_gemv_r64<16><<<blk, 128, 0, s.st>>>(a);
     }
     void attn_v(Shard& s, const AttnMArgs& a, int nkv, int M) {
-        k_attn_m<8><<<dim3(nkv, a.nsplit, (M + 7) / 8), 128, 0, s.st>>>(a);
+        if (M <= attn_small2 && attn_small) k_attn_m<2><<<dim3(nkv, a.nsplit, (M + 1) / 2), 128, 0, s.st>>>(a);
+        else if (M <= attn_small4 && attn_small) k_attn_m<4><<<dim3(nkv, a.nsplit, (M + 3) / 4), 128, 0, s.st>>>(a);
+        else k_attn_m<8><<<dim3(nkv, a.nsplit, (M + 7) / 8), 128, 0, s.st>>>(a);
         k_attn_merge_m<<<dim3(M, a.nqh), HD, 0, s.st>>>(a);
     }
     // depth mix of M token rows (9 blocks per token); inv[q] (optional) receives the inverse RMS of output q
@@ -1306,13 +1402,22 @@ struct InkEngine::Impl {
             NormArgs n{}; n.eps = c.eps; n.n = 1; n.x[0] = b.ctrl_out[0]; n.w[0] = W.mlp_norm; n.y[0] = b.mlp_in;
             k_rmsnorm_mv<<<dim3(M, 1), 256, 0, s.st>>>(n);
         }
-        gemv_v(s, {{W.router, nullptr, b.mlp_in, b.rlog, 128, D, D, D, 128, 1, 0}}, M);
-        k_topk_m<<<(M + 7) / 8, 256, 0, s.st>>>(b.rlog, W.rbias, b.ids, b.wts, M, c.route_scale);
-        k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, VMT, M * TOPK);
+        if (route_v && M <= 4) {   // one kernel; its per-token loop loses to the batched GEMV beyond 4 tokens
+            RouteVArgs ra{W.router, b.mlp_in, b.rlog, W.rbias, b.ids, b.wts, b.routectr, c.route_scale, M, b.cnt, b.off, b.list, b.posof, b.tiles};
+            k_route_v<<<32, 128, 0, s.st>>>(ra);
+        } else {
+            gemv_v(s, {{W.router, nullptr, b.mlp_in, b.rlog, 128, D, D, D, 128, 1, 0}}, M);
+            k_topk_m<<<(M + 7) / 8, 256, 0, s.st>>>(b.rlog, W.rbias, b.ids, b.wts, M, c.route_scale);
+            k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, VMT, M * TOPK);
+        }
         ExpMArgs ea{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, M * TOPK, b.mlp_in, b.act, b.ybuf,
                     c.situ_beta, c.situ_lb};
         if (W.efmt == 0) {
-            k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(ea);
+            if (exp_v2) {   // single-token tiles exactly as decode, the rest with the weights decoded once per token pair
+                k_exp_gu_m1<<<dim3(LINTER / 16, M * TOPK), 256, 0, s.st>>>(ea);
+                ExpMArgs eb = ea; eb.skip1 = 1;
+                k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(eb);
+            } else k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(ea);
             if (exp_v2) k_exp_dn_m2<<<dim3(D / 256, M * TOPK), 256, 0, s.st>>>(ea);
             else k_exp_dn_m<0><<<dim3(D / DN_RB, M * TOPK), 256, 0, s.st>>>(ea);
         } else {
