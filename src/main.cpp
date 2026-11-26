@@ -258,17 +258,19 @@ int main(int argc, char** argv) {
         t0 = now_s();
         std::vector<int32_t> hist(ids.begin(), ids.begin() + P);
         hist.push_back(next);
-        SpecPolicy lpol = lookup_policy();     // prompt-lookup rounds (no draft cost)
-        lpol.t_plain = pol.t_plain;
+        SpecPolicy lpols[2] = {lookup_policy(), lookup_policy()};   // prompt-lookup rounds, short / long matches
         int lk_rounds = 0, lk_tokens = 0;
         while ((int) out.size() < E) {
             const int room = std::min(7, E - (int) out.size());
             const int lroom = std::min(SpecPolicy::ND_MAX, E - (int) out.size());
             if (use_lookup && lroom >= 1) {
                 int32_t ld[SpecPolicy::ND_MAX + 1];
-                const int k = lookup_draft(hist, 4, lroom, ld);
+                int ml = 0;
+                const int k = lookup_draft(hist, 4, lroom, ld, 16384, &ml);
+                SpecPolicy& lpol = lpols[lookup_bucket(ml)];
+                lpol.t_plain = pol.t_plain;
                 int best = 0; double br = 0;
-                for (int nd = 1; nd <= k; ++nd) { lpol.t_plain = pol.t_plain; const double r = lpol.rate(nd); if (r > br) { br = r; best = nd; } }
+                for (int nd = 1; nd <= k; ++nd) { const double r = lpol.rate(nd); if (r > br) { br = r; best = nd; } }
                 if (best > 0 && br > pol.plain_rate() * 1.03 && (nd_arg >= 0 || br >= pol.rate(std::max(1, pol.choose(room) ))))  {
                     int32_t toks[SpecPolicy::ND_MAX + 1]; toks[0] = next;
                     for (int i = 0; i < best; ++i) toks[1 + i] = ld[i];
@@ -278,7 +280,7 @@ int main(int argc, char** argv) {
                     const int acc = accept_round(best, ld, am, nullptr, V, g, rng, nx);
                     eng.commit(acc + 1, err);
                     lpol.on_round(best, acc, now_s() - t1);
-                    if (std::getenv("DUET_SPEC_TRACE")) std::fprintf(stderr, "[trace] lookup k=%d nd=%d acc=%d %.1f ms E=%.2f\n", k, best, acc, (now_s() - t1) * 1e3, lpol.expect(best));
+                    if (std::getenv("DUET_SPEC_TRACE")) std::fprintf(stderr, "[trace] lookup ml=%d k=%d nd=%d acc=%d %.1f ms E=%.2f\n", ml, k, best, acc, (now_s() - t1) * 1e3, lpol.expect(best));
                     for (int i = 0; i < acc; ++i) { out.push_back(ld[i]); hist.push_back(ld[i]); }
                     out.push_back(nx); hist.push_back(nx);
                     next = nx; pos += acc + 1; ++lk_rounds; lk_tokens += acc + 1; ++hist_n[acc + 1];
@@ -286,6 +288,7 @@ int main(int argc, char** argv) {
                 }
             }
             const int nd = nd_arg >= 0 ? nd_arg : pol.choose(room);
+            if (std::getenv("DUET_SPEC_TRACE") && nd > 0) std::fprintf(stderr, "[trace] dspark choose nd=%d acc=%.2f E=%.2f t=%.1f ms tp=%.1f ms\n", nd, pol.acc(), pol.expect(nd), pol.round_time(nd) * 1e3, pol.t_plain * 1e3);
             if (nd == 0) {
                 const double t1 = now_s();
                 eng.decode(next, pos, nullptr, err);

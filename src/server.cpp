@@ -201,7 +201,7 @@ public:
         if (pos >= max_ctx) { err = "context full"; return false; }
         const double t0 = now_s();
         if (!eng.decode(tok, pos, logits ? logits->data() : nullptr, err)) { live_.clear(); return false; }
-        if (spec_on) pol.on_plain(now_s() - t0);
+        if (spec_on) { const double dt = now_s() - t0; dpol[0].on_plain(dt); dpol[1].on_plain(dt); }
         live_.push_back(tok);
         argmax = eng.last_argmax();
         return true;
@@ -210,22 +210,31 @@ public:
 
     // speculative round: draft nd tokens after `anchor` (unprocessed, next position), verify, accept (greedy or lossless
     // sampling), commit. emitted = accepted drafts + the following token (the new unprocessed anchor, last).
-    SpecPolicy pol, lpol = lookup_policy();   // DSpark rounds, prompt-lookup rounds
+    // DSpark rounds (separate statistics for greedy and sampled requests: sampling accepts far fewer drafts) and
+    // prompt-lookup rounds (short / long matched suffix)
+    SpecPolicy dpol[2], lpol[2] = {lookup_policy(), lookup_policy()};
+    int smode = 0;                                                    // 0 greedy, 1 sampled (set per request)
+    SpecPolicy& pol() { return dpol[smode]; }
+    int lbucket = 0;                                                  // bucket of the planned lookup round
+    const bool trace = std::getenv("DUET_SPEC_TRACE") != nullptr;
     bool spec_on = false;
     std::vector<float> vrows;
     // draft plan for the next round: nd > 0 drafts (lookup: drafts filled from the context), 0 = plain decode
     int plan(int32_t anchor, int room, int32_t* lk, bool& lookup) {
         lookup = false;
         if (!spec_on || room < 1) return 0;
-        lpol.t_plain = pol.t_plain;
         live_.push_back(anchor);
-        const int k = lookup_draft(live_, 4, std::min(SpecPolicy::ND_MAX, room), lk);
+        int ml = 0;
+        const int k = lookup_draft(live_, 4, std::min(SpecPolicy::ND_MAX, room), lk, 16384, &ml);
         live_.pop_back();
+        lbucket = lookup_bucket(ml);
+        SpecPolicy& lp = lpol[lbucket];
+        lp.t_plain = pol().t_plain;
         int bl = 0; double br = 0;
-        for (int nd = 1; nd <= k; ++nd) { const double r = lpol.rate(nd); if (r > br) { br = r; bl = nd; } }
-        const int nd = pol.choose(std::min(7, room));
-        const double dr = nd > 0 ? pol.rate(nd) : pol.plain_rate();
-        if (bl > 0 && br > dr && br > pol.plain_rate() * 1.03) { lookup = true; return bl; }
+        for (int nd = 1; nd <= k; ++nd) { const double r = lp.rate(nd); if (r > br) { br = r; bl = nd; } }
+        const int nd = pol().choose(std::min(7, room));
+        const double dr = nd > 0 ? pol().rate(nd) : pol().plain_rate();
+        if (bl > 0 && br > dr && br > pol().plain_rate() * 1.03) { lookup = true; return bl; }
         return nd;
     }
     bool spec_step(int32_t anchor, int nd, const int32_t* lk, const SampleParams& sp, std::mt19937_64& rng, std::vector<int32_t>& emitted,
@@ -243,7 +252,9 @@ public:
         int32_t next = 0;
         const int k = accept_round(nd, drafts, am, greedy ? nullptr : vrows.data(), vocab, sp, rng, next);
         if (!eng.commit(k + 1, err)) { live_.clear(); return false; }
-        (lk ? lpol : pol).on_round(nd, k, now_s() - t0);
+        (lk ? lpol[lbucket] : pol()).on_round(nd, k, now_s() - t0);
+        if (trace) std::fprintf(stderr, "[trace] %s nd=%d acc=%d %.1f ms | dspark acc %.2f lookup acc %.2f/%.2f tp %.1f ms\n", lk ? (lbucket ? "lookupL" : "lookupS") : "dspark", nd, k,
+                                (now_s() - t0) * 1e3, pol().acc(), lpol[0].acc(), lpol[1].acc(), pol().t_plain * 1e3);
         live_.push_back(anchor);
         emitted.clear();
         for (int i = 0; i < k; ++i) { live_.push_back(drafts[i]); emitted.push_back(drafts[i]); }
@@ -334,6 +345,8 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
     std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
     const bool greedy = sp.temperature <= 0.0;
     int32_t tok = sample(logits.data(), S.vocab, sp, rng);
+    S.smode = greedy ? 0 : 1;
+    S.pol().soften(0.25); S.lpol[0].soften(0.25); S.lpol[1].soften(0.25);
     const double t0 = now_s();
     std::vector<int32_t> em;
     for (;;) {
@@ -636,7 +649,12 @@ int main(int argc, char** argv) {
     g_svc = svc;
     // warm up (graph capture, first-launch costs)
     { std::vector<float> lg; PrepStats ps; std::vector<int32_t> w = svc->tk.encode("Hello"); svc->prepare(w, lg, ps, err); int32_t am; svc->step(w[0], nullptr, am, err);
-      if (svc->spec_on && !svc->eng.prepare_speculative(err)) { std::fprintf(stderr, "spec graphs: %s\n", err.c_str()); svc->spec_on = false; } }
+      if (svc->spec_on && !svc->eng.prepare_speculative(err)) { std::fprintf(stderr, "spec graphs: %s\n", err.c_str()); svc->spec_on = false; }
+      // the speculation policy compares against the plain-decode time: seed it with the median of a few warm steps
+      // (the first step above includes graph capture)
+      std::vector<double> ts;
+      for (int i = 0; i < 9; ++i) { const double t = now_s(); if (!svc->step(am, nullptr, am, err)) break; ts.push_back(now_s() - t); }
+      if (!ts.empty()) { std::sort(ts.begin(), ts.end()); svc->dpol[0].t_plain = svc->dpol[1].t_plain = ts[ts.size() / 2]; } }
 
     signal(SIGPIPE, SIG_IGN);
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);

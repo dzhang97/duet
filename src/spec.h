@@ -24,6 +24,8 @@ struct SpecPolicy {
     double t_round[ND_MAX + 1] = {};    // EMA seconds per round with nd drafts (1..max_nd)
     double draft_cost = 0.35;           // prior: drafting cost in plain-token units (0 for prompt lookup)
     int plain_run = 0;
+    int probe_every = 32;               // plain steps between probe rounds; doubles after each probe that does not pay
+    bool probing = false;
     int max_nd = 7;                     // DSpark drafts at most 7; prompt lookup up to ND_MAX
 
     double pooled() const {             // pooled hazard with an optimistic prior (1 rejection per 7 drafts)
@@ -66,7 +68,7 @@ struct SpecPolicy {
             const double r = expect(nd) / round_time(nd);
             if (r > best_rate) { best_rate = r; best = nd; }
         }
-        if (best == 0 && ++plain_run >= 32) { plain_run = 0; return std::min(limit, 3); }   // probe
+        if (best == 0 && ++plain_run >= probe_every) { plain_run = 0; probing = true; return std::min(limit, 3); }   // probe
         if (best) plain_run = 0;
         return best;
     }
@@ -77,16 +79,35 @@ struct SpecPolicy {
         for (int k = 1; k <= std::min(accepted + 1, nd); ++k) risk[k] += 1.0;
         if (accepted < nd) fail[accepted + 1] += 1.0;
         t_round[nd] = t_round[nd] > 0 ? 0.8 * t_round[nd] + 0.2 * dt : dt;
+        if (probing) {   // back off while probes lose against plain decoding
+            probing = false;
+            const bool paid = (accepted + 1) / dt > plain_rate();
+            probe_every = paid ? 32 : std::min(2 * probe_every, 512);
+        }
     }
-    void on_plain(double dt) { t_plain = t_plain > 0 ? 0.95 * t_plain + 0.05 * dt : dt; }
+    void on_plain(double dt) {   // EMA; isolated spikes (first launches, host stalls) are clipped
+        if (t_plain <= 0) { t_plain = dt; return; }
+        t_plain = 0.95 * t_plain + 0.05 * std::min(dt, 1.5 * t_plain);
+    }
+    // acceptance depends on the content: keep only a fraction of the evidence when a new request starts
+    void soften(double f) {
+        for (int k = 0; k <= ND_MAX + 1; ++k) { risk[k] *= f; fail[k] *= f; }
+        plain_run = 0;
+        probe_every = std::max(32, probe_every / 2);
+    }
 };
 
 inline SpecPolicy lookup_policy() { SpecPolicy p; p.draft_cost = 0.0; p.max_nd = SpecPolicy::ND_MAX; return p; }
+// prompt-lookup rounds keep separate statistics for short and long matched suffixes: a long match (copying code or a
+// quoted passage) is far more reliable than a 4-gram hit in prose
+constexpr int LOOKUP_LONG = 12;
+inline int lookup_bucket(int match_len) { return match_len >= LOOKUP_LONG ? 1 : 0; }
 
 // Prompt lookup: continuation of the most recent earlier occurrence of the longest suffix of `h` (>= min_match tokens,
 // searched within the last max_back positions). h ends with the anchor (the next input token). Returns the number of
-// drafted tokens (<= max_draft), 0 when there is no match.
-inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_draft, int32_t* out, int max_back = 16384) {
+// drafted tokens (<= max_draft), 0 when there is no match; *match_len (optional) receives the matched suffix length.
+inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_draft, int32_t* out, int max_back = 16384,
+                        int* match_len = nullptr) {
     const int n = (int) h.size();
     if (n < min_match + 1 || max_draft < 1) return 0;
     int best_j = -1, best_ml = 0;
@@ -97,6 +118,7 @@ inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_dr
         while (ml < 32 && j - ml >= 0 && h[j - ml] == h[n - 1 - ml]) ++ml;
         if (ml >= min_match && ml > best_ml) { best_ml = ml; best_j = j; if (ml >= 32) break; }
     }
+    if (match_len) *match_len = best_ml;
     if (best_j < 0) return 0;
     int k = 0;
     while (k < max_draft && best_j + 1 + k < n) { out[k] = h[best_j + 1 + k]; ++k; }
