@@ -70,7 +70,7 @@ public:
     // in one forward (state as after verify(); call commit()).
     bool spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err);
     bool has_drafter() const;
-    // record the draft graph and the verify graphs (m = 2..8) ahead of time
+    // record the draft graph and the verify graphs (m = 2..16) ahead of time
     bool prepare_speculative(std::string& err);
     void reset();
 

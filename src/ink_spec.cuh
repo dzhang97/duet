@@ -132,6 +132,278 @@ __global__ void __launch_bounds__(256) k_gemv_m(GvArgs a) {
     }
 }
 
+// ---------------------------------------------------------------- row-per-lane small-batch GEMM (M = 5..16)
+// Each lane owns RPL rows (row = r_lo + q * 128 + tid) and accumulates all MT tokens of them over the block's K range:
+// weights stream straight from global (16 columns = one or more full 32 B sectors per row per step, next step prefetched
+// into registers), x tiles of GR_XK columns are staged in shared memory as [k/4][token] float4 and read as warp-wide
+// broadcasts. No cross-lane reduction; split-K partials are summed by the last block in a fixed order.
+constexpr int GR_XK = 256;
+template <int FMT>
+struct GrLd {   // raw 16-column chunk of one row
+    static constexpr int NU = FMT == 1 ? 4 : FMT == 0 ? 2 : 1;
+    uint4 u[NU];
+    __device__ __forceinline__ void load(const void* W, size_t o, int avail) {   // avail = valid columns (>= 8 multiple)
+        if (FMT == 0) {
+            const uint4* p = (const uint4*) ((const uint16_t*) W + o);
+            u[0] = __ldg(p);
+            u[NU - 1] = avail >= 16 ? __ldg(p + 1) : make_uint4(0, 0, 0, 0);
+        } else if (FMT == 1) {
+            const uint4* p = (const uint4*) ((const float*) W + o);
+            u[0] = __ldg(p); u[1] = __ldg(p + 1);
+            if (avail >= 16) { u[2] = __ldg(p + 2); u[3] = __ldg(p + 3); } else { u[2] = u[3] = make_uint4(0, 0, 0, 0); }
+        } else {
+            const uint2* p = (const uint2*) ((const int8_t*) W + o);
+            const uint2 a = __ldg(p), b = avail >= 16 ? __ldg(p + 1) : make_uint2(0x80808080u ^ 0x80808080u, 0);
+            u[0] = make_uint4(a.x, a.y, b.x, b.y);
+        }
+    }
+    __device__ __forceinline__ void cvt(float (&w)[16]) const {
+        if (FMT == 0) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t v[4] = {u[j].x, u[j].y, u[j].z, u[j].w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { w[8 * j + 2 * e] = bf16f(v[e] & 0xffffu); w[8 * j + 2 * e + 1] = bf16f(v[e] >> 16); }
+            }
+        } else if (FMT == 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { w[4 * j] = __uint_as_float(u[j].x); w[4 * j + 1] = __uint_as_float(u[j].y); w[4 * j + 2] = __uint_as_float(u[j].z); w[4 * j + 3] = __uint_as_float(u[j].w); }
+        } else {
+            const uint32_t v[4] = {u[0].x, u[0].y, u[0].z, u[0].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) w[4 * j + e] = i8f(v[j], e);
+        }
+    }
+};
+template <int MT, int RPL, int FMT>
+__device__ __forceinline__ void gr_body(const GvSeg& s, int M, float softcap, float4* xs, bool& last) {
+    const int tid = threadIdx.x;
+    const int bi = (int) blockIdx.x - s.blk0, rb = bi % s.nrb, ks = bi / s.nrb;
+    const int k0 = ks * s.krange, k1 = min(s.cols, k0 + s.krange);
+    const int r_lo = rb * s.rpb, r_hi = min(s.rows, r_lo + s.rpb);
+    size_t ro[RPL];
+#pragma unroll
+    for (int q = 0; q < RPL; ++q) ro[q] = (size_t) min(r_lo + q * 128 + tid, r_hi - 1) * s.ldw;
+    float acc[RPL][MT];
+#pragma unroll
+    for (int q = 0; q < RPL; ++q)
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[q][t] = 0.f;
+#pragma unroll 1
+    for (int x0 = k0; x0 < k1; x0 += GR_XK) {
+        const int xn = min(GR_XK, k1 - x0);
+        __syncthreads();
+        for (int i = tid; i < MT * (GR_XK / 4); i += 128) {
+            const int t = i / (GR_XK / 4), c4 = i % (GR_XK / 4), c = x0 + 4 * c4;
+            xs[c4 * MT + t] = (t < M && c < k1) ? *(const float4*) (s.x + (size_t) t * s.ldx + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        __syncthreads();
+        GrLd<FMT> nx[RPL];
+#pragma unroll
+        for (int q = 0; q < RPL; ++q) nx[q].load(s.W, ro[q] + x0, xn);
+#pragma unroll 1
+        for (int c = 0; c < xn; c += 16) {
+            float w[RPL][16];
+#pragma unroll
+            for (int q = 0; q < RPL; ++q) nx[q].cvt(w[q]);
+            if (c + 16 < xn) {
+#pragma unroll
+                for (int q = 0; q < RPL; ++q) nx[q].load(s.W, ro[q] + x0 + c + 16, xn - c - 16);
+            }
+            const float4* xp = xs + (c / 4) * MT;
+#pragma unroll
+            for (int k4 = 0; k4 < 4; ++k4)
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const float4 xv = xp[k4 * MT + t];
+#pragma unroll
+                    for (int q = 0; q < RPL; ++q)
+                        acc[q][t] += w[q][4 * k4] * xv.x + w[q][4 * k4 + 1] * xv.y + w[q][4 * k4 + 2] * xv.z + w[q][4 * k4 + 3] * xv.w;
+                }
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < RPL; ++q) {
+        const int row = r_lo + q * 128 + tid;
+        if (row >= r_hi) continue;
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t >= M) break;
+            if (s.nks == 1) {
+                float v = acc[q][t];
+                if (FMT == 2) v *= s.sc[row];
+                if (softcap > 0.f) v = softcap * tanhf(v / softcap);
+                float* y = s.y + (size_t) t * s.ldy + row;
+                *y = s.accum ? *y + v : v;
+            } else {
+                s.part[(((size_t) ks * s.nrb + rb) * s.rpb + (row - r_lo)) * MT + t] = acc[q][t];
+            }
+        }
+    }
+    if (s.nks == 1) return;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) { const unsigned tk = atomicAdd(s.ctr + rb, 1u); last = tk == (unsigned) s.nks - 1; if (last) s.ctr[rb] = 0; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = tid; i < s.rpb * MT; i += 128) {
+        const int rr = i / MT, mm = i % MT, row = r_lo + rr;
+        if (mm >= M || row >= r_hi) continue;
+        float v = 0.f;
+        for (int k2 = 0; k2 < s.nks; ++k2) v += __ldcg(s.part + (((size_t) k2 * s.nrb + rb) * s.rpb + rr) * MT + mm);
+        if (FMT == 2) v *= s.sc[row];
+        if (softcap > 0.f) v = softcap * tanhf(v / softcap);
+        float* y = s.y + (size_t) mm * s.ldy + row;
+        *y = s.accum ? *y + v : v;
+    }
+}
+// ---------------------------------------------------------------- warp-per-row GEMV for a few tokens (M <= MT <= 8)
+// The decode GEMV with a token loop: lanes split K (8 columns per lane per step, 512 B per warp per row), every weight
+// chunk is applied to the MT token rows of x read through L1, MT warp reductions per row. Memory-bound for small MT.
+// Segment fields used: W, sc, x, y, rows, cols, ldw, ldx, ldy, fmt (0 bf16, 1 f32, 2 int8 + row scale), accum, blk0.
+template <int MT>
+__global__ void __launch_bounds__(256) k_gemv_w(GvArgs a) {
+    int si = 0;
+#pragma unroll 1
+    for (int i = 1; i < a.nseg; ++i) if ((int) blockIdx.x >= a.s[i].blk0) si = i;
+    const GvSeg& s = a.s[si];
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, M = a.M;
+    const int row = ((int) blockIdx.x - s.blk0) * 8 + w;
+    if (row >= s.rows) return;
+    float acc[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+    const int fmt = s.fmt;
+    for (int i = l; i < s.cols / 8; i += 32) {
+        float wv[8];
+        if (fmt == 0) {
+            const uint4 u = __ldg((const uint4*) ((const uint16_t*) s.W + (size_t) row * s.ldw) + i);
+            const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { wv[2 * j] = bf16f(uu[j] & 0xffffu); wv[2 * j + 1] = bf16f(uu[j] >> 16); }
+        } else if (fmt == 1) {
+            const float4* p = (const float4*) ((const float*) s.W + (size_t) row * s.ldw) + 2 * i;
+            const float4 u0 = __ldg(p), u1 = __ldg(p + 1);
+            wv[0] = u0.x; wv[1] = u0.y; wv[2] = u0.z; wv[3] = u0.w; wv[4] = u1.x; wv[5] = u1.y; wv[6] = u1.z; wv[7] = u1.w;
+        } else {
+            const uint2 u = __ldg((const uint2*) ((const int8_t*) s.W + (size_t) row * s.ldw) + i);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { wv[j] = i8f(u.x, j); wv[4 + j] = i8f(u.y, j); }
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t >= M) break;
+            const float4* x4 = (const float4*) (s.x + (size_t) t * s.ldx) + 2 * i;
+            const float4 xa = __ldg(x4), xb = __ldg(x4 + 1);
+            acc[t] += wv[0] * xa.x + wv[1] * xa.y + wv[2] * xa.z + wv[3] * xa.w + wv[4] * xb.x + wv[5] * xb.y + wv[6] * xb.z + wv[7] * xb.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (t >= M) break;
+        float v = warp_sum(acc[t]);
+        if (l == 0) {
+            if (fmt == 2) v *= s.sc[row];
+            if (a.softcap > 0.f) v = a.softcap * tanhf(v / a.softcap);
+            float* y = s.y + (size_t) t * s.ldy + row;
+            *y = s.accum ? *y + v : v;
+        }
+    }
+}
+
+// bf16 variant streaming 64 columns (one 128 B line) per row per step: better DRAM locality than 32 B sectors
+template <int MT>
+__device__ __forceinline__ void gr_body64(const GvSeg& s, int M, float softcap, float4* xs, bool& last) {
+    const int tid = threadIdx.x;
+    const int bi = (int) blockIdx.x - s.blk0, rb = bi % s.nrb, ks = bi / s.nrb;
+    const int k0 = ks * s.krange, k1 = min(s.cols, k0 + s.krange);
+    const int r_lo = rb * s.rpb, r_hi = min(s.rows, r_lo + s.rpb);
+    const uint16_t* wrow = (const uint16_t*) s.W + (size_t) min(r_lo + tid, r_hi - 1) * s.ldw;
+    float acc[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+    auto ld = [&](uint4 (&u)[8], int c, int avail) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = 8 * j < avail ? __ldg((const uint4*) (wrow + c) + j) : make_uint4(0, 0, 0, 0);
+    };
+#pragma unroll 1
+    for (int x0 = k0; x0 < k1; x0 += GR_XK) {
+        const int xn = min(GR_XK, k1 - x0);
+        __syncthreads();
+        for (int i = tid; i < MT * (GR_XK / 4); i += 128) {
+            const int t = i / (GR_XK / 4), c4 = i % (GR_XK / 4), c = x0 + 4 * c4;
+            xs[c4 * MT + t] = (t < M && c < k1) ? *(const float4*) (s.x + (size_t) t * s.ldx + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        __syncthreads();
+        uint4 cur[8], nxt[8];
+        ld(cur, x0, xn);
+#pragma unroll 1
+        for (int c = 0; c < xn; c += 64) {
+            if (c + 64 < xn) ld(nxt, x0 + c + 64, xn - c - 64);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t v[4] = {cur[j].x, cur[j].y, cur[j].z, cur[j].w};
+                float w[8];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { w[2 * e] = bf16f(v[e] & 0xffffu); w[2 * e + 1] = bf16f(v[e] >> 16); }
+                const float4* xp = xs + ((c + 8 * j) / 4) * MT;
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const float4 xa = xp[t], xb = xp[MT + t];
+                    acc[t] += w[0] * xa.x + w[1] * xa.y + w[2] * xa.z + w[3] * xa.w + w[4] * xb.x + w[5] * xb.y + w[6] * xb.z + w[7] * xb.w;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) cur[j] = nxt[j];
+        }
+    }
+    const int row = r_lo + tid;
+    if (row < r_hi) {
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t >= M) break;
+            if (s.nks == 1) {
+                float v = acc[t];
+                if (softcap > 0.f) v = softcap * tanhf(v / softcap);
+                float* y = s.y + (size_t) t * s.ldy + row;
+                *y = s.accum ? *y + v : v;
+            } else {
+                s.part[(((size_t) ks * s.nrb + rb) * s.rpb + (row - r_lo)) * MT + t] = acc[t];
+            }
+        }
+    }
+    if (s.nks == 1) return;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) { const unsigned tk = atomicAdd(s.ctr + rb, 1u); last = tk == (unsigned) s.nks - 1; if (last) s.ctr[rb] = 0; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = tid; i < s.rpb * MT; i += 128) {
+        const int rr = i / MT, mm = i % MT, rw = r_lo + rr;
+        if (mm >= M || rw >= r_hi) continue;
+        float v = 0.f;
+        for (int k2 = 0; k2 < s.nks; ++k2) v += __ldcg(s.part + (((size_t) k2 * s.nrb + rb) * s.rpb + rr) * MT + mm);
+        if (softcap > 0.f) v = softcap * tanhf(v / softcap);
+        float* y = s.y + (size_t) mm * s.ldy + rw;
+        *y = s.accum ? *y + v : v;
+    }
+}
+template <int MT>
+__global__ void __launch_bounds__(128) k_gemv_r64(GvArgs a) {   // rpb must be 128
+    __shared__ float4 xs[MT * GR_XK / 4];
+    __shared__ bool last;
+    int si = 0;
+#pragma unroll 1
+    for (int i = 1; i < a.nseg; ++i) if ((int) blockIdx.x >= a.s[i].blk0) si = i;
+    const GvSeg& s = a.s[si];
+    if (s.fmt == 0) gr_body64<MT>(s, a.M, a.softcap, xs, last);
+    else if (s.fmt == 1) gr_body<MT, 1, 1>(s, a.M, a.softcap, xs, last);
+    else gr_body<MT, 1, 2>(s, a.M, a.softcap, xs, last);
+}
 // ---------------------------------------------------------------- depth mix for a few tokens (decode-style)
 // grid (MIX_NB, M): the 9 blocks of a token exchange partial sums through global memory with an in-kernel barrier on
 // that token's counter (monotonic, always MIX_NB arrivals per launch). Optional per-output inverse RMS (inv[q][m]).
@@ -744,6 +1016,78 @@ __global__ void __launch_bounds__(256) k_exp_dn_m(ExpMArgs a) {
             v += __shfl_xor_sync(0xffffffffu, v, 2);
             v += __shfl_xor_sync(0xffffffffu, v, 1);
             if (j == 0) a.ybuf[(size_t) (o + j0 + jj) * D + r] = v * od;
+        }
+    }
+}
+
+// SF4 down projection for a few tokens (v2): grid (D / 256, tiles); one lane per output row (18 16-byte chunks of its
+// 288-byte row, two batches of 9), shuffle decode, each decoded chunk applied to up to EM_DTG of the expert's tokens,
+// whose activations are shared-memory broadcasts; no cross-lane reduction.
+constexpr int EM_DTG = 4;
+__global__ void __launch_bounds__(256) k_exp_dn_m2(ExpMArgs a) {
+    __shared__ Sf4Lut L;
+    __shared__ __align__(16) float sa[EM_DTG][LINTER];
+    const int tile = a.tiles[blockIdx.y];
+    if (tile < 0) return;
+    const int e = tile & 255, n = a.cnt[e], o = a.off[e];
+    const int l = threadIdx.x & 31, r = blockIdx.x * 256 + threadIdx.x;
+    const uint8_t* DB = a.base + (size_t) e * a.stride + 1152 * 1152 + 1152 * 144;
+    const uint4* wp = (const uint4*) (DB + (size_t) r * 288);
+    const uint32_t* sp = (const uint32_t*) (DB + 2304 * 288 + (size_t) r * 36);
+    sf4_lut_init(L);
+    const float lv = e2m1_val((uint32_t) l & 15u), od = a.outer[e].y;
+    for (int j0 = 0; j0 < n; j0 += EM_DTG) {
+        const int nt = min(EM_DTG, n - j0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < EM_DTG * (LINTER / 4); i += 256) {
+            const int t = i / (LINTER / 4), c4 = i - t * (LINTER / 4);
+            ((float4*) sa[t])[c4] = t < nt ? ((const float4*) (a.act + (size_t) (o + j0 + t) * LINTER))[c4] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        __syncthreads();
+        float acc[EM_DTG];
+#pragma unroll
+        for (int t = 0; t < EM_DTG; ++t) acc[t] = 0.f;
+#pragma unroll
+        for (int hb = 0; hb < 2; ++hb) {
+            uint4 u[9]; uint32_t sc[5];
+#pragma unroll
+            for (int j = 0; j < 9; ++j) u[j] = __ldg(wp + 9 * hb + j);
+#pragma unroll
+            for (int j = 0; j < 5; ++j) sc[j] = __ldg(sp + (9 * hb) / 2 + j);   // scale bytes of chunks 9hb..9hb+8
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int c = 9 * hb + j, sb = 2 * c - 4 * ((9 * hb) / 2);          // byte offset in sc[]
+                const uint32_t s2 = (sc[sb >> 2] >> (8 * (sb & 3))) & 0xffffu;
+                const uint32_t ww[4] = {u[j].x, u[j].y, u[j].z, u[j].w};
+                float wv[32];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) wv[8 * i + b] = __shfl_sync(0xffffffffu, lv, (int) (ww[i] >> (4 * b)));
+                const float s0 = L.e4m3[s2 & 0xffu], s1 = L.e4m3[s2 >> 8];
+#pragma unroll
+                for (int t = 0; t < EM_DTG; ++t) {
+                    if (t >= nt) break;
+                    const float* x = sa[t] + 32 * c;
+                    float h[2];
+#pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        float z = 0.f;
+#pragma unroll
+                        for (int i4 = 0; i4 < 4; ++i4) {
+                            const float4 xv = *(const float4*) (x + 16 * g + 4 * i4);
+                            z += wv[16 * g + 4 * i4] * xv.x + wv[16 * g + 4 * i4 + 1] * xv.y + wv[16 * g + 4 * i4 + 2] * xv.z + wv[16 * g + 4 * i4 + 3] * xv.w;
+                        }
+                        h[g] = z;
+                    }
+                    acc[t] += h[0] * s0 + h[1] * s1;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < EM_DTG; ++t) {
+            if (t >= nt) break;
+            a.ybuf[(size_t) (o + j0 + t) * D + r] = acc[t] * od;
         }
     }
 }

@@ -552,8 +552,13 @@ struct InkEngine::Impl {
         // 8. router + experts (local half of n_ff) + all-reduce + post conv + residual
         k_router<<<ROUTER_NB, 256, 0, s.st>>>(W.router, s.mlp_in, s.rlog, W.rbias, s.ids, s.wts, s.routerctr, c.route_scale);
         ExpArgs ea{W.experts, W.estride, W.efmt, W.eouter, s.ids, s.wts, s.mlp_in, s.act, s.part, c.situ_beta, c.situ_lb};
-        k_exp_gu<<<TOPK * LINTER / 8, 256, 0, s.st>>>(ea);
-        k_exp_dn<<<D / (DN_T / 32), DN_T, 0, s.st>>>(ea);
+        if (W.efmt == 0 && exp_v2) {
+            k_exp_gu2<<<TOPK * LINTER / 16, 256, 0, s.st>>>(ea);
+            k_exp_dn2<<<D / 16, 256, 0, s.st>>>(ea);
+        } else {
+            k_exp_gu<<<TOPK * LINTER / 8, 256, 0, s.st>>>(ea);
+            k_exp_dn<<<D / (DN_T / 32), DN_T, 0, s.st>>>(ea);
+        }
         allreduce(g, s.part, s.red, s.mhist + (size_t) v * 3 * D, W.mconv, s.cur, nullptr, 0);
     }
 
@@ -1110,6 +1115,11 @@ struct InkEngine::Impl {
     void gemv_v(Shard& s, std::initializer_list<GV> segs, int M, float softcap = 0.f) { gemv_vec(s, std::vector<GV>(segs), M, softcap); }
     void gemv_vec(Shard& s, const std::vector<GV>& segs, int M, float softcap = 0.f) {
         const int MT = gv_mt(M);
+        if (gv_rowlane && MT >= 8) {   // measured: wins at 16 tokens from ~1k rows, at 8 tokens only for the unembed
+            int rows = 0;
+            for (const GV& g : segs) rows += g.rows;
+            if ((MT == 16 && rows >= 1024) || rows >= 16384) { gemv_rowlane(s, segs, M, MT, softcap); return; }
+        }
         // K range per block from the staging budget; rows per block: the largest of 128/64/32 that still gives ~200 blocks
         int rpb = 128, blocks = 0;
         const int smf = MT == 2 ? 4608 : GV_SMEM_F;
@@ -1146,6 +1156,34 @@ struct InkEngine::Impl {
         else if (MT == 4) k_gemv_m<4, 2><<<blk, 256, sm, s.st>>>(a);
         else if (MT == 8) k_gemv_m<8, 2><<<blk, 256, sm, s.st>>>(a);
         else k_gemv_m<16, 2><<<blk, 256, sm, s.st>>>(a);
+    }
+    bool exp_v2 = [] { const char* e = std::getenv("DUET_EXP2"); return !e || std::atoi(e) != 0; }();
+    bool gv_rowlane = [] { const char* e = std::getenv("DUET_GVR"); return !e || std::atoi(e) != 0; }();
+    // row-per-lane kernel (k_gemv_r64): 128 rows per block, light split-K (~68 blocks; one block per row group when the
+    // segments have enough rows)
+    void gemv_rowlane(Shard& s, const std::vector<GV>& segs, int M, int MT, float softcap) {
+        int base = 0;
+        for (const GV& g : segs) base += (g.rows + 127) / 128;
+        GvArgs a{}; int blk = 0; size_t poff = 0; int coff = 0;
+        for (const GV& g : segs) {
+            if (a.nseg == GV_MAXSEG) throw std::runtime_error("gemv_v: too many segments");
+            const int nch = (g.cols + 15) / 16;
+            int nks = std::max(1, std::min(nch / 8, (68 + base - 1) / base));
+            const int kr = (nch + nks - 1) / nks * 16;
+            nks = (g.cols + kr - 1) / kr;
+            const int nrb = (g.rows + 127) / 128;
+            GvSeg& q = a.s[a.nseg++];
+            q = GvSeg{g.W, g.sc, g.x, g.y, g.rows, g.cols, g.ldw, g.ldx, g.ldy, g.fmt, g.accum, kr, nks, nrb, 128, blk, nullptr, nullptr};
+            if (nks > 1) {
+                q.part = gv_part[s.dev] + poff; q.ctr = gv_ctr[s.dev] + coff;
+                poff += (size_t) nks * nrb * 128 * MT; coff += nrb;
+                if (poff > GV_PART || coff > GV_CTRS) throw std::runtime_error("gemv_v: scratch too small");
+            }
+            blk += nrb * nks;
+        }
+        a.M = M; a.softcap = softcap;
+        if (MT == 8) k_gemv_r64<8><<<blk, 128, 0, s.st>>>(a);
+        else k_gemv_r64<16><<<blk, 128, 0, s.st>>>(a);
     }
     void attn_v(Shard& s, const AttnMArgs& a, int nkv, int M) {
         k_attn_m<8><<<dim3(nkv, a.nsplit, (M + 7) / 8), 128, 0, s.st>>>(a);
@@ -1274,7 +1312,8 @@ struct InkEngine::Impl {
                     c.situ_beta, c.situ_lb};
         if (W.efmt == 0) {
             k_exp_gu_m<0><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(ea);
-            k_exp_dn_m<0><<<dim3(D / DN_RB, M * TOPK), 256, 0, s.st>>>(ea);
+            if (exp_v2) k_exp_dn_m2<<<dim3(D / 256, M * TOPK), 256, 0, s.st>>>(ea);
+            else k_exp_dn_m<0><<<dim3(D / DN_RB, M * TOPK), 256, 0, s.st>>>(ea);
         } else {
             k_exp_gu_m<1><<<dim3(LINTER / (8 * GU_PW), M * TOPK), 256, 0, s.st>>>(ea);
             k_exp_dn_m<1><<<dim3(D / DN_RB, M * TOPK), 256, 0, s.st>>>(ea);
@@ -1331,7 +1370,7 @@ struct InkEngine::Impl {
     // record (without running) the verify graphs for M = 2..8 and the draft graph
     bool prepare_spec(std::string& err) {
         if (!use_graphs) return true;
-        for (int M = 2; M <= DS_B; ++M) if (!vgexec[M][0] && !vcapture(M, err)) return false;
+        for (int M = 2; M <= VMT; ++M) if (!vgexec[M][0] && !vcapture(M, err)) return false;   // lookup rounds use up to 16
         if (ds_on && !dgexec[0]) dcapture();
         return true;
     }

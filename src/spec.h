@@ -1,10 +1,9 @@
 // spec.h - adaptive speculative decoding policy and sampling helpers (host side).
 //
-// Each round either decodes one token (plain) or drafts nd tokens with DSpark and verifies them in one forward.
-// The policy keeps a decayed estimate of the per-draft acceptance probability a and the measured wall time of plain
-// tokens and of rounds per draft length; it picks the nd that maximises expected tokens per second,
-//   E(nd) = (1 - a^(nd+1)) / (1 - a)  tokens per round,
-// against 1 / t_plain, and probes with a short draft every so often while plain decoding wins.
+// Each round either decodes one token (plain) or drafts nd tokens (DSpark or prompt lookup) and verifies them in one
+// forward. The policy keeps decayed per-position acceptance statistics and the measured wall time of plain tokens and
+// of rounds per draft length; it picks the nd that maximises expected tokens per second against 1 / t_plain, and
+// probes with a short draft every so often while plain decoding wins.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -16,50 +15,73 @@
 namespace duet {
 
 struct SpecPolicy {
-    double succ = 6.0, fail = 1.0;   // decayed counts of accepted / rejected draft positions (optimistic start)
-    double t_plain = 0.0;            // EMA seconds per plain token
-    double t_round[8] = {};          // EMA seconds per round with nd drafts (1..7)
+    static constexpr int ND_MAX = 15;   // verify forwards take up to 16 tokens
+    // Survival model of draft acceptance: hazard h_k = P(draft k rejected | drafts 1..k-1 accepted), from decayed
+    // per-position counts shrunk towards the pooled hazard. Captures both DSpark (roughly geometric) and prompt lookup
+    // (long runs that are right until an edit point).
+    double risk[ND_MAX + 2] = {}, fail[ND_MAX + 2] = {};
+    double t_plain = 0.0;               // EMA seconds per plain token
+    double t_round[ND_MAX + 1] = {};    // EMA seconds per round with nd drafts (1..max_nd)
+    double draft_cost = 0.35;           // prior: drafting cost in plain-token units (0 for prompt lookup)
     int plain_run = 0;
-    int max_nd = 7;
+    int max_nd = 7;                     // DSpark drafts at most 7; prompt lookup up to ND_MAX
 
-    double acc() const { return succ / (succ + fail); }
-    static double expect(double a, int nd) { return a >= 0.999 ? nd + 1.0 : (1.0 - std::pow(a, nd + 1)) / (1.0 - a); }
+    double pooled() const {             // pooled hazard with an optimistic prior (1 rejection per 7 drafts)
+        double r = 7.0, f = 1.0;
+        for (int k = 1; k <= ND_MAX; ++k) { r += risk[k]; f += fail[k]; }
+        return f / r;
+    }
+    double acc() const { return 1.0 - pooled(); }
+    // expected tokens per round with nd drafts = 1 + sum_k P(drafts 1..k accepted)
+    double expect(int nd) const {
+        const double h0 = pooled();
+        double surv = 1.0, e = 1.0;
+        for (int k = 1; k <= nd; ++k) {
+            const double h = (fail[k] + 2.0 * h0) / (risk[k] + 2.0);
+            surv *= 1.0 - h;
+            e += surv;
+        }
+        return e;
+    }
     double round_time(int nd) const {
         if (t_round[nd] > 0) return t_round[nd];
-        const double tp = t_plain > 0 ? t_plain : 0.0132;
-        // prior from measurements (draft + verify(nd + 1)) in units of a plain token, refined online
+        const double tp = t_plain > 0 ? t_plain : 0.0123;
+        // prior from measurements (verify of nd + 1 tokens ~ (1.4 + 0.27 nd) plain tokens, plus drafting), refined online
         int lo = 0, hi = 0;
         for (int k = nd - 1; k >= 1; --k) if (t_round[k] > 0) { lo = k; break; }
-        for (int k = nd + 1; k <= 7; ++k) if (t_round[k] > 0) { hi = k; break; }
+        for (int k = nd + 1; k <= ND_MAX; ++k) if (t_round[k] > 0) { hi = k; break; }
         if (lo && hi) return t_round[lo] + (t_round[hi] - t_round[lo]) * (nd - lo) / (hi - lo);
-        if (lo) return t_round[lo] + 0.35 * tp * (nd - lo);
-        if (hi) return std::max(tp, t_round[hi] - 0.35 * tp * (hi - nd));
-        return tp * (1.7 + 0.35 * nd);
+        if (lo) return t_round[lo] + 0.22 * tp * (nd - lo);
+        if (hi) return std::max(tp, t_round[hi] - 0.22 * tp * (hi - nd));
+        return tp * (1.4 + draft_cost + 0.27 * nd);
     }
     // 0 = plain decode
     int choose(int limit) {
         limit = std::min(limit, max_nd);
         if (limit < 1) return 0;
-        const double a = acc(), tp = t_plain > 0 ? t_plain : 0.0132;
+        const double tp = t_plain > 0 ? t_plain : 0.0123;
         int best = 0;
         double best_rate = 1.0 / tp * 1.03;   // speculation must beat plain decoding by a margin
         for (int nd = 1; nd <= limit; ++nd) {
-            const double r = expect(a, nd) / round_time(nd);
+            const double r = expect(nd) / round_time(nd);
             if (r > best_rate) { best_rate = r; best = nd; }
         }
         if (best == 0 && ++plain_run >= 32) { plain_run = 0; return std::min(limit, 3); }   // probe
         if (best) plain_run = 0;
         return best;
     }
-    double rate(int nd) const { return expect(acc(), nd) / round_time(nd); }
-    double plain_rate() const { return 1.0 / (t_plain > 0 ? t_plain : 0.0132); }
+    double rate(int nd) const { return expect(nd) / round_time(nd); }
+    double plain_rate() const { return 1.0 / (t_plain > 0 ? t_plain : 0.0123); }
     void on_round(int nd, int accepted, double dt) {
-        succ = succ * 0.85 + accepted;
-        fail = fail * 0.85 + (accepted < nd ? 1.0 : 0.0);
+        for (int k = 1; k <= ND_MAX; ++k) { risk[k] *= 0.9; fail[k] *= 0.9; }
+        for (int k = 1; k <= std::min(accepted + 1, nd); ++k) risk[k] += 1.0;
+        if (accepted < nd) fail[accepted + 1] += 1.0;
         t_round[nd] = t_round[nd] > 0 ? 0.8 * t_round[nd] + 0.2 * dt : dt;
     }
     void on_plain(double dt) { t_plain = t_plain > 0 ? 0.95 * t_plain + 0.05 * dt : dt; }
 };
+
+inline SpecPolicy lookup_policy() { SpecPolicy p; p.draft_cost = 0.0; p.max_nd = SpecPolicy::ND_MAX; return p; }
 
 // Prompt lookup: continuation of the most recent earlier occurrence of the longest suffix of `h` (>= min_match tokens,
 // searched within the last max_back positions). h ends with the anchor (the next input token). Returns the number of

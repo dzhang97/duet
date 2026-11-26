@@ -773,6 +773,118 @@ __global__ void __launch_bounds__(DN_T) k_exp_dn(ExpArgs a) {
     if (l == 0) a.y[r] = acc;
 }
 
+// ---------------------------------------------------------------- SF4 experts, decode (v2)
+// Bandwidth-oriented SF4 expert GEMVs. Every lane reads whole 16-byte chunks (32 weights, two E4M3 scale groups), all
+// of its chunks issued up front. Nibbles decode by warp shuffle (sf4_chunk); activations sit in shared memory padded by
+// 4 floats per 32 (float4 reads of different chunks by neighbouring lanes are conflict-free). fp32 math; per-chunk partial sums are combined per scale
+// group exactly as before (sum of 16 products, times scale).
+struct Sf4Lut { float e4m3[256]; };
+__device__ __forceinline__ void sf4_lut_init(Sf4Lut& L) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) L.e4m3[i] = e4m3f((uint32_t) i);
+}
+__device__ __forceinline__ int xpad(int k) { return k + ((k >> 5) << 2); }   // padded index of activation k
+// 32 weights (one uint4) . x[0..32) (x padded, 16-byte aligned, 32 consecutive floats), two scale groups.
+// E2M1 decode by warp shuffle: lane j holds e2m1(j & 15) in `lv`; shfl.idx only uses the low 5 bits of the source lane,
+// so W >> 4n selects nibble n's value without masking (all 32 lanes must be active).
+__device__ __forceinline__ float sf4_chunk(const Sf4Lut& L, float lv, uint4 u, const float* x, uint32_t sc2) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    float s[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float a = 0.f;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint32_t W = w[2 * h + q];
+            const float4 x0 = *(const float4*) (x + 16 * h + 8 * q), x1 = *(const float4*) (x + 16 * h + 8 * q + 4);
+#define NV(n) __shfl_sync(0xffffffffu, lv, (int) (W >> (4 * n)))
+            a += NV(0) * x0.x + NV(1) * x0.y + NV(2) * x0.z + NV(3) * x0.w + NV(4) * x1.x + NV(5) * x1.y + NV(6) * x1.z + NV(7) * x1.w;
+#undef NV
+        }
+        s[h] = a;
+    }
+    return s[0] * L.e4m3[sc2 & 0xffu] + s[1] * L.e4m3[sc2 >> 8];
+}
+// gate/up: warp = 2 pairs (4 rows, 288 chunks, 9 per lane); block = 16 pairs of one expert; grid TOPK * 576 / 16.
+// EXP_MODE (benchmarking only): 1 = loads without math, 2 = math without loads
+#ifndef EXP_MODE
+#define EXP_MODE 0
+#endif
+__global__ void __launch_bounds__(256) k_exp_gu2(ExpArgs a) {
+    __shared__ Sf4Lut L;
+    __shared__ __align__(16) float xs[D + D / 8];
+    sf4_lut_init(L);
+    for (int i = threadIdx.x; i < D / 4; i += 256) *(float4*) (xs + xpad(4 * i)) = ((const float4*) a.x)[i];
+    const int k = blockIdx.x / (LINTER / 16), w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int p0 = (blockIdx.x % (LINTER / 16)) * 16 + 2 * w;
+    const int e = a.ids[k];
+    const uint8_t* E = a.base + (size_t) e * a.stride;
+    const uint4* wp = (const uint4*) (E + (size_t) (2 * p0) * 1152);
+    const uint16_t* sp = (const uint16_t*) (E + 1152 * 1152 + (size_t) (2 * p0) * 144);
+    uint4 u[9]; uint32_t sc[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, rho = q / 72, c = q - rho * 72;
+        if (EXP_MODE == 2) { u[j] = make_uint4(q * 0x9e3779b9u, q * 0x85ebca6bu, q, ~q); sc[j] = 0x3838; continue; }
+        u[j] = __ldg(wp + q);
+        sc[j] = __ldg(sp + rho * 72 + c);
+    }
+    __syncthreads();
+    const float lv = e2m1_val((uint32_t) l & 15u);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, rho = q / 72, c = q - rho * 72;
+        const float v = EXP_MODE == 1 ? __uint_as_float((u[j].x ^ u[j].y ^ u[j].z ^ u[j].w ^ sc[j]) & 0x3fffffffu)
+                                      : sf4_chunk(L, lv, u[j], xs + 36 * c, sc[j]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] += rho == r ? v : 0.f;
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_sum(acc[r]);
+    if (l < 2) {
+        const float og = a.outer[e].x;
+        a.act[k * LINTER + p0 + l] = situ(acc[2 * l] * og, acc[2 * l + 1] * og, a.situ_beta, a.situ_lb);
+    }
+}
+// down: warp = 2 output rows over the 8 experts (each expert: 2 rows x 18 chunks; 288 chunks, 9 per lane);
+// block = 16 rows; grid D / 16
+__global__ void __launch_bounds__(256) k_exp_dn2(ExpArgs a) {
+    __shared__ Sf4Lut L;
+    __shared__ __align__(16) float sa[TOPK * LINTER + TOPK * LINTER / 8];
+    __shared__ float sw[TOPK];
+    __shared__ const uint8_t* sb[TOPK];
+    sf4_lut_init(L);
+    for (int i = threadIdx.x; i < TOPK * LINTER / 4; i += 256) *(float4*) (sa + xpad(4 * i)) = ((const float4*) a.act)[i];
+    if (threadIdx.x < TOPK) {
+        const int e = a.ids[threadIdx.x];
+        sb[threadIdx.x] = a.base + (size_t) e * a.stride + 1152 * 1152 + 1152 * 144;
+        sw[threadIdx.x] = a.wts[threadIdx.x] * a.outer[e].y;
+    }
+    __syncthreads();
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, r0 = blockIdx.x * 16 + 2 * w;
+    uint4 u[9]; uint32_t sc[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, k = q / 36, rem = q - 36 * k, rho = rem / 18, c = rem - 18 * rho;
+        const uint8_t* DB = sb[k];
+        if (EXP_MODE == 2) { u[j] = make_uint4(q * 0x9e3779b9u, q * 0x85ebca6bu, q, ~q); sc[j] = 0x3838; continue; }
+        u[j] = __ldg((const uint4*) (DB + (size_t) (r0 + rho) * 288) + c);
+        sc[j] = __ldg((const uint16_t*) (DB + 2304 * 288 + (size_t) (r0 + rho) * 36) + c);
+    }
+    const float lv = e2m1_val((uint32_t) l & 15u);
+    float acc[2] = {0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int q = l + 32 * j, k = q / 36, rem = q - 36 * k, rho = rem / 18, c = rem - 18 * rho;
+        const float v = EXP_MODE == 1 ? __uint_as_float((u[j].x ^ u[j].y ^ u[j].z ^ u[j].w ^ sc[j]) & 0x3fffffffu)
+                                      : sf4_chunk(L, lv, u[j], sa + 36 * (k * 18 + c), sc[j]) * sw[k];
+        acc[0] += rho == 0 ? v : 0.f;
+        acc[1] += rho == 1 ? v : 0.f;
+    }
+    acc[0] = warp_sum(acc[0]); acc[1] = warp_sum(acc[1]);
+    if (l < 2) a.y[r0 + l] = acc[l];
+}
+
 // ---------------------------------------------------------------- argmax over local logits (one block)
 __global__ void k_argmax(const float* __restrict__ x, int n, int offset, float* __restrict__ best_v, int* __restrict__ best_i) {
     __shared__ float sv[32]; __shared__ int si[32];

@@ -210,7 +210,7 @@ public:
 
     // speculative round: draft nd tokens after `anchor` (unprocessed, next position), verify, accept (greedy or lossless
     // sampling), commit. emitted = accepted drafts + the following token (the new unprocessed anchor, last).
-    SpecPolicy pol, lpol;   // DSpark rounds, prompt-lookup rounds
+    SpecPolicy pol, lpol = lookup_policy();   // DSpark rounds, prompt-lookup rounds
     bool spec_on = false;
     std::vector<float> vrows;
     // draft plan for the next round: nd > 0 drafts (lookup: drafts filled from the context), 0 = plain decode
@@ -219,7 +219,7 @@ public:
         if (!spec_on || room < 1) return 0;
         lpol.t_plain = pol.t_plain;
         live_.push_back(anchor);
-        const int k = lookup_draft(live_, 4, std::min(7, room), lk);
+        const int k = lookup_draft(live_, 4, std::min(SpecPolicy::ND_MAX, room), lk);
         live_.pop_back();
         int bl = 0; double br = 0;
         for (int nd = 1; nd <= k; ++nd) { const double r = lpol.rate(nd); if (r > br) { br = r; bl = nd; } }
@@ -343,7 +343,7 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
         if ((int) S.live_size() + 1 >= S.max_ctx) { R.finish = "length"; break; }
         // draft length: bounded by the remaining budget and context (the drafter block needs 8 free positions)
         const int room = std::min(max_tokens - R.n, S.max_ctx - (int) S.live_size() - 8);
-        int32_t lk[8]; bool lookup = false;
+        int32_t lk[SpecPolicy::ND_MAX + 1]; bool lookup = false;
         const int nd = S.plan(tok, room, lk, lookup);
         if (nd > 0) {
             if (!S.spec_step(tok, nd, lookup ? lk : nullptr, sp, rng, em, R.err)) break;
