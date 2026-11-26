@@ -35,6 +35,7 @@ struct EngineOpts {
     bool drafter = false;  // load the pack's DSpark drafter (speculative decoding); its context is kept for every token
     bool fp16_moe = true;     // prefill: SF4 expert GEMMs in fp16 (HFMA2, fp32 accumulation across 16-k blocks); decode stays fp32
     bool fp16_trunk = false;  // prefill: bf16 trunk GEMMs in fp16 (same scheme)
+    bool fp16_attn = false;   // prefill: flash attention with HFMA2 partial sums (fp32 softmax and accumulation)
     bool verbose = true;
 };
 

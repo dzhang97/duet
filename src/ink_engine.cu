@@ -880,7 +880,8 @@ struct InkEngine::Impl {
         k_hist_update<<<(LKD + 127) / 128, 128, 0, s.st>>>(kh, b.kraw, M, LKD);
         k_hist_update<<<(LKD + 127) / 128, 128, 0, s.st>>>(vh, b.vraw, M, LKD);
         FlashArgs fa{b.q, b.r, kc, vc, W.relp, b.sink, b.gate, b.attn, M, pos0, ring, swa ? c.swa : o.max_ctx + 1};
-        k_flash<<<dim3((M + FA_BQ - 1) / FA_BQ, LQH), 128, 0, s.st>>>(fa);
+        if (o.fp16_attn) k_flash_h<<<dim3((M + FH_BQ - 1) / FH_BQ, LQH), 128, 0, s.st>>>(fa);
+        else k_flash_x<4><<<dim3((M + FA_BQ - 1) / FA_BQ, LQH), 256, 0, s.st>>>(fa);
         const int cg = D / AR_ATT_G;
         for (int h = 0; h < AR_ATT_G; ++h) {
             sgemm<0>(s, b.attn, LQD, W.wo + (size_t) h * cg * LQD, LQD, pgrp(b, M, AR_ATT_G, h), cg, M, cg, LQD);
@@ -1753,6 +1754,7 @@ bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::strin
         if (const char* e = std::getenv("DUET_GRAPHS")) I.use_graphs = std::atoi(e) != 0;
         if (const char* e = std::getenv("DUET_FP16_MOE")) I.o.fp16_moe = std::atoi(e) != 0;
         if (const char* e = std::getenv("DUET_FP16_TRUNK")) I.o.fp16_trunk = std::atoi(e) != 0;
+        if (const char* e = std::getenv("DUET_FP16_ATTN")) I.o.fp16_attn = std::atoi(e) != 0;
         for (int g = 0; g < NG; ++g) {
             CK(cudaSetDevice(g));
             size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));

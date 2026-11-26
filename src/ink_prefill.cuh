@@ -769,8 +769,10 @@ __global__ void k_kv_m(const float* __restrict__ kraw, const float* __restrict__
 }
 
 // ---------------------------------------------------------------- flash attention (prefill)
-// grid (ceil(M/32), 12 heads), 128 threads = 4 warps x 8 queries. Key tiles of 32 (lane = key). Scores: q (pre-scaled)
-// . k + <r_q, relpT[dist]> for dist < 1024; window/causal masking; online softmax; sink (zero value) + sigmoid gate.
+// grid (ceil(M/32), 12 heads), 32 / QW warps x QW queries (QW = 4: 256 threads, twice the resident warps of QW = 8 at the
+// same shared memory; 12-14% faster). Key tiles of 32 (lane = key). Scores: q (pre-scaled) . k + <r_q, relpT[dist]> for
+// dist < 1024 (relative rows are only loaded for tiles that reach that close); window/causal masking; online softmax;
+// sink (zero value) + sigmoid gate.
 constexpr int FA_BQ = 32, FA_BK = 32;
 struct FlashArgs {
     const float* q; const float* r;           // [M][12][128] (scaled), [M][12][16]
@@ -780,33 +782,35 @@ struct FlashArgs {
     float* out;                               // [M][1536]
     int M, pos0, ring, win;                   // win: keys [pos - win + 1, pos]
 };
-__global__ void __launch_bounds__(128) k_flash(FlashArgs a) {
+template <int QW>
+__global__ void __launch_bounds__(32 * (32 / QW)) k_flash_x(FlashArgs a) {
+    constexpr int NT = 32 * (32 / QW), NW = 32 / QW;
     __shared__ __align__(16) float qs[FA_BQ][HD];
     __shared__ float rq[FA_BQ][DREL];
     __shared__ __align__(16) __half ks[HD][FA_BK + 2];
     __shared__ __align__(16) __half vs[FA_BK][HD];
     __shared__ float rel[FA_BQ + FA_BK][DREL];
-    __shared__ float ps[4][8][FA_BK];
+    __shared__ float ps[NW][QW][FA_BK];
     const int h = blockIdx.y, kvh = h / GQA, t = threadIdx.x, w = t >> 5, l = t & 31;
     const int qt0 = blockIdx.x * FA_BQ;
     const int nq = min(FA_BQ, a.M - qt0);
-    for (int i = t; i < FA_BQ * HD; i += 128) {
+    for (int i = t; i < FA_BQ * HD; i += NT) {
         const int qi = i / HD, d = i % HD;
         qs[qi][d] = qi < nq ? a.q[((size_t) (qt0 + qi) * LQH + h) * HD + d] : 0.f;
     }
-    for (int i = t; i < FA_BQ * DREL; i += 128) {
+    for (int i = t; i < FA_BQ * DREL; i += NT) {
         const int qi = i / DREL, cc = i % DREL;
         rq[qi][cc] = qi < nq ? a.r[((size_t) (qt0 + qi) * LQH + h) * DREL + cc] : 0.f;
     }
     const int pfirst = a.pos0 + qt0, plast = a.pos0 + qt0 + nq - 1;
     const int kbeg = max(0, pfirst - a.win + 1), kend = plast;   // inclusive
-    float m[8], ls[8], o[8][4];
+    float m[QW], ls[QW], o[QW][4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { m[i] = -1e30f; ls[i] = 0.f; o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f; }
+    for (int i = 0; i < QW; ++i) { m[i] = -1e30f; ls[i] = 0.f; o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f; }
     for (int kt = kbeg; kt <= kend; kt += FA_BK) {
         __syncthreads();
         // K (transposed) and V tiles
-        for (int i = t; i < FA_BK * (HD / 8); i += 128) {
+        for (int i = t; i < FA_BK * (HD / 8); i += NT) {
             const int kk = i / (HD / 8), d8 = (i % (HD / 8)) * 8, kp = kt + kk;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (kp <= kend) {
@@ -820,32 +824,33 @@ __global__ void __launch_bounds__(128) k_flash(FlashArgs a) {
         }
         // relative rows for dist in [pfirst - (kt + 31), plast - kt]: index dist - dmin
         const int dmin = pfirst - (kt + FA_BK - 1);
-        for (int i = t; i < (FA_BQ + FA_BK) * DREL; i += 128) {
+        const bool near = dmin < REL_EXT;
+        if (near) for (int i = t; i < (FA_BQ + FA_BK) * DREL; i += NT) {
             const int di = i / DREL, cc = i % DREL, dist = dmin + di;
             rel[di][cc] = (dist >= 0 && dist < REL_EXT) ? a.relpT[(size_t) dist * DREL + cc] : 0.f;
         }
         __syncthreads();
         // scores: warp w -> queries w*8..w*8+7, lane -> key kt + l
         const int kp = kt + l;
-        float s[8];
+        float s[QW];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s[i] = 0.f;
+        for (int i = 0; i < QW; ++i) s[i] = 0.f;
 #pragma unroll 4
         for (int d = 0; d < HD; d += 4) {
             const float k0 = __half2float(ks[d][l]), k1 = __half2float(ks[d + 1][l]), k2 = __half2float(ks[d + 2][l]), k3 = __half2float(ks[d + 3][l]);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float4 qv = *(const float4*) &qs[w * 8 + i][d];
+            for (int i = 0; i < QW; ++i) {
+                const float4 qv = *(const float4*) &qs[w * QW + i][d];
                 s[i] += qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3;
             }
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int qi = w * 8 + i, pos = a.pos0 + qt0 + qi;
+        for (int i = 0; i < QW; ++i) {
+            const int qi = w * QW + i, pos = a.pos0 + qt0 + qi;
             const int dist = pos - kp;
             const bool ok = qi < nq && kp <= pos && dist < a.win && kp >= 0;
             float b = 0.f;
-            if (ok && dist < REL_EXT) {
+            if (near && ok && dist < REL_EXT) {
                 const float* rr = rel[dist - dmin];
 #pragma unroll
                 for (int cc = 0; cc < DREL; ++cc) b += rq[qi][cc] * rr[cc];
@@ -854,7 +859,7 @@ __global__ void __launch_bounds__(128) k_flash(FlashArgs a) {
         }
         // online softmax per query row (across lanes)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < QW; ++i) {
             float mx = s[i];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
@@ -874,10 +879,153 @@ __global__ void __launch_bounds__(128) k_flash(FlashArgs a) {
             const uint2 vv = *(const uint2*) &vs[kk][4 * l];
             const float2 v01 = __half22float2(*(const __half2*) &vv.x), v23 = __half22float2(*(const __half2*) &vv.y);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < QW; ++i) {
                 const float p = ps[w][i][kk];
                 o[i][0] += p * v01.x; o[i][1] += p * v01.y; o[i][2] += p * v23.x; o[i][3] += p * v23.y;
             }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int i = 0; i < QW; ++i) {
+        const int qi = w * QW + i;
+        if (qi >= nq) continue;
+        const size_t tk = (size_t) (qt0 + qi);
+        const float sk = a.sink[tk * LQH + h];
+        const float M = fmaxf(m[i], sk);
+        const float c = __expf(m[i] - M);
+        const float L = ls[i] * c + __expf(sk - M);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = 4 * l + j;
+            const float g = a.gate[tk * LQD + h * HD + d];
+            a.out[tk * LQD + h * HD + d] = (o[i][j] * c / L) * (1.f / (1.f + __expf(-g)));
+        }
+    }
+}
+
+
+// fp16 (HFMA2) flash attention for prefill: same contract as k_flash. QK in half2 partial sums flushed to fp32 every
+// FH_QF dims; P.V in half2 partials per 32-key tile flushed to fp32; online softmax in fp32. 32 KB smem -> 2 blocks/SM.
+// Microbenchmark (2048 queries at 16k keys): 2.0x the fp32 kernel; relative output error 1.2e-3 (2.2e-3 with 64-dim flushes).
+constexpr int FH_BQ = 32, FH_BK = 32, FH_QF = 16;
+__global__ void __launch_bounds__(128, 2) k_flash_h(FlashArgs a) {
+    __shared__ __align__(16) __half2 q2[FH_BQ][HD / 2];
+    __shared__ __align__(16) __half2 ks2[FH_BK][HD / 2];   // 16-byte chunks swizzled: chunk c of key k at c ^ (k & 7)
+    __shared__ __align__(16) __half vs[FH_BK][HD];
+    __shared__ float rel[FH_BQ + FH_BK - 1][DREL];
+    __shared__ __align__(16) __half2 ps2[4][FH_BK][8];
+    const int h = blockIdx.y, kvh = h / GQA, t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int qt0 = blockIdx.x * FH_BQ;
+    const int nq = min(FH_BQ, a.M - qt0);
+    for (int i = t; i < FH_BQ * (HD / 2); i += 128) {
+        const int qi = i / (HD / 2), d2 = i % (HD / 2);
+        float2 v = make_float2(0.f, 0.f);
+        if (qi < nq) v = *(const float2*) (a.q + ((size_t) (qt0 + qi) * LQH + h) * HD + 2 * d2);
+        q2[qi][d2] = __floats2half2_rn(v.x, v.y);
+    }
+    const int pfirst = a.pos0 + qt0, plast = a.pos0 + qt0 + nq - 1;
+    const int kbeg = max(0, pfirst - a.win + 1), kend = plast;
+    float m[8], ls[8], o[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { m[i] = -1e30f; ls[i] = 0.f; o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f; }
+    for (int kt = kbeg; kt <= kend; kt += FH_BK) {
+        __syncthreads();
+        for (int i = t; i < FH_BK * (HD / 8); i += 128) {
+            const int kk = i / (HD / 8), c = i % (HD / 8), kp = kt + kk;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp <= kend) {
+                const size_t row = ((size_t) (kp % a.ring) * LKV + kvh) * HD + 8 * c;
+                kv = *(const uint4*) (a.kc + row); vv = *(const uint4*) (a.vc + row);
+            }
+            ((uint4*) ks2[kk])[c ^ (kk & 7)] = kv;
+            ((uint4*) vs[kk])[c] = vv;
+        }
+        const int dmin = pfirst - (kt + FH_BK - 1);
+        const bool near = dmin < REL_EXT;
+        if (near)
+            for (int i = t; i < (FH_BQ + FH_BK - 1) * DREL; i += 128) {
+                const int di = i / DREL, cc = i % DREL, dist = dmin + di;
+                rel[di][cc] = (dist >= 0 && dist < REL_EXT) ? a.relpT[(size_t) dist * DREL + cc] : 0.f;
+            }
+        __syncthreads();
+        const int kp = kt + l;
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i] = 0.f;
+#pragma unroll
+        for (int hf = 0; hf < HD / FH_QF; ++hf) {
+            __half2 acc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = __float2half2_rn(0.f);
+#pragma unroll
+            for (int c = (FH_QF / 8) * hf; c < (FH_QF / 8) * (hf + 1); ++c) {
+                const uint4 kc4 = ((const uint4*) ks2[l])[c ^ (l & 7)];
+                const __half2 k0 = *(const __half2*) &kc4.x, k1 = *(const __half2*) &kc4.y, k2 = *(const __half2*) &kc4.z, k3 = *(const __half2*) &kc4.w;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint4 qc = ((const uint4*) q2[w * 8 + i])[c];
+                    acc[i] = __hfma2(*(const __half2*) &qc.x, k0, acc[i]);
+                    acc[i] = __hfma2(*(const __half2*) &qc.y, k1, acc[i]);
+                    acc[i] = __hfma2(*(const __half2*) &qc.z, k2, acc[i]);
+                    acc[i] = __hfma2(*(const __half2*) &qc.w, k3, acc[i]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { const float2 f = __half22float2(acc[i]); s[i] += f.x + f.y; }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qi = w * 8 + i, pos = a.pos0 + qt0 + qi;
+            const int dist = pos - kp;
+            const bool ok = qi < nq && kp <= pos && dist < a.win && kp >= 0;
+            float b = 0.f;
+            if (near && ok && dist < REL_EXT) {
+                const float* rr = rel[dist - dmin];
+                const float4* rq = (const float4*) (a.r + ((size_t) (qt0 + qi) * LQH + h) * DREL);
+#pragma unroll
+                for (int c4 = 0; c4 < DREL / 4; ++c4) {
+                    const float4 r4 = __ldg(rq + c4);
+                    b += r4.x * rr[4 * c4] + r4.y * rr[4 * c4 + 1] + r4.z * rr[4 * c4 + 2] + r4.w * rr[4 * c4 + 3];
+                }
+            }
+            s[i] = ok ? s[i] + b : -1e30f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float mx = s[i];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            const float mn = fmaxf(m[i], mx);
+            const float p = s[i] > -1e29f ? __expf(s[i] - mn) : 0.f;
+            const float cc = __expf(m[i] - mn);
+            ls[i] = ls[i] * cc + warp_sum(p);
+            m[i] = mn;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) o[i][j] *= cc;
+            ps2[w][l][i] = __float2half2_rn(p);
+        }
+        __syncwarp();
+        __half2 oa[8][2];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oa[i][0] = oa[i][1] = __float2half2_rn(0.f);
+#pragma unroll 4
+        for (int kk = 0; kk < FH_BK; ++kk) {
+            const uint2 vv = *(const uint2*) &vs[kk][4 * l];
+            const __half2 v01 = *(const __half2*) &vv.x, v23 = *(const __half2*) &vv.y;
+            const uint4 pa = ((const uint4*) ps2[w][kk])[0], pb = ((const uint4*) ps2[w][kk])[1];
+            const uint32_t pp[8] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const __half2 p2 = *(const __half2*) &pp[i];
+                oa[i][0] = __hfma2(p2, v01, oa[i][0]);
+                oa[i][1] = __hfma2(p2, v23, oa[i][1]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 a0 = __half22float2(oa[i][0]), a1 = __half22float2(oa[i][1]);
+            o[i][0] += a0.x; o[i][1] += a0.y; o[i][2] += a1.x; o[i][3] += a1.y;
         }
         __syncwarp();
     }
