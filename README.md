@@ -93,6 +93,13 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
   `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `reasoning_effort`
   (`none`…`max` or 0–0.99). Responses carry `reasoning_content`, `tool_calls`, `usage.prompt_tokens_details.cached_tokens`
   and llama.cpp-style `timings` (with `draft_n` / `draft_n_accepted`). Speculative decoding is on by default.
+* `POST /v1/responses` — OpenAI Responses API: `instructions`, `input` (text, messages with `input_text` /
+  `output_text` parts, `function_call`, `function_call_output` and `reasoning` items), function `tools`,
+  `reasoning.effort`, `max_output_tokens`, `temperature`, `top_p`, `stream` (Responses SSE events: output items,
+  `output_text`, `reasoning_summary_text` and `function_call_arguments` deltas, `response.completed` / `.incomplete`),
+  `previous_response_id` (the last 256 stored responses, in memory; `store: false` skips storing) and
+  `include: ["reasoning.encrypted_content"]` (the reasoning text, so echoed reasoning items keep the cached prefix).
+  Hosted tools (web search, file search, ...) and image input are not supported.
 * `POST /v1/completions` — raw prompt (special-token strings are recognised).
 * `GET /v1/models`, `GET /health`.
 

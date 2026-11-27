@@ -2,6 +2,8 @@
 //
 //   POST /v1/chat/completions   (messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, stop,
 //                                reasoning_effort)
+//   POST /v1/responses          — OpenAI Responses API (input items, function tools, reasoning items, streaming events,
+//                                previous_response_id)
 //   POST /v1/completions        (raw prompt; special-token strings are recognised)
 //   GET  /v1/models, /health
 //
@@ -19,6 +21,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <deque>
+#include <functional>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -429,52 +433,27 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
     return R;
 }
 
-// ---------------------------------------------------------------- /v1/chat/completions
-void handle_chat(int fd, const JV& req) {
+// ---------------------------------------------------------------- chat generation core (both chat endpoints)
+struct ToolCallOut { std::string name, args, id; };
+struct ChatSink {   // callbacks during generation; returning false stops it (client gone)
+    std::function<void()> start = [] {};
+    std::function<bool(const std::string&)> reasoning = [](const std::string&) { return true; };
+    std::function<bool(const std::string&)> content = [](const std::string&) { return true; };
+    std::function<bool(const ToolCallOut&, int)> tool = [](const ToolCallOut&, int) { return true; };
+};
+struct ChatOut { std::string content, reasoning, finish; std::vector<ToolCallOut> tcs; PrepStats ps; GenResult R; };
+// prefill `prompt` and generate; stop strings are removed from the content. The caller holds S.mu. Returns false (with
+// err) only when the prompt cannot be prepared (before sink.start()).
+bool run_chat(const std::vector<int32_t>& prompt, int max_tokens, const SampleParams& sp, const std::vector<std::string>& stops,
+              ChatSink& sink, ChatOut& out, std::string& err, const char* label) {
     Service& S = *g_svc;
-    std::vector<int32_t> prompt;
-    std::string err;
-    const JV& tools = req["tools"];
-    JV effort = req["reasoning_effort"];
-    if (effort.is_null() && req["reasoning"].is_obj()) effort = req["reasoning"]["effort"];
-    if (!render_chat(S.tk, req["messages"], tools, effort, prompt, err)) { respond_error(fd, 400, err); return; }
     const bool pre_opened = prompt.size() >= 2 && prompt[prompt.size() - 1] == S.tk.special("<|content_text|>") &&
                             prompt[prompt.size() - 2] == S.tk.special("<|message_model|>");
-    const bool stream = req["stream"].truthy();
-    const bool include_usage = req["stream_options"]["include_usage"].truthy();
-    int max_tokens = (int) (req["max_completion_tokens"].is_num() ? req["max_completion_tokens"].as_int()
-                                                                  : req["max_tokens"].is_num() ? req["max_tokens"].as_int() : 1 << 30);
-    const SampleParams sp = parse_sampling(req);
-    const std::vector<std::string> stops = parse_stop(req);
-    const std::string id = rand_id("chatcmpl-");
-    const long long created = unix_time();
-
-    std::lock_guard<std::mutex> lock(S.mu);
     std::vector<float> logits;
-    PrepStats ps;
-    if (!S.prepare(prompt, logits, ps, err)) { respond_error(fd, 400, err); return; }
+    if (!S.prepare(prompt, logits, out.ps, err)) return false;
     max_tokens = std::max(1, std::min(max_tokens, S.max_ctx - (int) prompt.size() - 1));
-
+    sink.start();
     ChatStream cs(S.tk, pre_opened);
-    std::string content, reasoning;
-    struct TC { std::string name, args, id; };
-    std::vector<TC> tcs;
-    Sse sse{fd};
-    auto chunk_json = [&](const JV& delta, const char* finish) {
-        JV c = JV::obj();
-        c.set("id", JV::str(id)); c.set("object", JV::str("chat.completion.chunk")); c.set("created", JV::num(created));
-        c.set("model", JV::str(S.model_name));
-        JV ch = JV::obj(); ch.set("index", JV::num(0)); ch.set("delta", delta);
-        ch.set("finish_reason", finish ? JV::str(finish) : JV());
-        JV arr = JV::arr(); arr.push(ch);
-        c.set("choices", arr);
-        return c.dump();
-    };
-    if (stream) {
-        sse.begin();
-        JV d = JV::obj(); d.set("role", JV::str("assistant")); d.set("content", JV::str(""));
-        sse.event(chunk_json(d, nullptr));
-    }
     bool stopped_by_string = false;
     std::vector<ChatEvent> ev;
     std::string held;   // content held back while it could be the start of a stop string
@@ -495,10 +474,10 @@ void handle_chat(int fd, const JV& req) {
             safe = held.size() - keep;
         }
         if (safe > 0) {
-            const std::string out = held.substr(0, safe);
+            const std::string o = held.substr(0, safe);
             held.erase(0, safe);
-            content += out;
-            if (stream) { JV d = JV::obj(); d.set("content", JV::str(out)); if (!sse.event(chunk_json(d, nullptr))) return false; }
+            out.content += o;
+            if (!sink.content(o)) return false;
         }
         return !stopped_by_string;
     };
@@ -506,27 +485,20 @@ void handle_chat(int fd, const JV& req) {
         bool go = true;
         for (const ChatEvent& e : ev) {
             if (e.kind == ChatEvent::Reasoning) {
-                reasoning += e.text;
-                if (stream) { JV d = JV::obj(); d.set("reasoning_content", JV::str(e.text)); if (!sse.event(chunk_json(d, nullptr))) go = false; }
+                out.reasoning += e.text;
+                if (!sink.reasoning(e.text)) go = false;
             } else if (e.kind == ChatEvent::Content) {
                 if (!emit_content(e.text, false)) go = false;
             } else if (e.kind == ChatEvent::ToolCall) {
-                TC tc{e.text, e.args_json, rand_id("call_")};
-                if (stream) {
-                    JV fnj = JV::obj(); fnj.set("name", JV::str(tc.name)); fnj.set("arguments", JV::str(tc.args));
-                    JV t = JV::obj(); t.set("index", JV::num((long long) tcs.size())); t.set("id", JV::str(tc.id));
-                    t.set("type", JV::str("function")); t.set("function", fnj);
-                    JV arr = JV::arr(); arr.push(t);
-                    JV d = JV::obj(); d.set("tool_calls", arr);
-                    if (!sse.event(chunk_json(d, nullptr))) go = false;
-                }
-                tcs.push_back(tc);
+                ToolCallOut tc{e.text, e.args_json, rand_id("call_")};
+                if (!sink.tool(tc, (int) out.tcs.size())) go = false;
+                out.tcs.push_back(tc);
             }
         }
         ev.clear();
         return go;
     };
-    GenResult R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
+    out.R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
         const bool more = cs.feed(tok, ev);
         const bool go = handle_events();
         return more && go;
@@ -534,14 +506,70 @@ void handle_chat(int fd, const JV& req) {
     cs.flush(ev);
     handle_events();
     emit_content("", true);
-    std::string finish = stopped_by_string ? "stop" : R.finish;
-    if (!tcs.empty() && finish == "stop") finish = "tool_calls";
-    std::fprintf(stderr, "[duet-server] chat: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
-                 ps.prompt, ps.cached, ps.unparked ? " from host" : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
-                 R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), finish.c_str());
+    out.finish = stopped_by_string ? "stop" : out.R.finish;
+    if (!out.tcs.empty() && out.finish == "stop") out.finish = "tool_calls";
+    const PrepStats& ps = out.ps; const GenResult& R = out.R;
+    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
+                 label, ps.prompt, ps.cached, ps.unparked ? " from host" : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
+                 R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
+    return true;
+}
+JV effort_of(const JV& req) {
+    JV effort = req["reasoning_effort"];
+    if (effort.is_null() && req["reasoning"].is_obj()) effort = req["reasoning"]["effort"];
+    return effort;
+}
+
+// ---------------------------------------------------------------- /v1/chat/completions
+void handle_chat(int fd, const JV& req) {
+    Service& S = *g_svc;
+    std::vector<int32_t> prompt;
+    std::string err;
+    if (!render_chat(S.tk, req["messages"], req["tools"], effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    const bool stream = req["stream"].truthy();
+    const bool include_usage = req["stream_options"]["include_usage"].truthy();
+    const int max_tokens = (int) (req["max_completion_tokens"].is_num() ? req["max_completion_tokens"].as_int()
+                                                                        : req["max_tokens"].is_num() ? req["max_tokens"].as_int() : 1 << 30);
+    const SampleParams sp = parse_sampling(req);
+    const std::vector<std::string> stops = parse_stop(req);
+    const std::string id = rand_id("chatcmpl-");
+    const long long created = unix_time();
+    Sse sse{fd};
+    auto chunk_json = [&](const JV& delta, const char* finish) {
+        JV c = JV::obj();
+        c.set("id", JV::str(id)); c.set("object", JV::str("chat.completion.chunk")); c.set("created", JV::num(created));
+        c.set("model", JV::str(S.model_name));
+        JV ch = JV::obj(); ch.set("index", JV::num(0)); ch.set("delta", delta);
+        ch.set("finish_reason", finish ? JV::str(finish) : JV());
+        JV arr = JV::arr(); arr.push(ch);
+        c.set("choices", arr);
+        return c.dump();
+    };
+    ChatSink sink;
+    if (stream) {
+        sink.start = [&] {
+            sse.begin();
+            JV d = JV::obj(); d.set("role", JV::str("assistant")); d.set("content", JV::str(""));
+            sse.event(chunk_json(d, nullptr));
+        };
+        sink.reasoning = [&](const std::string& t) { JV d = JV::obj(); d.set("reasoning_content", JV::str(t)); return sse.event(chunk_json(d, nullptr)); };
+        sink.content = [&](const std::string& t) { JV d = JV::obj(); d.set("content", JV::str(t)); return sse.event(chunk_json(d, nullptr)); };
+        sink.tool = [&](const ToolCallOut& tc, int index) {
+            JV fnj = JV::obj(); fnj.set("name", JV::str(tc.name)); fnj.set("arguments", JV::str(tc.args));
+            JV t = JV::obj(); t.set("index", JV::num(index)); t.set("id", JV::str(tc.id));
+            t.set("type", JV::str("function")); t.set("function", fnj);
+            JV arr = JV::arr(); arr.push(t);
+            JV d = JV::obj(); d.set("tool_calls", arr);
+            return sse.event(chunk_json(d, nullptr));
+        };
+    }
+    std::lock_guard<std::mutex> lock(S.mu);
+    ChatOut out;
+    if (!run_chat(prompt, max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, 400, err); return; }
+    const PrepStats& ps = out.ps; const GenResult& R = out.R;
     if (stream) {
         JV d = JV::obj();
-        JV c = JV::parse(chunk_json(d, finish.c_str()));
+        JV c = JV::parse(chunk_json(d, out.finish.c_str()));
         c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
         sse.event(c.dump());
         if (include_usage) {
@@ -555,24 +583,324 @@ void handle_chat(int fd, const JV& req) {
     }
     JV msg = JV::obj();
     msg.set("role", JV::str("assistant"));
-    msg.set("content", content.empty() && !tcs.empty() ? JV() : JV::str(content));
-    if (!reasoning.empty()) msg.set("reasoning_content", JV::str(reasoning));
-    if (!tcs.empty()) {
+    msg.set("content", out.content.empty() && !out.tcs.empty() ? JV() : JV::str(out.content));
+    if (!out.reasoning.empty()) msg.set("reasoning_content", JV::str(out.reasoning));
+    if (!out.tcs.empty()) {
         JV arr = JV::arr();
-        for (const TC& tc : tcs) {
+        for (const ToolCallOut& tc : out.tcs) {
             JV fnj = JV::obj(); fnj.set("name", JV::str(tc.name)); fnj.set("arguments", JV::str(tc.args));
             JV t = JV::obj(); t.set("id", JV::str(tc.id)); t.set("type", JV::str("function")); t.set("function", fnj);
             arr.push(t);
         }
         msg.set("tool_calls", arr);
     }
-    JV ch = JV::obj(); ch.set("index", JV::num(0)); ch.set("message", msg); ch.set("finish_reason", JV::str(finish));
+    JV ch = JV::obj(); ch.set("index", JV::num(0)); ch.set("message", msg); ch.set("finish_reason", JV::str(out.finish));
     JV choices = JV::arr(); choices.push(ch);
-    JV out = JV::obj();
-    out.set("id", JV::str(id)); out.set("object", JV::str("chat.completion")); out.set("created", JV::num(created));
-    out.set("model", JV::str(S.model_name)); out.set("choices", choices);
-    out.set("usage", usage_json(ps, R.n, R.ms)); out.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
-    respond(fd, 200, out.dump());
+    JV o = JV::obj();
+    o.set("id", JV::str(id)); o.set("object", JV::str("chat.completion")); o.set("created", JV::num(created));
+    o.set("model", JV::str(S.model_name)); o.set("choices", choices);
+    o.set("usage", usage_json(ps, R.n, R.ms)); o.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
+    respond(fd, 200, o.dump());
+}
+
+// ---------------------------------------------------------------- /v1/responses (OpenAI Responses API)
+// Converted to chat messages: `instructions` -> system message; input items: messages (input_text / output_text parts),
+// function_call (-> assistant tool_calls), function_call_output (-> tool message), reasoning (-> reasoning_content of the
+// following assistant turn; its text is carried in summary / content / encrypted_content). previous_response_id replays
+// a stored conversation (kept in memory for the last 256 responses unless store is false). Output: reasoning, message
+// and function_call items; streaming uses the Responses SSE events.
+std::string parts_text(const JV& c) {
+    if (c.is_str()) return c.s;
+    std::string t;
+    if (c.is_arr())
+        for (const JV& p : c.a) {
+            if (p.is_str()) { t += p.s; continue; }
+            const std::string ty = p["type"].str_or("");
+            if (ty == "input_image" || ty == "image_url" || ty == "input_file") throw std::runtime_error("image and file input is not supported by this server");
+            if (p["text"].is_str()) t += p["text"].s;
+        }
+    return t;
+}
+struct RespStore {
+    std::mutex mu;
+    std::deque<std::pair<std::string, JV>> items;   // response id -> chat messages up to and including that response
+    void put(const std::string& id, JV msgs) {
+        std::lock_guard<std::mutex> l(mu);
+        items.emplace_back(id, std::move(msgs));
+        while (items.size() > 256) items.pop_front();
+    }
+    bool get(const std::string& id, JV& msgs) {
+        std::lock_guard<std::mutex> l(mu);
+        for (auto& kv : items) if (kv.first == id) { msgs = kv.second; return true; }
+        return false;
+    }
+};
+RespStore g_resp_store;
+JV responses_to_messages(const JV& req, std::string& err) {
+    JV msgs = JV::arr();
+    if (req["previous_response_id"].is_str()) {
+        if (!g_resp_store.get(req["previous_response_id"].s, msgs)) { err = "previous_response_id not found: " + req["previous_response_id"].s; return JV(); }
+        // the stored conversation starts with the earlier request's instructions; this request's replace them
+        if (!msgs.a.empty() && msgs.a[0]["role"].str_or("") == "system" && msgs.a[0]["_instructions"].truthy()) msgs.a.erase(msgs.a.begin());
+    }
+    if (req["instructions"].is_str() && !req["instructions"].s.empty()) {
+        JV m = JV::obj(); m.set("role", JV::str("system")); m.set("content", JV::str(req["instructions"].s)); m.set("_instructions", JV::boolean(true));
+        msgs.a.insert(msgs.a.begin(), m);
+    }
+    std::string pending_reasoning;
+    JV* open_asst = nullptr;   // assistant message receiving function_calls / text of the same turn
+    auto asst = [&]() -> JV& {
+        if (!open_asst) {
+            JV m = JV::obj(); m.set("role", JV::str("assistant")); m.set("content", JV::str(""));
+            if (!pending_reasoning.empty()) { m.set("reasoning_content", JV::str(pending_reasoning)); pending_reasoning.clear(); }
+            msgs.push(m);
+            open_asst = &msgs.a.back();
+        }
+        return *open_asst;
+    };
+    const JV& input = req["input"];
+    if (input.is_str()) {
+        JV m = JV::obj(); m.set("role", JV::str("user")); m.set("content", JV::str(input.s)); msgs.push(m);
+    } else if (input.is_arr()) {
+        for (const JV& it : input.a) {
+            const std::string type = it["type"].str_or(it.get("role") ? "message" : "");
+            if (type == "message") {
+                std::string role = it["role"].str_or("user");
+                if (role == "developer") role = "system";
+                const std::string text = parts_text(it["content"]);
+                if (role == "assistant") {
+                    JV& a = asst();
+                    a.set("content", JV::str(a["content"].str_or("") + text));
+                    continue;
+                }
+                open_asst = nullptr;
+                JV m = JV::obj(); m.set("role", JV::str(role)); m.set("content", JV::str(text)); msgs.push(m);
+            } else if (type == "function_call") {
+                JV& a = asst();
+                JV fn = JV::obj(); fn.set("name", JV::str(it["name"].str_or(""))); fn.set("arguments", JV::str(it["arguments"].str_or("{}")));
+                JV tc = JV::obj(); tc.set("id", JV::str(it["call_id"].str_or(it["id"].str_or("")))); tc.set("type", JV::str("function")); tc.set("function", fn);
+                if (!a["tool_calls"].is_arr()) a.set("tool_calls", JV::arr());
+                for (auto& kv : a.o) if (kv.first == "tool_calls") kv.second.push(tc);
+            } else if (type == "function_call_output") {
+                open_asst = nullptr;
+                JV m = JV::obj(); m.set("role", JV::str("tool")); m.set("tool_call_id", JV::str(it["call_id"].str_or("")));
+                m.set("content", JV::str(parts_text(it["output"]))); msgs.push(m);
+            } else if (type == "reasoning") {
+                std::string t;
+                if (it["content"].is_arr()) t = parts_text(it["content"]);
+                if (t.empty() && it["summary"].is_arr()) t = parts_text(it["summary"]);
+                if (t.empty() && it["encrypted_content"].is_str()) t = it["encrypted_content"].s;
+                if (open_asst) open_asst = nullptr;
+                pending_reasoning += t;
+            } else if (type == "item_reference" || type.empty()) {
+                continue;
+            } else { err = "unsupported input item type: " + type; return JV(); }
+        }
+    }
+    return msgs;
+}
+JV tools_from_responses(const JV& tools) {
+    JV out = JV::arr();
+    if (!tools.is_arr()) return out;
+    for (const JV& t : tools.a) {
+        if (t["type"].str_or("") != "function") continue;   // hosted tools (web_search, ...) are not available
+        if (t["function"].is_obj()) { out.push(t); continue; }   // already in chat format
+        JV fn = JV::obj();
+        fn.set("name", JV::str(t["name"].str_or("")));
+        if (t["description"].is_str()) fn.set("description", t["description"]);
+        fn.set("parameters", t["parameters"].is_obj() ? t["parameters"] : JV::obj());
+        JV c = JV::obj(); c.set("type", JV::str("function")); c.set("function", fn);
+        out.push(c);
+    }
+    return out;
+}
+void handle_responses(int fd, const JV& req) {
+    Service& S = *g_svc;
+    std::string err;
+    JV msgs;
+    try { msgs = responses_to_messages(req, err); } catch (const std::exception& e) { err = e.what(); }
+    if (!err.empty()) { respond_error(fd, 400, err); return; }
+    const JV tools = tools_from_responses(req["tools"]);
+    JV clean = JV::arr();   // without our bookkeeping fields
+    for (const JV& m : msgs.a) { JV c = JV::obj(); for (const auto& kv : m.o) if (kv.first[0] != '_') c.set(kv.first, kv.second); clean.push(c); }
+    std::vector<int32_t> prompt;
+    if (!render_chat(S.tk, clean, tools, effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    const bool stream = req["stream"].truthy();
+    const int max_tokens = (int) (req["max_output_tokens"].is_num() ? req["max_output_tokens"].as_int() : 1 << 30);
+    const SampleParams sp = parse_sampling(req);
+    const bool want_enc = [&] { if (req["include"].is_arr()) for (const JV& x : req["include"].a) if (x.str_or("") == "reasoning.encrypted_content") return true; return false; }();
+    const std::string id = rand_id("resp_");
+    const long long created = unix_time();
+    Sse sse{fd};
+    long long seq = 0;
+    auto send = [&](const char* type, JV ev) {
+        ev.set("type", JV::str(type)); ev.set("sequence_number", JV::num(seq++));
+        return sse.chunk(std::string("event: ") + type + "\ndata: " + ev.dump() + "\n\n");
+    };
+    auto response_obj = [&](const char* status, const JV& output, const JV& usage, const JV& incomplete) {
+        JV r = JV::obj();
+        r.set("id", JV::str(id)); r.set("object", JV::str("response")); r.set("created_at", JV::num(created));
+        r.set("status", JV::str(status)); r.set("error", JV()); r.set("incomplete_details", incomplete);
+        r.set("instructions", req["instructions"]); r.set("max_output_tokens", req["max_output_tokens"]);
+        r.set("model", JV::str(S.model_name)); r.set("output", output);
+        r.set("parallel_tool_calls", JV::boolean(true)); r.set("previous_response_id", req["previous_response_id"]);
+        JV rs = JV::obj(); rs.set("effort", req["reasoning"]["effort"]); rs.set("summary", req["reasoning"]["summary"]); r.set("reasoning", rs);
+        r.set("store", JV::boolean(!req.get("store") || req["store"].truthy()));
+        r.set("temperature", JV::real(sp.temperature)); r.set("top_p", JV::real(sp.top_p));
+        r.set("tool_choice", req.get("tool_choice") ? req["tool_choice"] : JV::str("auto"));
+        r.set("tools", req["tools"].is_arr() ? req["tools"] : JV::arr());
+        JV tf = JV::obj(); JV fm = JV::obj(); fm.set("type", JV::str("text")); tf.set("format", fm); r.set("text", tf);
+        r.set("truncation", JV::str("disabled")); r.set("usage", usage); r.set("metadata", req["metadata"].is_obj() ? req["metadata"] : JV::obj());
+        return r;
+    };
+    // output items, built as generation proceeds
+    JV output = JV::arr();
+    enum Open { None, Reason, Msg } open = None;
+    std::string rtext, mtext, rid, mid;
+    auto reasoning_item = [&](bool done) {
+        JV it = JV::obj(); it.set("type", JV::str("reasoning")); it.set("id", JV::str(rid));
+        JV sum = JV::arr();
+        if (done) { JV p = JV::obj(); p.set("type", JV::str("summary_text")); p.set("text", JV::str(rtext)); sum.push(p); }
+        it.set("summary", sum);
+        if (done) {
+            JV ct = JV::arr(); JV p = JV::obj(); p.set("type", JV::str("reasoning_text")); p.set("text", JV::str(rtext)); ct.push(p);
+            it.set("content", ct);
+            if (want_enc) it.set("encrypted_content", JV::str(rtext));
+        }
+        return it;
+    };
+    auto message_item = [&](bool done) {
+        JV it = JV::obj(); it.set("type", JV::str("message")); it.set("id", JV::str(mid));
+        it.set("status", JV::str(done ? "completed" : "in_progress")); it.set("role", JV::str("assistant"));
+        JV ct = JV::arr();
+        if (done) { JV p = JV::obj(); p.set("type", JV::str("output_text")); p.set("text", JV::str(mtext)); p.set("annotations", JV::arr()); ct.push(p); }
+        it.set("content", ct);
+        return it;
+    };
+    auto text_part = [&](const std::string& t) { JV p = JV::obj(); p.set("type", JV::str("output_text")); p.set("text", JV::str(t)); p.set("annotations", JV::arr()); return p; };
+    bool ok = true;
+    auto close_open = [&]() {
+        const int oi = (int) output.a.size();
+        if (open == Reason) {
+            if (stream) {
+                JV e = JV::obj(); e.set("item_id", JV::str(rid)); e.set("output_index", JV::num(oi)); e.set("summary_index", JV::num(0));
+                JV e2 = e; e.set("text", JV::str(rtext)); ok = ok && send("response.reasoning_summary_text.done", e);
+                JV p = JV::obj(); p.set("type", JV::str("summary_text")); p.set("text", JV::str(rtext)); e2.set("part", p);
+                ok = ok && send("response.reasoning_summary_part.done", e2);
+                JV d = JV::obj(); d.set("output_index", JV::num(oi)); d.set("item", reasoning_item(true)); ok = ok && send("response.output_item.done", d);
+            }
+            output.push(reasoning_item(true));
+        } else if (open == Msg) {
+            if (stream) {
+                JV e = JV::obj(); e.set("item_id", JV::str(mid)); e.set("output_index", JV::num(oi)); e.set("content_index", JV::num(0));
+                JV e2 = e; e.set("text", JV::str(mtext)); ok = ok && send("response.output_text.done", e);
+                e2.set("part", text_part(mtext)); ok = ok && send("response.content_part.done", e2);
+                JV d = JV::obj(); d.set("output_index", JV::num(oi)); d.set("item", message_item(true)); ok = ok && send("response.output_item.done", d);
+            }
+            output.push(message_item(true));
+        }
+        open = None;
+    };
+    ChatSink sink;
+    sink.start = [&] {
+        if (!stream) return;
+        sse.begin();
+        JV e = JV::obj(); e.set("response", response_obj("in_progress", JV::arr(), JV(), JV()));
+        send("response.created", e);
+        send("response.in_progress", e);
+    };
+    sink.reasoning = [&](const std::string& t) {
+        if (open != Reason) {
+            close_open();
+            open = Reason; rid = rand_id("rs_"); rtext.clear();
+            if (stream) {
+                const int oi = (int) output.a.size();
+                JV a = JV::obj(); a.set("output_index", JV::num(oi)); a.set("item", reasoning_item(false)); ok = ok && send("response.output_item.added", a);
+                JV p = JV::obj(); p.set("item_id", JV::str(rid)); p.set("output_index", JV::num(oi)); p.set("summary_index", JV::num(0));
+                JV pt = JV::obj(); pt.set("type", JV::str("summary_text")); pt.set("text", JV::str("")); p.set("part", pt);
+                ok = ok && send("response.reasoning_summary_part.added", p);
+            }
+        }
+        rtext += t;
+        if (stream) {
+            JV d = JV::obj(); d.set("item_id", JV::str(rid)); d.set("output_index", JV::num((int) output.a.size())); d.set("summary_index", JV::num(0));
+            d.set("delta", JV::str(t)); ok = ok && send("response.reasoning_summary_text.delta", d);
+        }
+        return ok;
+    };
+    sink.content = [&](const std::string& t) {
+        if (open != Msg) {
+            close_open();
+            open = Msg; mid = rand_id("msg_"); mtext.clear();
+            if (stream) {
+                const int oi = (int) output.a.size();
+                JV a = JV::obj(); a.set("output_index", JV::num(oi)); a.set("item", message_item(false)); ok = ok && send("response.output_item.added", a);
+                JV p = JV::obj(); p.set("item_id", JV::str(mid)); p.set("output_index", JV::num(oi)); p.set("content_index", JV::num(0));
+                p.set("part", text_part("")); ok = ok && send("response.content_part.added", p);
+            }
+        }
+        mtext += t;
+        if (stream) {
+            JV d = JV::obj(); d.set("item_id", JV::str(mid)); d.set("output_index", JV::num((int) output.a.size())); d.set("content_index", JV::num(0));
+            d.set("delta", JV::str(t)); d.set("logprobs", JV::arr()); ok = ok && send("response.output_text.delta", d);
+        }
+        return ok;
+    };
+    sink.tool = [&](const ToolCallOut& tc, int) {
+        close_open();
+        const int oi = (int) output.a.size();
+        JV it = JV::obj(); it.set("type", JV::str("function_call")); it.set("id", JV::str(rand_id("fc_")));
+        it.set("call_id", JV::str(tc.id)); it.set("name", JV::str(tc.name)); it.set("arguments", JV::str(tc.args)); it.set("status", JV::str("completed"));
+        if (stream) {
+            JV added = it; added.set("arguments", JV::str("")); added.set("status", JV::str("in_progress"));
+            JV a = JV::obj(); a.set("output_index", JV::num(oi)); a.set("item", added); ok = ok && send("response.output_item.added", a);
+            JV d = JV::obj(); d.set("item_id", it["id"]); d.set("output_index", JV::num(oi)); d.set("delta", JV::str(tc.args));
+            ok = ok && send("response.function_call_arguments.delta", d);
+            JV dn = JV::obj(); dn.set("item_id", it["id"]); dn.set("output_index", JV::num(oi)); dn.set("name", JV::str(tc.name)); dn.set("arguments", JV::str(tc.args));
+            ok = ok && send("response.function_call_arguments.done", dn);
+            JV f = JV::obj(); f.set("output_index", JV::num(oi)); f.set("item", it); ok = ok && send("response.output_item.done", f);
+        }
+        output.push(it);
+        return ok;
+    };
+    std::lock_guard<std::mutex> lock(S.mu);
+    ChatOut out;
+    if (!run_chat(prompt, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, 400, err); return; }
+    close_open();
+    const PrepStats& ps = out.ps; const GenResult& R = out.R;
+    JV usage = JV::obj();
+    usage.set("input_tokens", JV::num(ps.prompt));
+    JV itd = JV::obj(); itd.set("cached_tokens", JV::num(ps.cached)); usage.set("input_tokens_details", itd);
+    usage.set("output_tokens", JV::num(R.n));
+    JV otd = JV::obj(); otd.set("reasoning_tokens", JV::num(0)); usage.set("output_tokens_details", otd);
+    usage.set("total_tokens", JV::num(ps.prompt + R.n));
+    JV incomplete;
+    if (out.finish == "length") { incomplete = JV::obj(); incomplete.set("reason", JV::str("max_output_tokens")); }
+    JV resp = response_obj(out.finish == "length" ? "incomplete" : "completed", output, usage, incomplete);
+    resp.set("output_text", JV::str(out.content));
+    resp.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
+    if (!req.get("store") || req["store"].truthy()) {   // keep the conversation for previous_response_id
+        JV m = msgs;
+        JV a = JV::obj(); a.set("role", JV::str("assistant")); a.set("content", JV::str(out.content));
+        if (!out.reasoning.empty()) a.set("reasoning_content", JV::str(out.reasoning));
+        if (!out.tcs.empty()) {
+            JV arr = JV::arr();
+            for (const ToolCallOut& tc : out.tcs) {
+                JV fnj = JV::obj(); fnj.set("name", JV::str(tc.name)); fnj.set("arguments", JV::str(tc.args));
+                JV t = JV::obj(); t.set("id", JV::str(tc.id)); t.set("type", JV::str("function")); t.set("function", fnj); arr.push(t);
+            }
+            a.set("tool_calls", arr);
+        }
+        m.push(a);
+        g_resp_store.put(id, m);
+    }
+    if (stream) {
+        JV e = JV::obj(); e.set("response", resp);
+        send(out.finish == "length" ? "response.incomplete" : "response.completed", e);
+        if (sse.ok) send_all(fd, "0\r\n\r\n");
+        return;
+    }
+    respond(fd, 200, resp.dump());
 }
 
 // ---------------------------------------------------------------- /v1/completions (raw prompt)
@@ -650,6 +978,8 @@ void handle_conn(int fd) {
             respond(fd, 200, out.dump());
         } else if (r.method == "POST" && (r.path == "/v1/chat/completions" || r.path == "/chat/completions")) {
             handle_chat(fd, JV::parse(r.body));
+        } else if (r.method == "POST" && (r.path == "/v1/responses" || r.path == "/responses")) {
+            handle_responses(fd, JV::parse(r.body));
         } else if (r.method == "POST" && (r.path == "/v1/completions" || r.path == "/completions")) {
             handle_completion(fd, JV::parse(r.body));
         } else respond_error(fd, 404, "unknown endpoint " + r.method + " " + r.path, "not_found");
