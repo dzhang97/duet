@@ -101,7 +101,7 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
   `include: ["reasoning.encrypted_content"]` (the reasoning text, so echoed reasoning items keep the cached prefix).
   Hosted tools (web search, file search, ...) and image input are not supported.
 * `POST /v1/completions` — raw prompt (special-token strings are recognised).
-* `GET /v1/models`, `GET /health`.
+* `GET /v1/models` (reports `context_length` / `max_model_len` = `--ctx`, so clients size their window from it), `GET /health`.
 
 **Prefix reuse.** The engine keeps one live sequence. A prompt that extends it (the usual multi-turn chat or agent
 loop) prefills only the new tokens. Otherwise the longest checkpoint (one is taken at the end of every prompt) that is

@@ -973,6 +973,8 @@ void handle_conn(int fd) {
         else if (r.method == "GET" && r.path == "/v1/models") {
             JV m = JV::obj(); m.set("id", JV::str(g_svc->model_name)); m.set("object", JV::str("model"));
             m.set("created", JV::num(unix_time())); m.set("owned_by", JV::str("duet"));
+            // the served window (--ctx); clients such as Hermes read these instead of guessing from the model name
+            m.set("context_length", JV::num(g_svc->max_ctx)); m.set("max_model_len", JV::num(g_svc->max_ctx));
             JV data = JV::arr(); data.push(m);
             JV out = JV::obj(); out.set("object", JV::str("list")); out.set("data", data);
             respond(fd, 200, out.dump());
