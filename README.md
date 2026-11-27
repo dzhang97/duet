@@ -85,7 +85,8 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
 
 ```
 ./build/duet-server --pack /path/Inkling-2-Mini-SQ-20.strata --tokenizer /path/Inkling-2-Mini-UD-Q4_K_XL.gguf \
-    --port 8080 --ctx 32768 [--batch 2048] [--checkpoints 4] [--temp 0.6 --top-p 0.95] [--no-spec]
+    --port 8080 --ctx 32768 [--host 0.0.0.0] [--batch 2048] [--checkpoints 4] [--park-mb 4096] [--park-min 1024] \
+    [--temp 0.6 --top-p 0.95] [--no-spec]
 ```
 
 * `POST /v1/chat/completions` — `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
@@ -101,6 +102,15 @@ a prefix of both the new prompt and the live sequence is restored and only the r
 prompt reuses the stored logits. Example: a tool-call follow-up reused 249 of 283 prompt tokens; a turn whose client
 dropped `reasoning_content` restored the previous prompt's checkpoint.
 
+**Parked sequences.** When a request does not continue the live sequence (an agent's title or summary call between two
+turns), the live sequence's latest prompt-end checkpoint of at least `--park-min` tokens is copied, together with its
+global-attention KV, into a pinned host pool of `--park-mb` MiB (least recently used records are dropped when full).
+A later prompt that starts with a parked sequence restores it (~20 KB per token per GPU plus ~90 MB per GPU of
+sliding-window state over PCIe: ~0.1 s for 10k tokens) and prefills only the remainder; the restore is bit-exact
+(`duet parkcheck`). Example: agent turns of 9.2k tokens interleaved with side requests reuse 9.1k–9.3k tokens each
+(0.3 s instead of 10 s of prefill); parking adds ~80 ms to the side request that triggers it. A sequence too large
+for the pool (more than ~95k tokens with the default 4 GiB) is not parked.
+
 CLI tools:
 
 ```
@@ -109,15 +119,15 @@ duet bench --pack P --ids corpus.ids.bin --prompt 512 --gen 256 [--prefill] [--b
 duet gen   --pack P --ids IDS --prompt N --gen N --out FILE             # greedy stream
 duet spec  --pack P (--ids IDS --prompt N | --tok GGUF --chat TEXT) --gen N [--nd K] [--lookup]   # speculative vs plain
 duet vcheck --pack P --ids IDS --prompt N --gen M                       # verify(M) vs sequential decode + timings
-duet pfcheck / ckcheck                                                  # prefill-vs-decode, checkpoint restore tests
+duet pfcheck / ckcheck / parkcheck                                      # prefill-vs-decode, checkpoint, parked restore tests
 duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokenizer tests
 ```
 
 ## Limitations / next
 
-* One live sequence (requests are served one at a time). Checkpoints live on the GPUs and stay valid while the live
-  sequence shares their prefix; a host-memory store with global-attention KV would let unrelated conversations
-  share a cached system prompt.
+* One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
+  parked sequences in host memory and must match from their start: a parked record is not used for a shorter
+  shared prefix (e.g. only the system prompt).
 * Short prompt suffixes pay ~100 ms of launch overhead in the prefill path (eager launches).
 * Speculation pays on predictable or copied text. On ordinary chat (DSpark acceptance ~0.45 greedy, ~0.1 sampled) it
   cannot: a verify costs 13.7 / 18.3 / 27.5 / 40.8 / 66 ms for 1 / 2 / 4 / 8 / 16 tokens against 11.2 ms per plain

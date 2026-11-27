@@ -1,4 +1,5 @@
 // ink_engine.cu - Inkling-2-Mini engine for 2x P100: weight slicing, state, per-token schedule.
+#include <algorithm>
 #include "ink_engine.h"
 
 #include <cuda_fp16.h>
@@ -750,8 +751,8 @@ struct InkEngine::Impl {
                     const int n = std::min(w - r, ring - slot);
                     __half* a = rb + (size_t) slot * LKD;
                     __half* b = bb + (size_t) r * LKD;
-                    if (to_ckpt) CK(cudaMemcpyAsync(b, a, (size_t) n * LKD * 2, cudaMemcpyDeviceToDevice, s.st));
-                    else CK(cudaMemcpyAsync(a, b, (size_t) n * LKD * 2, cudaMemcpyDeviceToDevice, s.st));
+                    if (to_ckpt) CK(cudaMemcpyAsync(b, a, (size_t) n * LKD * 2, cudaMemcpyDefault, s.st));
+                    else CK(cudaMemcpyAsync(a, b, (size_t) n * LKD * 2, cudaMemcpyDefault, s.st));
                     r += n;
                 }
             }
@@ -762,8 +763,8 @@ struct InkEngine::Impl {
         const size_t sz[4] = {nk, nk, nd, nd};
         size_t off = 0;
         for (int i = 0; i < 4; ++i) {
-            if (to_ckpt) CK(cudaMemcpyAsync(buf + off, parts[i], sz[i] * 4, cudaMemcpyDeviceToDevice, s.st));
-            else CK(cudaMemcpyAsync(parts[i], buf + off, sz[i] * 4, cudaMemcpyDeviceToDevice, s.st));
+            if (to_ckpt) CK(cudaMemcpyAsync(buf + off, parts[i], sz[i] * 4, cudaMemcpyDefault, s.st));
+            else CK(cudaMemcpyAsync(parts[i], buf + off, sz[i] * 4, cudaMemcpyDefault, s.st));
             off += sz[i];
         }
     }
@@ -819,6 +820,111 @@ struct InkEngine::Impl {
         }
         if (ds_on) ds_frow = 0;
         pos = k.pos;
+        return true;
+    }
+
+    // ================================================================ parked checkpoints (pinned host pool)
+    // Record layout per GPU: conv histories, SWA window (as in Ckpt), drafter SWA rings + recurrent row, then the
+    // global-attention K and V rows [0, pos) of every global visit and of the drafter's global layers.
+    struct ParkRec { int id = 0, pos = 0; size_t off = 0, size = 0; uint64_t used = 0; };
+    char* park_mem = nullptr; size_t park_cap = 0;
+    std::vector<ParkRec> parked;
+    int park_next = 1; uint64_t park_clock = 0;
+    size_t ds_ring_halves() const { return ds_on ? (size_t) dw[0].L[0].ring * DS_KVD : 0; }
+    int ds_n_swa() const { int n = 0; if (ds_on) for (int il = 0; il < 3; ++il) n += dw[0].L[il].swa ? 1 : 0; return n; }
+    int ds_n_glb() const { return ds_on ? 3 - ds_n_swa() : 0; }
+    size_t park_gpu_bytes(int pos) const {
+        size_t b = hist_floats() * 4 + swa_halves() * 2;
+        if (ds_on) b += (size_t) 2 * ds_n_swa() * ds_ring_halves() * 2 + D * 4;
+        b += (size_t) c.n_global_visits * 2 * pos * LKD * 2;
+        b += (size_t) ds_n_glb() * 2 * pos * DS_KVD * 2;
+        return (b + 255) & ~(size_t) 255;
+    }
+    // copy between the live state (global KV rows, drafter state) and a parked record; checkpoint part separately
+    void park_copy(int g, char* base, int pos, bool to_host) {
+        Shard& s = sh[g];
+        auto cp = [&](void* host, void* dev, size_t n) {
+            if (to_host) CK(cudaMemcpyAsync(host, dev, n, cudaMemcpyDefault, s.st));
+            else CK(cudaMemcpyAsync(dev, host, n, cudaMemcpyDefault, s.st));
+        };
+        char* q = base + hist_floats() * 4 + swa_halves() * 2;
+        if (ds_on) {
+            const size_t rh = ds_ring_halves();
+            for (int il = 0; il < 3; ++il) {
+                if (!dw[g].L[il].swa) continue;
+                cp(q, dw[g].L[il].kc, rh * 2); q += rh * 2;
+                cp(q, dw[g].L[il].vc, rh * 2); q += rh * 2;
+            }
+            cp(q, db[g].frnn + (size_t) (to_host ? ds_frow : 0) * D, D * 4); q += D * 4;
+        }
+        const size_t rows = (size_t) pos * LKD * 2;
+        for (int kv = 0; kv < c.n_global_visits; ++kv) {
+            cp(q, s.glb_k + (size_t) kv * o.max_ctx * LKD, rows); q += rows;
+            cp(q, s.glb_v + (size_t) kv * o.max_ctx * LKD, rows); q += rows;
+        }
+        if (ds_on) {
+            const size_t dr = (size_t) pos * DS_KVD * 2;
+            for (int il = 0; il < 3; ++il) {
+                if (dw[g].L[il].swa) continue;
+                cp(q, dw[g].L[il].kc, dr); q += dr;
+                cp(q, dw[g].L[il].vc, dr); q += dr;
+            }
+        }
+    }
+    // first-fit in the pool, dropping least recently used records until the request fits
+    bool park_alloc(size_t n, size_t& off) {
+        if (!park_mem || n > park_cap) return false;
+        for (;;) {
+            std::sort(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.off < b.off; });
+            size_t at = 0;
+            bool fit = false;
+            for (const ParkRec& r : parked) { if (r.off - at >= n) { fit = true; break; } at = r.off + r.size; }
+            if (fit || park_cap - at >= n) { off = at; return true; }
+            auto lru = std::min_element(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.used < b.used; });
+            parked.erase(lru);
+        }
+    }
+    int park(int slot, std::string& err) {
+        if (slot < 0 || slot >= (int) ckpts.size() || ckpts[slot].pos < 0) { err = "no such checkpoint"; return 0; }
+        const Ckpt& k = ckpts[slot];
+        const size_t per = park_gpu_bytes(k.pos);
+        size_t off = 0;
+        if (!park_alloc(NG * per, off)) return 0;
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(sh[g].dev));
+            char* base = park_mem + off + g * per;
+            CK(cudaMemcpyAsync(base, k.hist[g], hist_floats() * 4, cudaMemcpyDefault, sh[g].st));
+            CK(cudaMemcpyAsync(base + hist_floats() * 4, k.swa[g], swa_halves() * 2, cudaMemcpyDefault, sh[g].st));
+            // drafter state: from the checkpoint copies when present (they belong to position k.pos)
+            park_copy(g, base, k.pos, true);
+            if (ds_on && k.dsr[g]) {
+                char* q = base + hist_floats() * 4 + swa_halves() * 2;
+                const size_t rh = ds_ring_halves();
+                CK(cudaMemcpyAsync(q, k.dsr[g], (size_t) 2 * ds_n_swa() * rh * 2, cudaMemcpyDefault, sh[g].st));
+                CK(cudaMemcpyAsync(q + (size_t) 2 * ds_n_swa() * rh * 2, k.dsf[g], D * 4, cudaMemcpyDefault, sh[g].st));
+            }
+        }
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+        ParkRec r; r.id = park_next++; r.pos = k.pos; r.off = off; r.size = NG * per; r.used = ++park_clock;
+        parked.push_back(r);
+        return r.id;
+    }
+    bool unpark(int id, int& pos, std::string& err) {
+        auto it = std::find_if(parked.begin(), parked.end(), [&](const ParkRec& r) { return r.id == id; });
+        if (it == parked.end()) { err = "parked sequence was dropped"; return false; }
+        const size_t per = it->size / NG;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            char* base = park_mem + it->off + g * per;
+            hist_copy(s, (float*) base, false);
+            swa_window_copy(s, (__half*) (base + hist_floats() * 4), it->pos, false);
+            park_copy(g, base, it->pos, false);
+        }
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+        if (ds_on) ds_frow = 0;
+        it->used = ++park_clock;
+        pos = it->pos;
         return true;
     }
 
@@ -1973,6 +2079,16 @@ bool InkEngine::prepare_speculative(std::string& err) { return p_->prepare_spec(
 void InkEngine::debug_prefill_check(const int32_t* tokens, int n) { p_->pf_check(tokens, n); }
 bool InkEngine::save_checkpoint(int slot, int pos, std::string& err) { return p_->ckpt_save(slot, pos, err); }
 bool InkEngine::restore_checkpoint(int slot, int& pos, std::string& err) { return p_->ckpt_restore(slot, pos, err); }
+int InkEngine::park_checkpoint(int slot, std::string& err) { return p_->park(slot, err); }
+bool InkEngine::restore_parked(int id, int& pos, std::string& err) { return p_->unpark(id, pos, err); }
+bool InkEngine::parked_alive(int id) const {
+    for (const auto& r : p_->parked) if (r.id == id) return true;
+    return false;
+}
+void InkEngine::drop_parked(int id) {
+    auto& v = p_->parked;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const Impl::ParkRec& r) { return r.id == id; }), v.end());
+}
 bool InkEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
     return p_->prefill(tokens, n, pos, logits, err);
 }
@@ -2010,6 +2126,12 @@ bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::strin
         I.alloc_state();
         I.alloc_prefill();
         I.alloc_verify();
+        if (opts.park_bytes) {
+            if (cudaHostAlloc((void**) &I.park_mem, opts.park_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError(); err = "cannot pin " + std::to_string(opts.park_bytes >> 20) + " MiB of host memory for parked sequences"; return false;
+            }
+            I.park_cap = opts.park_bytes;
+        }
         if (opts.drafter) { I.load_drafter(); if (opts.verbose) std::fprintf(stderr, "[duet] DSpark drafter loaded\n"); }
         CK(cudaMallocHost(&I.h_in, 2 * sizeof(int32_t)));
         CK(cudaMallocHost(&I.h_best, 4 * sizeof(float)));

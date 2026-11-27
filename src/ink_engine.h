@@ -32,6 +32,7 @@ struct EngineOpts {
     int max_ctx = 8192;
     int max_batch = 2048;  // prefill chunk (tokens per batched forward); also the rollback slack of the SWA rings
     int max_checkpoints = 4;
+    size_t park_bytes = 0;    // pinned host memory for parked checkpoints (0: none)
     bool drafter = false;  // load the pack's DSpark drafter (speculative decoding); its context is kept for every token
     bool fp16_moe = true;     // prefill: SF4 expert GEMMs in fp16 (HFMA2, fp32 accumulation across 16-k blocks); decode stays fp32
     bool fp16_trunk = false;  // prefill: bf16 trunk GEMMs in fp16 (same scheme)
@@ -58,6 +59,13 @@ public:
     // (global-attention KV for those positions is append-only and is not copied).
     bool save_checkpoint(int slot, int pos, std::string& err);
     bool restore_checkpoint(int slot, int& pos, std::string& err);
+    // Parking: copy checkpoint `slot` together with the global-attention KV of positions [0, pos) (target and drafter)
+    // into host memory, so that it can be restored after other sequences have overwritten the caches. Returns an id > 0,
+    // or 0 when it does not fit the pool (least recently used parked records are dropped to make room).
+    int park_checkpoint(int slot, std::string& err);
+    bool restore_parked(int id, int& pos, std::string& err);   // the live state becomes that sequence at its position
+    bool parked_alive(int id) const;
+    void drop_parked(int id);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
 

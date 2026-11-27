@@ -8,7 +8,9 @@
 // Prefix reuse: the engine holds one live sequence. A request whose prompt extends the live tokens only prefills the
 // new suffix. Otherwise the longest checkpoint (taken at the end of every prompt) that is a prefix of both the request
 // and the live sequence is restored, and only the remainder is prefilled. A request identical to a checkpointed prompt
-// reuses the stored last-token logits and prefills nothing.
+// reuses the stored last-token logits and prefills nothing. Before a request replaces the live sequence, the latest
+// prompt-end checkpoint of it (>= --park-min tokens) is parked in host memory with its global-attention KV; a later
+// request that starts with a parked sequence restores it (bit-exact) instead of prefilling it again.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -137,7 +139,8 @@ struct Sse {
 // ---------------------------------------------------------------- sampling
 // ---------------------------------------------------------------- engine service (one live sequence)
 struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; };
-struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; };
+struct Parked { int id; std::vector<int32_t> toks; std::vector<float> logits; };   // engine-parked prompt-end state
+struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false; };
 
 class Service {
 public:
@@ -162,6 +165,8 @@ public:
             start = (int) live_.size();   // pure extension of the live sequence
             if (start == 0) eng.reset();
         } else {
+            // the live sequence is about to be replaced: keep its latest prompt-end state in host memory
+            park_live(prompt, st);
             // longest checkpoint that is a prefix of the prompt and of the live tokens (its global KV is still live)
             Ckpt* best = nullptr;
             for (Ckpt& c : ck_) {
@@ -169,7 +174,24 @@ public:
                 if (lcp(c.toks, prompt) != c.toks.size() || lcp(c.toks, live_) != c.toks.size()) continue;
                 if (!best || c.toks.size() > best->toks.size()) best = &c;
             }
-            if (best) {
+            // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt
+            Parked* pbest = nullptr;
+            for (Parked& q : pk_) {
+                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !eng.parked_alive(q.id)) continue;
+                if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
+            }
+            if (pbest && (!best || pbest->toks.size() > best->toks.size())) {
+                int pos = 0;
+                if (!eng.restore_parked(pbest->id, pos, err)) return false;
+                st.unparked = true;
+                live_.assign(prompt.begin(), prompt.begin() + pos);
+                if ((size_t) pos == prompt.size()) {
+                    logits = pbest->logits;
+                    st.cached = pos; st.prefilled = 0; st.ms = (now_s() - t0) * 1e3;
+                    return true;
+                }
+                start = pos;
+            } else if (best) {
                 int pos = 0;
                 if (!eng.restore_checkpoint(best->slot, pos, err)) return false;
                 best->used = ++tick_;
@@ -267,6 +289,34 @@ public:
 private:
     std::vector<int32_t> live_;
     std::vector<Ckpt> ck_;
+    std::vector<Parked> pk_;
+    static size_t lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+        size_t i = 0; while (i < a.size() && i < b.size() && a[i] == b[i]) ++i; return i;
+    }
+    // park the longest checkpoint of the live sequence unless the new prompt still starts with it (then it is restored
+    // the usual way) or it is short enough to prefill again quickly
+    void park_live(const std::vector<int32_t>& prompt, PrepStats& st) {
+        Ckpt* c = nullptr;
+        for (Ckpt& k : ck_)
+            if (!k.toks.empty() && k.toks.size() <= live_.size() && lcp(k.toks, live_) == k.toks.size() && (!c || k.toks.size() > c->toks.size())) c = &k;
+        if (!c || (int) c->toks.size() < park_min_ || lcp(c->toks, prompt) == c->toks.size()) return;
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !eng.parked_alive(q.id); }), pk_.end());
+        for (const Parked& q : pk_) if (q.toks == c->toks) return;   // already parked
+        std::string err;
+        const int id = eng.park_checkpoint(c->slot, err);
+        if (!id) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return; }
+        // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) {
+            const bool covered = q.toks.size() <= c->toks.size() && lcp(q.toks, c->toks) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
+            if (covered) eng.drop_parked(q.id);
+            return covered;
+        }), pk_.end());
+        pk_.push_back(Parked{id, c->toks, c->logits});
+        st.parked = true;
+    }
+public:
+    int park_min_ = 1024;
+private:
     uint64_t tick_ = 0;
     int nslots_ = 4;
     void save_ckpt(const std::vector<int32_t>& prompt, const std::vector<float>& logits) {
@@ -486,8 +536,9 @@ void handle_chat(int fd, const JV& req) {
     emit_content("", true);
     std::string finish = stopped_by_string ? "stop" : R.finish;
     if (!tcs.empty() && finish == "stop") finish = "tool_calls";
-    std::fprintf(stderr, "[duet-server] chat: prompt %d (cached %d, prefilled %d in %.0f ms) | gen %d in %.0f ms (%.1f t/s) | %s\n",
-                 ps.prompt, ps.cached, ps.prefilled, ps.ms, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), finish.c_str());
+    std::fprintf(stderr, "[duet-server] chat: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
+                 ps.prompt, ps.cached, ps.unparked ? " from host" : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
+                 R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), finish.c_str());
     if (stream) {
         JV d = JV::obj();
         JV c = JV::parse(chunk_json(d, finish.c_str()));
@@ -612,7 +663,7 @@ void handle_conn(int fd) {
 
 int main(int argc, char** argv) {
     std::string pack, tok_path, host = "127.0.0.1", name = "inkling-2-mini";
-    int port = 8080, ctx = 32768, batch = 2048, ckpts = 4;
+    int port = 8080, ctx = 32768, batch = 2048, ckpts = 4, park_mb = 4096;
     bool spec = true;
     Service* svc = new Service();
     for (int i = 1; i < argc; ++i) {
@@ -625,6 +676,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--batch") batch = std::atoi(next().c_str());
         else if (a == "--checkpoints") ckpts = std::atoi(next().c_str());
+        else if (a == "--park-mb") park_mb = std::atoi(next().c_str());
+        else if (a == "--park-min") svc->park_min_ = std::atoi(next().c_str());
         else if (a == "--name") name = next();
         else if (a == "--temp") svc->defaults.temperature = std::atof(next().c_str());
         else if (a == "--top-p") svc->defaults.top_p = std::atof(next().c_str());
@@ -635,13 +688,13 @@ int main(int argc, char** argv) {
     }
     if (pack.empty() || tok_path.empty()) {
         std::fprintf(stderr, "usage: duet-server --pack MODEL.strata --tokenizer MODEL.gguf [--host H] [--port P] [--ctx N] [--batch N]\n"
-                             "                   [--checkpoints N] [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
+                             "                   [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
     std::string err;
     if (!svc->tk.load_gguf(tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
     EngineOpts o;
-    o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec;
+    o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
     if (!svc->eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
     svc->max_ctx = ctx; svc->vocab = svc->eng.config().vocab; svc->model_name = name;
     svc->set_slots(ckpts);
@@ -665,8 +718,8 @@ int main(int argc, char** argv) {
     addr.sin_port = htons((uint16_t) port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad host %s\n", host.c_str()); return 1; }
     if (::bind(srv, (sockaddr*) &addr, sizeof addr) != 0 || ::listen(srv, 64) != 0) { std::perror("bind/listen"); return 1; }
-    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (ctx %d, batch %d, %d checkpoints, speculative %s)\n", name.c_str(),
-                 host.c_str(), port, ctx, batch, ckpts, svc->spec_on ? "on" : "off");
+    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (ctx %d, batch %d, %d checkpoints, %d MiB parking, speculative %s)\n",
+                 name.c_str(), host.c_str(), port, ctx, batch, ckpts, park_mb, svc->spec_on ? "on" : "off");
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;

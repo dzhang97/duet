@@ -110,7 +110,8 @@ int main(int argc, char** argv) {
     EngineOpts o;
     o.max_ctx = ctx > 0 ? ctx : ((P + E + 1023) / 1024 + 1) * 1024;
     o.max_batch = batch;
-    o.drafter = use_draft || mode == "spec";
+    o.drafter = use_draft || mode == "spec" || mode == "parkcheck";
+    if (mode == "parkcheck") o.park_bytes = (size_t) 2048 << 20;
     InkEngine eng;
     std::string err;
     if (!eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
@@ -180,6 +181,29 @@ int main(int argc, char** argv) {
         double md = 0;
         for (int v = 0; v < V; ++v) md = std::max(md, (double) std::fabs(a[v] - b[v]));
         std::printf("[ckcheck] P=%d decoded %d past the checkpoint; restored pos %d; max |logit diff| = %g\n", P, E, pos, md);
+        return md == 0 ? 0 : 1;
+    }
+    if (mode == "parkcheck") {   // park a checkpoint at P, overwrite every cache with another prompt, restore, compare
+        std::vector<float> a((size_t) V), b((size_t) V);
+        if ((int) ids.size() < 2 * P + 2) { std::fprintf(stderr, "need %d ids\n", 2 * P + 2); return 1; }
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err) || !eng.save_checkpoint(0, P, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const int id = eng.park_checkpoint(0, err);
+        if (!id) { std::fprintf(stderr, "park failed: %s\n", err.c_str()); return 1; }
+        eng.reset();
+        if (!eng.prefill(ids.data() + P / 2 + 7, P + 2, 0, nullptr, err) || !eng.save_checkpoint(0, P + 2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        for (int t = 0; t < 4; ++t) eng.decode(ids[t], P + 2 + t, nullptr, err);
+        int pos = -1;
+        if (!eng.restore_parked(id, pos, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        double md = 0;
+        for (int t = 0; t < E; ++t) {
+            eng.decode(ids[pos + t], pos + t, a.data(), err);
+            if (t == E - 1) break;
+        }
+        eng.reset();
+        eng.prefill(ids.data(), P, 0, nullptr, err);
+        for (int t = 0; t < E; ++t) eng.decode(ids[P + t], P + t, b.data(), err);
+        for (int v = 0; v < V; ++v) md = std::max(md, (double) std::fabs(a[v] - b[v]));
+        std::printf("[parkcheck] P=%d parked, other prompt prefilled, restored pos %d, %d decodes: max |logit diff| = %g\n", P, pos, E, md);
         return md == 0 ? 0 : 1;
     }
     if (mode == "vcheck") {   // verify(M) rows vs M sequential decodes; commit(k) then decode the rest vs the same
