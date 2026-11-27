@@ -1025,6 +1025,7 @@ int main(int argc, char** argv) {
     if (!svc->tk.load_gguf(tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
     EngineOpts o;
     o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+    std::fprintf(stderr, "[duet-server] pack: %s\n", pack.c_str());
     if (!svc->eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
     svc->max_ctx = ctx; svc->vocab = svc->eng.config().vocab; svc->model_name = name;
     svc->set_slots(ckpts);
@@ -1048,8 +1049,8 @@ int main(int argc, char** argv) {
     addr.sin_port = htons((uint16_t) port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad host %s\n", host.c_str()); return 1; }
     if (::bind(srv, (sockaddr*) &addr, sizeof addr) != 0 || ::listen(srv, 64) != 0) { std::perror("bind/listen"); return 1; }
-    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (ctx %d, batch %d, %d checkpoints, %d MiB parking, speculative %s)\n",
-                 name.c_str(), host.c_str(), port, ctx, batch, ckpts, park_mb, svc->spec_on ? "on" : "off");
+    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (pack %s, ctx %d, batch %d, %d checkpoints, %d MiB parking, speculative %s)\n",
+                 name.c_str(), host.c_str(), port, pack.substr(pack.find_last_of('/') + 1).c_str(), ctx, batch, ckpts, park_mb, svc->spec_on ? "on" : "off");
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;
