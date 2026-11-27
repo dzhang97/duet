@@ -1010,14 +1010,14 @@ struct InkEngine::Impl {
         k_moe_group<<<1, 1024, 0, s.st>>>(b.ids, M, b.cnt, b.off, b.list, b.posof, b.tiles, bm, tcap);
         MoeArgs ma{W.experts, W.estride, W.efmt, W.eouter, b.cnt, b.off, b.list, b.tiles, 0, b.mlp_in, b.act, b.ybuf, c.situ_beta, c.situ_lb};
         const bool h16 = o.fp16_moe && W.efmt == 0;
-        if (bm == 64) { if (h16) k_moe_gemm_h<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
+        if (bm == 64) { if (h16) k_moe_gemm_h2<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma);
                         else k_moe_gemm<false, 64><<<dim3(2 * LINTER / GM_BN, tcap), 256, 0, s.st>>>(ma); }
         else { if (h16) k_moe_gemm_h<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma);
                else k_moe_gemm<false, 32><<<dim3(2 * LINTER / GM_BN, tcap), 128, 0, s.st>>>(ma); }
         const int cg = D / AR_MOE_G, tpg = cg / GM_BN;
         for (int h = 0; h < AR_MOE_G; ++h) {
             ma.ntile0 = h * tpg;
-            if (bm == 64) { if (h16) k_moe_gemm_h<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma);
+            if (bm == 64) { if (h16) k_moe_gemm_h2<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma);
                             else k_moe_gemm<true, 64><<<dim3(tpg, tcap), 256, 0, s.st>>>(ma); }
             else { if (h16) k_moe_gemm_h<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma);
                    else k_moe_gemm<true, 32><<<dim3(tpg, tcap), 128, 0, s.st>>>(ma); }

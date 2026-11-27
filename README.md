@@ -14,9 +14,9 @@ batched GEMM prefill, and an OpenAI-compatible server with prefix reuse.
 | speculative (DSpark), predictable text (corpus, P=512, 128 tokens) | **179 t/s** | 131 t/s on `real512` | 8 tokens / round, output identical to greedy; prompts differ |
 | speculative, code edit that echoes its input (server, `rename`) | **164–182 t/s** greedy, 143–151 t/s at T=0.6 | 186 t/s on `real512` + lookup | prompt lookup verifies up to 16 tokens / round; plain decode is 90 |
 | speculative, ordinary chat (server) | 87–90 t/s greedy, 79–82 t/s sampled | 72.6 t/s (C++ chat) | drafting rarely pays; `--no-spec` gives 91 / 82 |
-| prefill, 512-token prompt | **877–882 t/s** | 878 t/s | one 512-token chunk |
-| prefill, 2k–8k prompt | **829–888 t/s** | — | 2048-token chunks |
-| prefill, 32k prompt | **814 t/s** (942 t/s with `DUET_FP16_ATTN=1`) | 790 t/s | |
+| prefill, 512-token prompt | **961 t/s** | 878 t/s | one 512-token chunk |
+| prefill, 2k–8k prompt | **1029–1088 t/s** | — | 2048-token chunks |
+| prefill, 32k prompt | **855 t/s** (942 t/s with `DUET_FP16_ATTN=1`, measured before the MoE GEMM change) | 790 t/s | |
 | accuracy vs stock Strata fp16 (P=512, prefill + 255 decodes) | KLD 0.00065, top-1 98–99 % | KLD 0.0015–0.0018 | same quantized weights |
 | accuracy vs stock Strata (P=32k) | KLD 0.0025 (prefill path), 0.0007 (token-by-token) | ~0.002 above stock | |
 
@@ -42,7 +42,8 @@ kernel, 32k prefill 814 → 942 t/s, but the 32k p99 KLD rises from 0.011 to 0.0
   weights to a warp argmax loop, which was 5 µs of latency per visit); experts read 16-byte weight chunks and decode SF4 nibbles by warp shuffle (lane j holds e2m1(j & 15); `shfl.idx` uses
   only the low five bits of the source lane, so no masking and no shared-memory bank conflicts), exact fp32.
 * **Prefill.** Batched forward of up to 2048 tokens: 64×128 SGEMM tiles with on-load BF16 decode (grouped launches
-  for the many small projections, split-K for skinny ones), grouped MoE GEMMs over per-expert token lists with
+  for the many small projections, split-K for skinny ones), grouped MoE GEMMs over per-expert token lists (fp16 for SF4
+  experts: 32-k shared-memory stages, activations stored once and broadcast by HFMA2 operand selectors) with
   shared-memory LUT decode and per-block scales applied once per k-step, flash attention (8 warps × 4 queries per
   32-query block; relative-position bias computed in-tile, only for tiles within its 1024-position extent), and all-reduces sent by the copy engines in column groups while the next group computes.
 * **Speculative decoding.** The pack's DSpark drafter (3 block-attention layers + a 7-step recurrent Markov head) runs
@@ -133,6 +134,8 @@ duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokeni
   measured slower; prefetching the next projection's weights into L2 during the small kernels does not pay with the
   P100's 4 MB L2 (the prefetched lines are evicted by the GEMV's other rows before use). The SF4 gate/up kernel runs at
   ~36 µs per visit against ~29 µs for its loads alone; layouts that cut its shared-memory traffic gained under 5 %.
-* 512-token prefill is bound by the fp16 expert GEMMs (~7 TFLOPS); 32k prefill by flash attention (fp32, 2.7 TFLOPS).
+* 512-token prefill is bound by the fp16 expert GEMMs (~7–8 TFLOPS with 64-row tiles, 40 % of the HFMA2 peak: the
+  fp16 partials go back to fp32 every 16-k scale block, ~25 % of the instructions); 32k prefill by flash attention (fp32,
+  2.7 TFLOPS).
 * Qwen3.8-27B (Gated DeltaNet + gated attention, GGUF Q6_K) is not supported yet.
 * Images are not supported.
