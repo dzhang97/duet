@@ -1,6 +1,7 @@
 # duet — a bespoke inference engine for 2× Tesla P100
 
-duet runs **Inkling-2-Mini** (SQ-20 `.strata` pack) on two 16 GB P100s (sm_60, PCIe through the host bridge) with every
+duet runs **Inkling-2-Mini** (SQ-20 `.strata` pack) and **Qwen3.5 / 3.8 dense hybrids** (GGUF arch `qwen35`, e.g.
+Qwen3.8-27B Q6_K; see [Qwen](#qwen35--38-gguf)) on two 16 GB P100s (sm_60, PCIe through the host bridge) with every
 operation tensor-parallel across both cards. It is written from scratch for this machine: fp32 math on Pascal,
 weights decoded on the fly (BF16 trunk, SF4/NVFP4 and MX8 experts exactly as stored), CUDA graphs for decode,
 batched GEMM prefill, and an OpenAI-compatible server with prefix reuse.
@@ -84,7 +85,7 @@ export LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
 Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkling GGUF):
 
 ```
-./build/duet-server --pack /path/Inkling-2-Mini-SQ-20.strata --tokenizer /path/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+./build/duet-server --model /path/Inkling-2-Mini-SQ-20.strata --tokenizer /path/Inkling-2-Mini-UD-Q4_K_XL.gguf \
     --port 8080 --ctx 32768 [--host 0.0.0.0] [--batch 2048] [--checkpoints 4] [--park-mb 4096] [--park-min 1024] \
     [--temp 0.6 --top-p 0.95] [--no-spec]
 ```
@@ -130,6 +131,35 @@ duet pfcheck / ckcheck / parkcheck                                      # prefil
 duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokenizer tests
 ```
 
+## Qwen3.5 / 3.8 (GGUF)
+
+`--model X.gguf` with `general.architecture = qwen35` loads the Qwen engine (`src/qw_*`); tokenizer, chat template and
+sampling defaults (`general.sampling.*`) come from the same file:
+
+```
+./build/duet-server --model /path/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf --port 8080 --ctx 65536
+```
+
+* Split: Gated DeltaNet layers by key head (value head h uses key head h % 16, so each GPU owns 8 key heads and the 24
+  value heads that read them, with their conv channels, z / alpha / beta rows and out-proj columns); gated attention by
+  query / KV head; FFN by rows / columns; LM head by vocab rows. Two P2P all-reduces per layer.
+* Weights: Q6_K repacked at load into 16 weights per 3 words; decode GEMVs read fields as the mantissa of 2^23 (one
+  `lop3` + one `fadd` per weight, exact fp32 products), persistent multi-segment kernels (~450 GB/s steady state).
+* Prefill: fp16 GEMM (int8 sub-scales folded into the fp16 weights, HFMA2 partials flushed to fp32 every 64 k,
+  ~9.5 TFLOPS), DeltaNet scan with the 128x128 state per head in registers, flash attention, chunk halves pipelined
+  so the all-reduce copies overlap compute. The conv / scan kernels can write a checkpoint at any position inside the
+  forward: the server keeps one at the start of the final turn, so the next agent turn reuses everything before it.
+* vs llama.cpp-p100 logits (same GGUF): mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %.
+
+| Qwen3.8-27B Q6_K | duet | llama.cpp-p100 (tensor split) |
+|---|---|---|
+| decode (no speculation) | 29.3 t/s | 28.0 t/s |
+| prefill 512 / 2048 | 316 / 328 t/s | 312 / 390 t/s |
+
+Tests: `qw acc` (KLD vs `llref`, which dumps llama.cpp logits), `qw ckcheck` / `snapcheck` (checkpoint, parking and
+in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (tokenizer vs llama.cpp test vectors),
+`chat_test` (rendered prompt).
+
 ## Limitations / next
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
@@ -154,5 +184,6 @@ duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokeni
 * 512-token prefill is bound by the fp16 expert GEMMs (~7–8 TFLOPS with 64-row tiles, 40 % of the HFMA2 peak: the
   fp16 partials go back to fp32 every 16-k scale block, ~25 % of the instructions); 32k prefill by flash attention (fp32,
   2.7 TFLOPS).
-* Qwen3.8-27B (Gated DeltaNet + gated attention, GGUF Q6_K) is not supported yet.
+* Qwen: Q6_K and F32/F16/BF16 tensors only (the stock Qwen3.8-27B Q6_K GGUF also has Q8_0 / Q4_0 tensors); no MTP
+  speculation yet; no images.
 * Images are not supported.
