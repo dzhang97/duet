@@ -199,11 +199,15 @@ of them with their context lengths. Each model runs in a `duet-server` worker pr
 LLM fits the GPUs, so a request for another model stops the running worker and starts the other (~1 min, the load is
 disk-bound).
 
-* Prompt caches survive switches and restarts: a worker started with `--cache-file` restores it after loading, and on
-  SIGTERM / SIGINT (after the running request) or `POST /admin/save` parks every checkpoint and writes all parked
-  sequences there (Qwen agent conversation of 6k tokens: ~1 GB, 1.5 s). The daemon passes
-  `cache/<model>.cache`; returning to a model restores its conversations from host memory instead of prefilling them.
-  Files are tied to the model file (path, size, mtime) and the context size.
+* Prompt caches survive switches and restarts, and are not limited by RAM: with `--cache-dir DIR` (the daemon passes
+  `cache/<model>/`; `~/start_duet.sh` uses the same directories) parked conversations live in the pinned pool
+  (`--park-mb`, default 4096) and, when it is full, the least recently used ones move to `DIR/rec-N.bin` files
+  (`--park-disk-gb`, default 100, then the oldest files are deleted). A record too large for the pool (a 128k-token
+  Qwen conversation is ~4.7 GB) is streamed straight between the GPUs and its file through a 32 MB pinned buffer
+  (`park_io.h`). On SIGTERM / SIGINT (after the running request) or `POST /admin/save` every checkpoint is parked,
+  records not yet on disk are written and `DIR/index` lists them all; on start the index is read and records are
+  restored from disk only when a prompt uses one (bit-exact, `from disk` in the log). The index is tied to the model
+  file (path, size, mtime) and context size; files it does not list are deleted.
 * Shared system prompts: the first prefill of a prompt with a long system block (system message + tool declarations,
   >= `--park-min` tokens) stops there once and parks that state, so a new conversation with the same system block
   (an agent's next session) restores it instead of prefilling it (Qwen, 5.8k-token Hermes-style prompt: 20.9 s ->

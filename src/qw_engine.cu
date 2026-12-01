@@ -15,6 +15,7 @@
 #include "qw_kernels.cuh"
 #include "qw_prefill.cuh"
 #include "qw_vgemvh.cuh"
+#include "park_io.h"
 
 namespace duet {
 
@@ -155,6 +156,8 @@ struct QwEngine::Impl {
     struct ParkRec { int id; int pos; size_t off, size; uint64_t used; };
     uint8_t* park_mem = nullptr; size_t park_cap = 0;
     std::vector<ParkRec> parked;
+    bool park_evict = true;   // pool full: drop least recently used records (false: fail, the caller spills them)
+    ParkIO pio;
     int park_next = 1; uint64_t park_tick = 0;
     int par_idx = 0;
     static constexpr int VMAX = 8;          // verify: up to 8 tokens (anchor + 7 drafts)
@@ -1360,8 +1363,8 @@ struct QwEngine::Impl {
             QCK(cudaSetDevice(s.dev));
             uint8_t* h = host + (size_t) g * park_gpu_bytes(pos);
             auto cp = [&](void* dev, size_t n) {
-                if (to_host) QCK(cudaMemcpyAsync(h, dev, n, cudaMemcpyDeviceToHost, s.st));
-                else QCK(cudaMemcpyAsync(dev, h, n, cudaMemcpyHostToDevice, s.st));
+                if (to_host) QCK(pio.copy(h, dev, n, s.st));
+                else QCK(pio.copy(dev, h, n, s.st));
                 h += n;
             };
             cp(to_host ? s.ck_conv[slot] : s.conv_hist, conv_elems() * 4);
@@ -1394,6 +1397,7 @@ struct QwEngine::Impl {
             size_t cur = 0;
             for (const ParkRec& r : parked) { if (r.off - cur >= size) { off = cur; return true; } cur = r.off + r.size; }
             if (park_cap - cur >= size) { off = cur; return true; }
+            if (!park_evict || parked.empty()) return false;
             auto lru = std::min_element(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.used < b.used; });
             parked.erase(lru);
         }
@@ -1408,6 +1412,22 @@ struct QwEngine::Impl {
         const int id = park_next++;
         parked.push_back(ParkRec{id, pos, off, size, ++park_tick});
         return id;
+    }
+    // SSD tier: checkpoint slot -> record file / record file -> live state (same layout as a pool record)
+    void park_file(int slot, const std::string& path, int& pos, size_t& bytes) {
+        if (slot < 0 || slot >= (int) ck_pos.size() || ck_pos[slot] < 0) throw std::runtime_error("no such checkpoint");
+        pos = ck_pos[slot];
+        bytes = NG * park_gpu_bytes(pos);
+        pio.open(path, bytes, true);
+        try { park_copy(slot, pos, (uint8_t*) pio.base, true); } catch (...) { pio.close(); throw; }
+        pio.close();
+    }
+    void unpark_file(const std::string& path, int pos, size_t bytes) {
+        if (bytes != NG * park_gpu_bytes(pos)) throw std::runtime_error("record does not match this model");
+        pio.open(path, bytes, false);
+        try { park_copy(0, pos, (uint8_t*) pio.base, false); } catch (...) { pio.close(); throw; }
+        pio.close();
+        v_M = 0;
     }
     bool unpark(int id, int& pos) {
         for (ParkRec& r : parked)
@@ -1536,6 +1556,14 @@ int QwEngine::import_parked(const void* data, size_t bytes, int pos, std::string
     Impl::ParkRec r; r.id = p_->park_next++; r.pos = pos; r.off = off; r.size = bytes; r.used = ++p_->park_tick;
     p_->parked.push_back(r);
     return r.id;
+}
+void QwEngine::set_park_evict(bool on) { p_->park_evict = on; }
+size_t QwEngine::park_record_bytes(int pos) const { return NG * p_->park_gpu_bytes(pos); }
+bool QwEngine::park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) {
+    try { p_->park_file(slot, path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool QwEngine::restore_file(const std::string& path, int pos, size_t bytes, std::string& err) {
+    try { p_->unpark_file(path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
 }
 void QwEngine::drop_parked(int id) {
     auto& v = p_->parked;

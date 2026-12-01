@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <dirent.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <pthread.h>
@@ -56,8 +57,17 @@ long long unix_time() { return (long long) std::time(nullptr); }
 // ---------------------------------------------------------------- sampling
 // ---------------------------------------------------------------- engine service (one live sequence)
 struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; };
-struct Parked { int id; std::vector<int32_t> toks; std::vector<float> logits; bool prefix = false; };   // engine-parked state (prefix: shared system block)
-struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false; };
+// parked conversation state: in the engine's pinned pool (id != 0) and / or in a record file (SSD tier); prefix = shared
+// system block (kept when its conversation is superseded)
+struct Parked {
+    int id = 0;
+    std::string file;
+    int pos = 0; size_t bytes = 0;
+    std::vector<int32_t> toks; std::vector<float> logits;
+    bool prefix = false;
+    uint64_t used = 0;
+};
+struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false; };
 
 class Service {
 public:
@@ -102,12 +112,13 @@ public:
             // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt
             Parked* pbest = nullptr;
             for (Parked& q : pk_) {
-                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !engp->parked_alive(q.id)) continue;
+                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !alive(q)) continue;
                 if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
             }
             if (pbest && (!best || pbest->toks.size() > best->toks.size())) {
                 int pos = 0;
-                if (!engp->restore_parked(pbest->id, pos, err)) return false;
+                st.from_disk = pbest->id == 0;
+                if (!restore(*pbest, pos, err)) return false;
                 st.unparked = true;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
                 if ((size_t) pos == prompt.size()) {
@@ -140,7 +151,7 @@ public:
         const size_t pe = fmt ? fmt->prefix_end(tk, prompt) : 0;
         if (pe > (size_t) start && (int) pe >= park_min_ && pe + 1 < prompt.size()) {
             bool have = false;
-            for (const Parked& q : pk_) if (q.toks.size() == pe && lcp(q.toks, prompt) == pe && engp->parked_alive(q.id)) have = true;
+            for (const Parked& q : pk_) if (q.toks.size() == pe && lcp(q.toks, prompt) == pe && alive(q)) have = true;
             if (!have) {
                 const int slot = alloc_slot();
                 if (!engp->prefill(prompt.data() + start, (int) pe - start, start, nullptr, err)) { live_.clear(); return false; }
@@ -150,8 +161,7 @@ public:
                 std::string e2;
                 if (engp->save_checkpoint(slot, (int) pe, e2)) {
                     register_ckpt(slot, pt, {});
-                    const int id = engp->park_checkpoint(slot, e2);
-                    if (id) { pk_.push_back(Parked{id, pt, {}, true}); st.parked = true; }
+                    if (park_slot(slot, pt, {}, true)) st.parked = true;
                 }
             }
         }
@@ -302,103 +312,195 @@ private:
         for (Ckpt& k : ck_)
             if (!k.toks.empty() && k.toks.size() <= live_.size() && lcp(k.toks, live_) == k.toks.size() && (!c || k.toks.size() > c->toks.size())) c = &k;
         if (!c || (int) c->toks.size() < park_min_ || lcp(c->toks, prompt) + 64 >= c->toks.size()) return;
-        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
+        prune();
         for (const Parked& q : pk_) if (q.toks == c->toks) return;   // already parked
-        std::string err;
-        const int id = engp->park_checkpoint(c->slot, err);
-        if (!id) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return; }
+        if (!park_slot(c->slot, c->toks, c->logits, false)) return;
         // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
-        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) {
-            const bool covered = !q.prefix && q.toks.size() <= c->toks.size() && lcp(q.toks, c->toks) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
-            if (covered) engp->drop_parked(q.id);
-            return covered;
-        }), pk_.end());
-        pk_.push_back(Parked{id, c->toks, c->logits});
+        const std::vector<int32_t> top = c->toks;
+        for (Parked& q : pk_) {
+            const bool covered = !q.prefix && q.toks.size() < top.size() && lcp(q.toks, top) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
+            if (covered) drop(q);
+        }
+        prune();
         st.parked = true;
+    }
+    // ------------------------------------------------ parked-state store: pinned pool (engine) + record files (SSD tier)
+    std::string cache_dir_;          // empty: no SSD tier (the pool evicts least recently used records)
+    size_t disk_budget_ = (size_t) 100 << 30;
+    uint64_t file_seq_ = 0;
+    bool alive(const Parked& q) const { return (q.id && engp->parked_alive(q.id)) || !q.file.empty(); }
+    void prune() {
+        for (Parked& q : pk_) if (q.id && !engp->parked_alive(q.id)) q.id = 0;
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !alive(q); }), pk_.end());
+    }
+    void drop(Parked& q) {
+        if (q.id) engp->drop_parked(q.id);
+        if (!q.file.empty()) ::unlink(q.file.c_str());
+        q.id = 0; q.file.clear();
+    }
+    std::string new_file() { return cache_dir_ + "/rec-" + std::to_string(++file_seq_) + ".bin"; }
+    // write a pool record to its file (kept in the pool too)
+    bool persist(Parked& q) {
+        if (!q.file.empty() || !q.id) return true;
+        const void* d = nullptr; size_t n = 0; int pos = 0;
+        if (!engp->parked_data(q.id, d, n, pos)) return false;
+        const std::string f = new_file();
+        FILE* fp = std::fopen(f.c_str(), "wb");
+        bool ok = fp && std::fwrite(d, 1, n, fp) == n;
+        if (fp && std::fclose(fp) != 0) ok = false;
+        if (!ok) { ::unlink(f.c_str()); std::fprintf(stderr, "[duet-server] cannot write %s (disk full?)\n", f.c_str()); return false; }
+        q.file = f; q.pos = pos; q.bytes = n;
+        return true;
+    }
+    void disk_budget() {   // drop least recently used files beyond the budget (records still in the pool keep their pool copy)
+        for (;;) {
+            size_t tot = 0; Parked* lru = nullptr;
+            for (Parked& q : pk_) if (!q.file.empty()) { tot += q.bytes; if (!lru || q.used < lru->used) lru = &q; }
+            if (tot <= disk_budget_ || !lru) break;
+            ::unlink(lru->file.c_str()); lru->file.clear();
+        }
+        prune();
+    }
+    // park checkpoint `slot` as a new record: into the pool, spilling least recently used pool records to disk to make
+    // room; straight to a file when it cannot fit the pool
+    bool park_slot(int slot, const std::vector<int32_t>& toks, const std::vector<float>& logits, bool prefix) {
+        std::string err;
+        Parked r; r.toks = toks; r.logits = logits; r.prefix = prefix; r.used = ++tick_;
+        r.id = engp->park_checkpoint(slot, err);
+        while (!r.id && !cache_dir_.empty()) {
+            Parked* lru = nullptr;
+            for (Parked& q : pk_) if (q.id && engp->parked_alive(q.id) && (!lru || q.used < lru->used)) lru = &q;
+            if (!lru) break;
+            if (!persist(*lru)) break;
+            engp->drop_parked(lru->id); lru->id = 0;
+            r.id = engp->park_checkpoint(slot, err);
+        }
+        if (!r.id && !cache_dir_.empty()) {
+            r.file = new_file();
+            if (!engp->park_checkpoint_file(slot, r.file, r.pos, r.bytes, err)) {
+                ::unlink(r.file.c_str());
+                std::fprintf(stderr, "[duet-server] park to disk: %s\n", err.c_str());
+                return false;
+            }
+        }
+        if (!r.id && r.file.empty()) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return false; }
+        pk_.push_back(std::move(r));
+        if (!cache_dir_.empty()) disk_budget();
+        return true;
+    }
+    bool restore(Parked& q, int& pos, std::string& err) {
+        q.used = ++tick_;
+        if (q.id && engp->parked_alive(q.id)) return engp->restore_parked(q.id, pos, err);
+        if (q.file.empty()) { err = "parked sequence no longer available"; return false; }
+        if (!engp->restore_file(q.file, q.pos, q.bytes, err)) return false;
+        pos = q.pos;
+        return true;
     }
 public:
     int park_min_ = 1024;
     // ------------------------------------------------ prompt-cache persistence (model switches, restarts)
-    // File: "DUETCACHE2", identity string, then records {ntok, toks, nlogits, logits, pos, flags, nbytes, engine bytes}. On save
-    // every checkpoint of >= park_min tokens is parked first, so the file holds all reusable prefixes; on load the
-    // records become parked sequences again (restored bit-exactly by the next request that starts with one).
+    // --cache-dir DIR: parked records spill to DIR/rec-N.bin when the pinned pool is full, and DIR/index lists every
+    // record ("DUETIDX1", identity, file_seq, records {file, pos, bytes, flags, ntok, toks, nlogits, logits}). save_cache
+    // parks every checkpoint of >= park_min tokens, writes pool records that have no file yet, then the index; on load
+    // the records are registered as files (read back only when a prompt uses one).
     std::string cache_id;
-    bool save_cache(const std::string& path, std::string& err) {
+    void set_cache_dir(const std::string& d, size_t budget) {
+        cache_dir_ = d; disk_budget_ = budget;
+        ::mkdir(d.c_str(), 0755);
+        engp->set_park_evict(false);
+    }
+    bool save_cache(std::string& err) {
+        if (cache_dir_.empty()) { err = "no --cache-dir"; return false; }
         for (Ckpt& c : ck_) {
             if ((int) c.toks.size() < park_min_) continue;
             bool have = false;
-            for (const Parked& q : pk_) if (q.toks == c.toks && engp->parked_alive(q.id)) have = true;
-            if (have) continue;
-            const int id = engp->park_checkpoint(c.slot, err);
-            if (id) pk_.push_back(Parked{id, c.toks, c.logits});
+            for (const Parked& q : pk_) if (q.toks == c.toks && alive(q)) have = true;
+            if (!have) park_slot(c.slot, c.toks, c.logits, false);
         }
-        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
-        const std::string tmp = path + ".tmp";
+        prune();
+        size_t total = 0, written = 0;
+        for (Parked& q : pk_) {
+            const bool had = !q.file.empty();
+            if (!persist(q)) continue;
+            if (!had) written += q.bytes;
+        }
+        disk_budget();
+        const std::string idx = cache_dir_ + "/index", tmp = idx + ".tmp";
         FILE* f = std::fopen(tmp.c_str(), "wb");
         if (!f) { err = "cannot write " + tmp; return false; }
         bool ok = true;
         auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
         auto W32 = [&](uint32_t v) { W(&v, 4); };
-        W("DUETCACHE2", 10);
-        W32((uint32_t) cache_id.size()); W(cache_id.data(), cache_id.size());
-        W32((uint32_t) pk_.size());
-        size_t total = 0;
+        auto WS = [&](const std::string& t) { W32((uint32_t) t.size()); W(t.data(), t.size()); };
+        W("DUETIDX1", 8);
+        WS(cache_id);
+        W(&file_seq_, 8);
+        uint32_t n = 0;
+        for (const Parked& q : pk_) n += !q.file.empty();
+        W32(n);
         for (const Parked& q : pk_) {
-            const void* d = nullptr; size_t n = 0; int pos = 0;
-            if (!engp->parked_data(q.id, d, n, pos)) { ok = false; break; }
+            if (q.file.empty()) continue;
+            WS(q.file.substr(q.file.find_last_of('/') + 1));
+            W32((uint32_t) q.pos); const uint64_t b = q.bytes; W(&b, 8); W32(q.prefix ? 1u : 0u);
             W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
             W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
-            W32((uint32_t) pos); W32(q.prefix ? 1u : 0u);
-            const uint64_t n64 = n; W(&n64, 8); W(d, n);
-            total += n;
+            total += q.bytes;
         }
         if (std::fclose(f) != 0) ok = false;
-        if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); err = "write failed: " + path; return false; }
-        std::fprintf(stderr, "[duet-server] prompt cache saved: %zu sequences, %.1f MiB -> %s\n", pk_.size(), total / 1048576.0, path.c_str());
+        if (!ok || std::rename(tmp.c_str(), idx.c_str()) != 0) { std::remove(tmp.c_str()); err = "write failed: " + idx; return false; }
+        std::fprintf(stderr, "[duet-server] prompt cache saved: %u sequences, %.1f GiB on disk (%.1f GiB written) in %s\n", n,
+                     total / 1073741824.0, written / 1073741824.0, cache_dir_.c_str());
         return true;
     }
-    bool load_cache(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) return true;   // nothing saved yet
-        bool ok = true;
+    bool load_cache() {
+        const std::string idx = cache_dir_ + "/index";
+        FILE* f = std::fopen(idx.c_str(), "rb");
+        bool ok = f != nullptr;
         auto R = [&](void* p, size_t n) { if (ok && n && std::fread(p, 1, n, f) != n) ok = false; };
         auto R32 = [&]() { uint32_t v = 0; R(&v, 4); return v; };
-        char magic[10] = {};
-        R(magic, 10);
-        const uint32_t idn = R32();
-        std::string id(idn < 4096 ? idn : 0, '\0');
-        if (idn >= 4096) ok = false;
-        R(id.data(), id.size());
-        if (!ok || std::memcmp(magic, "DUETCACHE2", 10) != 0 || id != cache_id) {
-            std::fclose(f);
-            std::fprintf(stderr, "[duet-server] prompt cache %s is for a different model or settings; ignored\n", path.c_str());
-            return false;
-        }
-        const uint32_t nrec = R32();
-        std::vector<uint8_t> buf;
+        auto RS = [&]() { const uint32_t n = R32(); std::string t(n < 4096 ? n : 0, '\0'); if (n >= 4096) ok = false; R(t.data(), t.size()); return t; };
+        char magic[8] = {};
+        R(magic, 8);
+        const std::string id = RS();
+        bool match = ok && std::memcmp(magic, "DUETIDX1", 8) == 0 && id == cache_id;
         int loaded = 0;
-        for (uint32_t i = 0; ok && i < nrec; ++i) {
-            Parked q{0, {}, {}, false};
-            const uint32_t nt = R32(); if (nt > (1u << 24)) { ok = false; break; }
-            q.toks.resize(nt); R(q.toks.data(), q.toks.size() * 4);
-            const uint32_t nl = R32(); if (nl > (1u << 24)) { ok = false; break; }
-            q.logits.resize(nl); R(q.logits.data(), q.logits.size() * 4);
-            const int pos = (int) R32();
-            q.prefix = (R32() & 1u) != 0;
-            uint64_t n = 0; R(&n, 8);
-            if (!ok || n > ((uint64_t) 64 << 30)) { ok = false; break; }
-            buf.resize(n); R(buf.data(), n);
-            if (!ok) break;
-            std::string e2;
-            const int pid = engp->import_parked(buf.data(), n, pos, e2);
-            if (!pid) { std::fprintf(stderr, "[duet-server] prompt cache record %u: %s\n", i, e2.c_str()); continue; }
-            q.id = pid;
-            pk_.push_back(std::move(q));
-            ++loaded;
+        uint32_t nrec = 0;
+        if (match) {
+            R(&file_seq_, 8);
+            nrec = R32();
+            for (uint32_t i = 0; ok && i < nrec; ++i) {
+                Parked q;
+                q.file = cache_dir_ + "/" + RS();
+                q.pos = (int) R32(); uint64_t b = 0; R(&b, 8); q.bytes = b; q.prefix = (R32() & 1u) != 0;
+                const uint32_t nt = R32(); if (nt > (1u << 24)) { ok = false; break; }
+                q.toks.resize(nt); R(q.toks.data(), nt * 4);
+                const uint32_t nl = R32(); if (nl > (1u << 24)) { ok = false; break; }
+                q.logits.resize(nl); R(q.logits.data(), nl * 4);
+                if (!ok) break;
+                struct stat st{};
+                if (q.bytes != engp->park_record_bytes(q.pos) || ::stat(q.file.c_str(), &st) != 0 || (size_t) st.st_size != q.bytes) continue;
+                q.used = ++tick_;
+                pk_.push_back(std::move(q));
+                ++loaded;
+            }
         }
-        std::fclose(f);
-        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
-        std::fprintf(stderr, "[duet-server] prompt cache restored: %d of %u sequences from %s%s\n", loaded, nrec, path.c_str(), ok ? "" : " (truncated file)");
+        if (f) std::fclose(f);
+        // record files not in the index (another model's or settings', an interrupted save) are deleted
+        if (DIR* dp = ::opendir(cache_dir_.c_str())) {
+            while (dirent* de = ::readdir(dp)) {
+                const std::string nm = de->d_name;
+                if (nm.compare(0, 4, "rec-") != 0) continue;
+                const std::string full = cache_dir_ + "/" + nm;
+                bool used = false;
+                for (const Parked& q : pk_) if (q.file == full) used = true;
+                if (!used) ::unlink(full.c_str());
+                const uint64_t seq = std::strtoull(nm.c_str() + 4, nullptr, 10);
+                if (seq > file_seq_) file_seq_ = seq;
+            }
+            ::closedir(dp);
+        }
+        if (f && !match) std::fprintf(stderr, "[duet-server] prompt cache in %s is for a different model or settings; cleared\n", cache_dir_.c_str());
+        else if (f) std::fprintf(stderr, "[duet-server] prompt cache: %d of %u sequences on disk in %s%s\n", loaded, nrec, cache_dir_.c_str(), ok ? "" : " (index truncated)");
         return true;
     }
 private:
@@ -430,7 +532,7 @@ public:
     void set_slots(int n) { nslots_ = n; }
 };
 
-std::string g_cache_file;
+bool g_cache_on = false;
 std::atomic<bool> g_ready{false};
 Service* g_svc = nullptr;
 
@@ -600,7 +702,7 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
     if (!out.tcs.empty() && out.finish == "stop") out.finish = "tool_calls";
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
-                 label, ps.prompt, ps.cached, ps.unparked ? " from host" : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
+                 label, ps.prompt, ps.cached, ps.unparked ? (ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
                  R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
     return true;
 }
@@ -1063,8 +1165,8 @@ void handle_conn(int fd) {
         else if (r.method == "POST" && r.path == "/admin/save") {
             std::lock_guard<std::mutex> lock(g_svc->mu);
             std::string e;
-            if (g_cache_file.empty()) respond(fd, 400, "{\"error\":\"no --cache-file\"}");
-            else if (!g_svc->save_cache(g_cache_file, e)) respond(fd, 500, "{\"error\":\"" + e + "\"}");
+            if (!g_cache_on) respond(fd, 400, "{\"error\":\"no --cache-dir\"}");
+            else if (!g_svc->save_cache(e)) respond(fd, 500, "{\"error\":\"" + e + "\"}");
             else respond(fd, 200, "{\"status\":\"saved\"}");
         }
         else if (r.method == "GET" && r.path == "/v1/models") {
@@ -1103,13 +1205,14 @@ int main(int argc, char** argv) {
             if (g_ready) {
                 std::lock_guard<std::mutex> lock(g_svc->mu);
                 std::string e;
-                if (!g_cache_file.empty() && !g_svc->save_cache(g_cache_file, e)) std::fprintf(stderr, "[duet-server] cache save: %s\n", e.c_str());
+                if (g_cache_on && !g_svc->save_cache(e)) std::fprintf(stderr, "[duet-server] cache save: %s\n", e.c_str());
             }
             std::fflush(stderr);
             _exit(0);
         }).detach();
     }
-    std::string pack, tok_path, host = "127.0.0.1", name, cache_file;
+    std::string pack, tok_path, host = "127.0.0.1", name, cache_dir;
+    double disk_gb = 100;
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
     Service* svc = new Service();
@@ -1119,7 +1222,8 @@ int main(int argc, char** argv) {
         auto next = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
         if (a == "--pack" || a == "--model" || a == "-m") pack = next();
         else if (a == "--tokenizer") tok_path = next();
-        else if (a == "--cache-file") cache_file = next();
+        else if (a == "--cache-dir") cache_dir = next();
+        else if (a == "--park-disk-gb") disk_gb = std::atof(next().c_str());
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
@@ -1139,7 +1243,7 @@ int main(int argc, char** argv) {
     if (pack.empty() || (is_strata && tok_path.empty())) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
-                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-file F]\n"
+                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-dir DIR] [--park-disk-gb N]\n"
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
@@ -1198,8 +1302,8 @@ int main(int argc, char** argv) {
         if (::stat(pack.c_str(), &st) == 0)
             svc->cache_id = std::string(is_strata ? "inkling " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
                             std::to_string((long long) st.st_mtime) + " ctx " + std::to_string(ctx);
-        if (!cache_file.empty()) svc->load_cache(cache_file);
-        g_cache_file = cache_file;
+        if (!cache_dir.empty()) { svc->set_cache_dir(cache_dir, (size_t) (disk_gb * 1073741824.0)); svc->load_cache(); }
+        g_cache_on = !cache_dir.empty();
         g_ready = true;
     }
     signal(SIGPIPE, SIG_IGN);

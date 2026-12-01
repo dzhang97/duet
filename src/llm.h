@@ -35,6 +35,10 @@ public:
     virtual void drop_parked(int id) = 0;
     virtual bool parked_data(int id, const void*& data, size_t& bytes, int& pos) const = 0;
     virtual int import_parked(const void* data, size_t bytes, int pos, std::string& err) = 0;
+    virtual void set_park_evict(bool on) = 0;
+    virtual size_t park_record_bytes(int pos) const = 0;
+    virtual bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) = 0;
+    virtual bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err) = 0;
     // speculative decoding (engines without it: has_drafter() false and can_verify() false)
     virtual bool has_drafter() const { return false; }
     virtual bool can_verify() const { return false; }
@@ -64,6 +68,10 @@ public:
     void drop_parked(int id) override { e.drop_parked(id); }
     bool parked_data(int id, const void*& d, size_t& n, int& pos) const override { return e.parked_data(id, d, n, pos); }
     int import_parked(const void* d, size_t n, int pos, std::string& err) override { return e.import_parked(d, n, pos, err); }
+    void set_park_evict(bool on) override { e.set_park_evict(on); }
+    size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
+    bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
+    bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
     bool has_drafter() const override { return e.has_drafter(); }
     bool can_verify() const override { return true; }
     bool prepare_speculative(std::string& err) override { return e.prepare_speculative(err); }
@@ -93,6 +101,10 @@ public:
     void drop_parked(int id) override { e.drop_parked(id); }
     bool parked_data(int id, const void*& d, size_t& n, int& pos) const override { return e.parked_data(id, d, n, pos); }
     int import_parked(const void* d, size_t n, int pos, std::string& err) override { return e.import_parked(d, n, pos, err); }
+    void set_park_evict(bool on) override { e.set_park_evict(on); }
+    size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
+    bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
+    bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
     bool has_drafter() const override { return e.has_mtp(); }
     bool can_verify() const override { return e.has_mtp(); }
     int max_verify() const override { return e.max_verify(); }

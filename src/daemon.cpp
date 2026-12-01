@@ -2,8 +2,8 @@
 //
 // The daemon owns the API port and a request queue; each model runs in a worker process (duet-server) on an internal
 // port, started on demand. Only one LLM worker fits the GPUs, so switching models stops the running worker (which saves
-// its prompt cache - checkpoints and parked conversations - to <cache_dir>/<model>.cache) and starts the other (which
-// restores its own cache file), so returning to a model keeps its cached prefixes.
+// its prompt cache - checkpoints and parked conversations - to <cache_dir>/<model>/) and starts the other (which
+// picks up its own directory), so returning to a model keeps its cached prefixes.
 //
 // Scheduling: requests are served one at a time, always the loaded model's queue first (oldest first). Requests for
 // other models wait until that queue is empty and the loaded model has been idle `switch_idle` seconds (an agent's
@@ -142,7 +142,7 @@ public:
         const int d = resolve(cfg.def);
         return d >= 0 ? d : 0;
     }
-    std::string cache_path(int m) const { return cfg.cache_dir + "/" + cfg.models[m].name + ".cache"; }
+    std::string cache_path(int m) const { return cfg.cache_dir + "/" + cfg.models[m].name; }
 
     // ------------------------------------------------ worker lifecycle (dispatcher thread, mu not held)
     void stop_worker() {
@@ -167,7 +167,7 @@ public:
         for (const char* x : {"--host", "127.0.0.1"}) argv.push_back(x);
         argv.push_back("--port"); argv.push_back(std::to_string(cfg.worker_port));
         argv.push_back("--name"); argv.push_back(M.name);
-        argv.push_back("--cache-file"); argv.push_back(cache_path(m));
+        argv.push_back("--cache-dir"); argv.push_back(cache_path(m));
         logf("starting %s", M.name.c_str());
         const double t0 = now_s();
         const pid_t pid = ::fork();

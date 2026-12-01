@@ -69,6 +69,12 @@ public:
     // cache persistence: a parked record's bytes (valid until the pool changes) and re-import of such bytes (0: failed)
     bool parked_data(int id, const void*& data, size_t& bytes, int& pos) const;
     int import_parked(const void* data, size_t bytes, int pos, std::string& err);
+    // SSD tier: no eviction from the pinned pool (park_checkpoint returns 0 when full), park straight to a file, restore
+    // the live state from such a file (or from a pool record written out with parked_data)
+    void set_park_evict(bool on);
+    size_t park_record_bytes(int pos) const;
+    bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err);
+    bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
 

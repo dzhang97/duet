@@ -1,6 +1,7 @@
 // ink_engine.cu - Inkling-2-Mini engine for 2x P100: weight slicing, state, per-token schedule.
 #include <algorithm>
 #include "ink_engine.h"
+#include "park_io.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -751,8 +752,8 @@ struct InkEngine::Impl {
                     const int n = std::min(w - r, ring - slot);
                     __half* a = rb + (size_t) slot * LKD;
                     __half* b = bb + (size_t) r * LKD;
-                    if (to_ckpt) CK(cudaMemcpyAsync(b, a, (size_t) n * LKD * 2, cudaMemcpyDefault, s.st));
-                    else CK(cudaMemcpyAsync(a, b, (size_t) n * LKD * 2, cudaMemcpyDefault, s.st));
+                    if (to_ckpt) CK(pio.copy(b, a, (size_t) n * LKD * 2, s.st));
+                    else CK(pio.copy(a, b, (size_t) n * LKD * 2, s.st));
                     r += n;
                 }
             }
@@ -763,8 +764,8 @@ struct InkEngine::Impl {
         const size_t sz[4] = {nk, nk, nd, nd};
         size_t off = 0;
         for (int i = 0; i < 4; ++i) {
-            if (to_ckpt) CK(cudaMemcpyAsync(buf + off, parts[i], sz[i] * 4, cudaMemcpyDefault, s.st));
-            else CK(cudaMemcpyAsync(parts[i], buf + off, sz[i] * 4, cudaMemcpyDefault, s.st));
+            if (to_ckpt) CK(pio.copy(buf + off, parts[i], sz[i] * 4, s.st));
+            else CK(pio.copy(parts[i], buf + off, sz[i] * 4, s.st));
             off += sz[i];
         }
     }
@@ -829,6 +830,8 @@ struct InkEngine::Impl {
     struct ParkRec { int id = 0, pos = 0; size_t off = 0, size = 0; uint64_t used = 0; };
     char* park_mem = nullptr; size_t park_cap = 0;
     std::vector<ParkRec> parked;
+    bool park_evict = true;
+    ParkIO pio;
     int park_next = 1; uint64_t park_clock = 0;
     size_t ds_ring_halves() const { return ds_on ? (size_t) dw[0].L[0].ring * DS_KVD : 0; }
     int ds_n_swa() const { int n = 0; if (ds_on) for (int il = 0; il < 3; ++il) n += dw[0].L[il].swa ? 1 : 0; return n; }
@@ -844,8 +847,8 @@ struct InkEngine::Impl {
     void park_copy(int g, char* base, int pos, bool to_host) {
         Shard& s = sh[g];
         auto cp = [&](void* host, void* dev, size_t n) {
-            if (to_host) CK(cudaMemcpyAsync(host, dev, n, cudaMemcpyDefault, s.st));
-            else CK(cudaMemcpyAsync(dev, host, n, cudaMemcpyDefault, s.st));
+            if (to_host) CK(pio.copy(host, dev, n, s.st));
+            else CK(pio.copy(dev, host, n, s.st));
         };
         char* q = base + hist_floats() * 4 + swa_halves() * 2;
         if (ds_on) {
@@ -880,9 +883,42 @@ struct InkEngine::Impl {
             bool fit = false;
             for (const ParkRec& r : parked) { if (r.off - at >= n) { fit = true; break; } at = r.off + r.size; }
             if (fit || park_cap - at >= n) { off = at; return true; }
+            if (!park_evict || parked.empty()) return false;
             auto lru = std::min_element(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.used < b.used; });
             parked.erase(lru);
         }
+    }
+    // write checkpoint k (+ live global KV rows, drafter state) as a record at `rec` (pool memory or pio.base)
+    void park_into(const Ckpt& k, char* rec) {
+        const size_t per = park_gpu_bytes(k.pos);
+        for (int g = 0; g < NG; ++g) {
+            CK(cudaSetDevice(sh[g].dev));
+            char* base = rec + g * per;
+            CK(pio.copy(base, k.hist[g], hist_floats() * 4, sh[g].st));
+            CK(pio.copy(base + hist_floats() * 4, k.swa[g], swa_halves() * 2, sh[g].st));
+            // drafter state: from the checkpoint copies when present (they belong to position k.pos)
+            park_copy(g, base, k.pos, true);
+            if (ds_on && k.dsr[g]) {
+                char* q = base + hist_floats() * 4 + swa_halves() * 2;
+                const size_t rh = ds_ring_halves();
+                CK(pio.copy(q, k.dsr[g], (size_t) 2 * ds_n_swa() * rh * 2, sh[g].st));
+                CK(pio.copy(q + (size_t) 2 * ds_n_swa() * rh * 2, k.dsf[g], D * 4, sh[g].st));
+            }
+        }
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+    }
+    void unpark_from(char* rec, int pos) {
+        const size_t per = park_gpu_bytes(pos);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            CK(cudaSetDevice(s.dev));
+            char* base = rec + g * per;
+            hist_copy(s, (float*) base, false);
+            swa_window_copy(s, (__half*) (base + hist_floats() * 4), pos, false);
+            park_copy(g, base, pos, false);
+        }
+        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+        if (ds_on) ds_frow = 0;
     }
     int park(int slot, std::string& err) {
         if (slot < 0 || slot >= (int) ckpts.size() || ckpts[slot].pos < 0) { err = "no such checkpoint"; return 0; }
@@ -890,39 +926,29 @@ struct InkEngine::Impl {
         const size_t per = park_gpu_bytes(k.pos);
         size_t off = 0;
         if (!park_alloc(NG * per, off)) return 0;
-        for (int g = 0; g < NG; ++g) {
-            CK(cudaSetDevice(sh[g].dev));
-            char* base = park_mem + off + g * per;
-            CK(cudaMemcpyAsync(base, k.hist[g], hist_floats() * 4, cudaMemcpyDefault, sh[g].st));
-            CK(cudaMemcpyAsync(base + hist_floats() * 4, k.swa[g], swa_halves() * 2, cudaMemcpyDefault, sh[g].st));
-            // drafter state: from the checkpoint copies when present (they belong to position k.pos)
-            park_copy(g, base, k.pos, true);
-            if (ds_on && k.dsr[g]) {
-                char* q = base + hist_floats() * 4 + swa_halves() * 2;
-                const size_t rh = ds_ring_halves();
-                CK(cudaMemcpyAsync(q, k.dsr[g], (size_t) 2 * ds_n_swa() * rh * 2, cudaMemcpyDefault, sh[g].st));
-                CK(cudaMemcpyAsync(q + (size_t) 2 * ds_n_swa() * rh * 2, k.dsf[g], D * 4, cudaMemcpyDefault, sh[g].st));
-            }
-        }
-        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
+        park_into(k, park_mem + off);
         ParkRec r; r.id = park_next++; r.pos = k.pos; r.off = off; r.size = NG * per; r.used = ++park_clock;
         parked.push_back(r);
         return r.id;
     }
+    bool park_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) {
+        if (slot < 0 || slot >= (int) ckpts.size() || ckpts[slot].pos < 0) { err = "no such checkpoint"; return false; }
+        const Ckpt& k = ckpts[slot];
+        pos = k.pos; bytes = NG * park_gpu_bytes(k.pos);
+        try { pio.open(path, bytes, true); park_into(k, pio.base); } catch (const std::exception& e) { pio.close(); err = e.what(); return false; }
+        pio.close();
+        return true;
+    }
+    bool unpark_file(const std::string& path, int pos, size_t bytes, std::string& err) {
+        if (bytes != NG * park_gpu_bytes(pos)) { err = "record does not match this model"; return false; }
+        try { pio.open(path, bytes, false); unpark_from(pio.base, pos); } catch (const std::exception& e) { pio.close(); err = e.what(); return false; }
+        pio.close();
+        return true;
+    }
     bool unpark(int id, int& pos, std::string& err) {
         auto it = std::find_if(parked.begin(), parked.end(), [&](const ParkRec& r) { return r.id == id; });
         if (it == parked.end()) { err = "parked sequence was dropped"; return false; }
-        const size_t per = it->size / NG;
-        for (int g = 0; g < NG; ++g) {
-            Shard& s = sh[g];
-            CK(cudaSetDevice(s.dev));
-            char* base = park_mem + it->off + g * per;
-            hist_copy(s, (float*) base, false);
-            swa_window_copy(s, (__half*) (base + hist_floats() * 4), it->pos, false);
-            park_copy(g, base, it->pos, false);
-        }
-        for (int g = 0; g < NG; ++g) { CK(cudaSetDevice(sh[g].dev)); CK(cudaStreamSynchronize(sh[g].st)); }
-        if (ds_on) ds_frow = 0;
+        unpark_from(park_mem + it->off, it->pos);
         it->used = ++park_clock;
         pos = it->pos;
         return true;
@@ -2101,6 +2127,12 @@ int InkEngine::import_parked(const void* data, size_t bytes, int pos, std::strin
     p_->parked.push_back(r);
     return r.id;
 }
+void InkEngine::set_park_evict(bool on) { p_->park_evict = on; }
+size_t InkEngine::park_record_bytes(int pos) const { return NG * p_->park_gpu_bytes(pos); }
+bool InkEngine::park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) {
+    return p_->park_file(slot, path, pos, bytes, err);
+}
+bool InkEngine::restore_file(const std::string& path, int pos, size_t bytes, std::string& err) { return p_->unpark_file(path, pos, bytes, err); }
 void InkEngine::drop_parked(int id) {
     auto& v = p_->parked;
     v.erase(std::remove_if(v.begin(), v.end(), [&](const Impl::ParkRec& r) { return r.id == id; }), v.end());
