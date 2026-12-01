@@ -66,10 +66,54 @@ __constant__ float4 c_slot4[4] = {
 // segments; the weights of a warp's next row are loaded before the current row is reduced.
 constexpr int QG_MAXSEG = 8;
 // ksplit 2: blocks with odd blockIdx.x handle columns [K/2, K) and write y2 (p3 segments only); the caller sums y + y2.
-struct QSeg { const uint4* A; const uint2* B; const uint16_t* S; const float* D; const float* F; float* y; int rows; int fmt; float* y2; };
+// Formats: 0 p3 (Q6_K, above), 1 f32 rows (only with 0), 2 Q8_0 (chunk: A = bytes 0..15, Q = bytes 16..31 as q + 128;
+// D float per chunk), 3 Q4_0 (chunk: A = ggml's 16 nibble bytes, D float per chunk).
+// Q8_0: byte k of word i is weight 4i+k; value = float(prmt(w, 0x4B000000)) - (2^23 + 128), x unscaled.
+// Q4_0: field f (bits 4f) of word i is weight 4i + (f>>1) + 16 (f&1); fields 0..3 read in place, 4..7 after w >> 16:
+// value * 2^p = fld(...) - (2^23 + 8 * 2^p) with p = 4 (f & 3), x pre-scaled by 2^-p.
+struct QSeg { const uint4* A; const uint2* B; const uint16_t* S; const float* D; const float* F; float* y; int rows; int fmt; float* y2;
+              const uint4* Q; };
 struct QGemv { QSeg s[QG_MAXSEG]; int nseg; int start[QG_MAXSEG + 1]; const float* x; int K; int ksplit; };
 
-template <int NCL>   // chunks (32 weights) per lane: K / ksplit <= 1024 * NCL
+__device__ __forceinline__ float q8b(uint32_t w, uint32_t sel) {
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, sel)) - (8388608.f + 128.f);
+}
+__device__ __forceinline__ float dot_q8w(uint32_t w, const float4 x) {
+    float s = q8b(w, 0x7650) * x.x;
+    s = fmaf(q8b(w, 0x7651), x.y, s);
+    s = fmaf(q8b(w, 0x7652), x.z, s);
+    return fmaf(q8b(w, 0x7653), x.w, s);
+}
+// one Q8_0 chunk (8 words) . x chunk (rotated)
+__device__ __forceinline__ float chunk_q8(uint4 a, uint4 b, const float* __restrict__ xc, int rot) {
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        s0 += dot_q8w(w[i], *(const float4*) (xc + ((4 * i + rot) & 31)));
+        s1 += dot_q8w(w[i + 1], *(const float4*) (xc + ((4 * i + 4 + rot) & 31)));
+    }
+    return s0 + s1;
+}
+// one Q4_0 chunk (4 words, fields in staged order: word i -> logical 8i .. 8i+7) . x chunk (rotated, slot-scaled)
+__device__ __forceinline__ float chunk_q4(uint4 a, const float* __restrict__ xc, int rot) {
+    const float o0 = 8388608.f + 8.f, o4 = 8388608.f + 128.f, o8 = 8388608.f + 2048.f, o12 = 8388608.f + 32768.f;
+    const uint32_t w[4] = {a.x, a.y, a.z, a.w};
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t h = w[i] >> 16;
+        const float4 xa = *(const float4*) (xc + ((8 * i + rot) & 31)), xb = *(const float4*) (xc + ((8 * i + 4 + rot) & 31));
+        float t0 = fld(w[i], 15u, o0) * xa.x, t1 = fld(w[i], 15u << 4, o4) * xa.y;
+        t0 = fmaf(fld(w[i], 15u << 8, o8), xa.z, t0); t1 = fmaf(fld(w[i], 15u << 12, o12), xa.w, t1);
+        t0 = fmaf(fld(h, 15u, o0), xb.x, t0); t1 = fmaf(fld(h, 15u << 4, o4), xb.y, t1);
+        t0 = fmaf(fld(h, 15u << 8, o8), xb.z, t0); t1 = fmaf(fld(h, 15u << 12, o12), xb.w, t1);
+        if (i & 1) s1 += t0 + t1; else s0 += t0 + t1;
+    }
+    return s0 + s1;
+}
+
+template <int NCL, int FMT>   // chunks (32 weights) per lane: K / ksplit <= 1024 * NCL; FMT 0 (p3 + f32), 2 (Q8_0), 3 (Q4_0)
 __global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
     extern __shared__ __align__(16) float xs[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -81,28 +125,43 @@ __global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
     const int nwarps = nblk * (blockDim.x >> 5);
     const int total = a.start[a.nseg];
     int r = bid * (blockDim.x >> 5) + warp;
-    uint4 av[NCL]; uint2 bv[NCL]; uint32_t sv[NCL]; float dv[NCL];
+    uint4 av[NCL]; uint2 bv[NCL]; uint4 qv[NCL]; uint32_t sv[NCL]; float dv[NCL];
     int seg = 0;
     auto locate = [&](int row) { while (row >= a.start[seg + 1]) ++seg; };
     auto load = [&](int row) {
         locate(row);
         const QSeg& S = a.s[seg];
-        if (S.fmt != 0) return;
+        if (FMT == 0 && S.fmt != 0) return;
         const size_t base = (size_t) (row - a.start[seg]) * ldc + c0;
 #pragma unroll
         for (int i = 0; i < NCL; ++i) {
             const int c = lane + 32 * i;
-            if (c < nch) { av[i] = __ldg(S.A + base + c); bv[i] = __ldg(S.B + base + c); sv[i] = __ldg(S.S + base + c); dv[i] = __ldg(S.D + (base + c) / 8); }
+            if (c < nch) {
+                av[i] = __ldg(S.A + base + c);
+                if (FMT == 0) { bv[i] = __ldg(S.B + base + c); sv[i] = __ldg(S.S + base + c); dv[i] = __ldg(S.D + (base + c) / 8); }
+                else { dv[i] = __ldg(S.D + base + c); if (FMT == 2) qv[i] = __ldg(S.Q + base + c); }
+            }
         }
     };
     if (r < total) load(r);
-    // stage x: pre-scaled by the slot scales, chunk c rotated by (c & 7) * 4
-    for (int i4 = threadIdx.x; i4 < (K >> 2); i4 += blockDim.x) {
-        const int i = i4 << 2, c = i >> 5, j = i & 31;
-        float4 v = __ldg((const float4*) xg + i4);
-        const float4 sc = c_slot4[i4 & 3];
-        v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
-        *(float4*) (xs + c * 32 + ((j + (c & 7) * 4) & 31)) = v;
+    // stage x (chunk c rotated by (c & 7) * 4): p3 slot-scaled, Q8_0 plain, Q4_0 permuted to field order and slot-scaled
+    if (FMT == 3) {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) {
+            const int c = i >> 5, L = i & 31, wi = L >> 3, f = L & 7;
+            // field f of word wi: byte b = f >> 1 (of the word's 4 bytes), high nibble = f & 1; slot order: f 0..3 in place
+            // (bits 0,4,8,12 = byte0 lo, byte0 hi, byte1 lo, byte1 hi), f 4..7 from w >> 16 (byte2 lo, byte2 hi, byte3 lo, byte3 hi)
+            const int byte = f >> 1, hi = f & 1;
+            const int w_index = 4 * wi + byte + 16 * hi;
+            const float scale = (f & 3) == 0 ? 1.f : (f & 3) == 1 ? 1.f / 16.f : (f & 3) == 2 ? 1.f / 256.f : 1.f / 4096.f;
+            xs[c * 32 + ((L + (c & 7) * 4) & 31)] = __ldg(xg + c * 32 + w_index) * scale;
+        }
+    } else {
+        for (int i4 = threadIdx.x; i4 < (K >> 2); i4 += blockDim.x) {
+            const int i = i4 << 2, c = i >> 5, j = i & 31;
+            float4 v = __ldg((const float4*) xg + i4);
+            if (FMT == 0) { const float4 sc = c_slot4[i4 & 3]; v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w; }
+            *(float4*) (xs + c * 32 + ((j + (c & 7) * 4) & 31)) = v;
+        }
     }
     __syncthreads();
     seg = 0;
@@ -111,17 +170,23 @@ __global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
         const QSeg& S = a.s[seg];
         const int lr = r - a.start[seg];
         float acc = 0.f;
-        if (S.fmt == 0) {
+        if (FMT != 0 || S.fmt == 0) {
 #pragma unroll
             for (int i = 0; i < NCL; ++i) {
                 const int c = lane + 32 * i;
                 if (c < nch) {
                     const float* xc = xs + c * 32;
                     const int rot = (c & 7) * 4;
-                    const float g0 = grp_p3(av[i].x, av[i].y, av[i].z, xc, rot);
-                    const float g1 = grp_p3(av[i].w, bv[i].x, bv[i].y, xc, rot + 16);
-                    acc = fmaf(dv[i] * (float) (int8_t) (sv[i] & 0xFF), g0, acc);
-                    acc = fmaf(dv[i] * (float) (int8_t) (sv[i] >> 8), g1, acc);
+                    if (FMT == 0) {
+                        const float g0 = grp_p3(av[i].x, av[i].y, av[i].z, xc, rot);
+                        const float g1 = grp_p3(av[i].w, bv[i].x, bv[i].y, xc, rot + 16);
+                        acc = fmaf(dv[i] * (float) (int8_t) (sv[i] & 0xFF), g0, acc);
+                        acc = fmaf(dv[i] * (float) (int8_t) (sv[i] >> 8), g1, acc);
+                    } else if (FMT == 2) {
+                        acc = fmaf(dv[i], chunk_q8(av[i], qv[i], xc, rot), acc);
+                    } else {
+                        acc = fmaf(dv[i], chunk_q4(av[i], xc, rot), acc);
+                    }
                 }
             }
         } else {

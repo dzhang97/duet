@@ -11,7 +11,19 @@ namespace qk {
 // Block: 64 tokens x 128 rows, 256 threads, thread tile 4 tokens x 8 rows. W chunks (32 k) decode to (q - 32) / 32 in fp16
 // (exact); the 16-k partials (fp16) are multiplied by d * sc * 32 in fp32.
 constexpr int PG_BM = 64, PG_BN = 128, PG_BK = 32;
-struct PSeg { const uint4* A; const uint2* B; const uint16_t* S; const float* D; float* y; int rows; int tile0; };
+struct PSeg { const uint4* A; const uint2* B; const uint16_t* S; const float* D; float* y; int rows; int tile0; const uint4* Q; float tsc; };
+// Q8_0 / Q4_0 rows (FMT 2 / 3): the 16 weights of half hb of chunk c as fp16 w * tsc, from the chunk's words
+__device__ __forceinline__ void qx_load(const PSeg& S, size_t wb, int c, int hb, int FMT, uint4& wv, float& rd) {
+    wv = (FMT == 2 && hb) ? __ldg(S.Q + wb + c) : __ldg(S.A + wb + c);
+    rd = __ldg(S.D + wb + c);
+}
+__device__ __forceinline__ float qx_val(const uint4& wv, int hb, int FMT, int i) {   // integer value of weight i of the half
+    const uint32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
+    if (FMT == 2) return (float) ((int) ((w[i >> 2] >> (8 * (i & 3))) & 0xFF) - 128);
+    const uint32_t byte = (w[i >> 2] >> (8 * (i & 3))) & 0xFF;
+    return (float) ((int) (hb ? (byte >> 4) : (byte & 15)) - 8);
+}
+
 struct PGemm { PSeg s[QG_MAXSEG]; int nseg; const float* x; int ldx; int K; int M; };
 
 __device__ __forceinline__ void p3_group_q(uint32_t a, uint32_t b, uint32_t c, int* q) {
@@ -115,7 +127,7 @@ __global__ void __launch_bounds__(256) k_pgemm(PGemm a) {
 
 // v2: X in fp16 (Xh[m][ldx]); weights decode two at a time to fp16 with the 0x6400 magic, the int8 sub-block scale folded
 // in: w' = (q - 32) * sc / 4096 (one fp16 rounding), partials flushed per FL k (FL = 32: one flush per chunk) with d * 4096.
-template <int FL>
+template <int FL, int FMT = 0>
 __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restrict__ Xh) {
     __shared__ __align__(16) __half As[2][PG_BK][PG_BM];
     __shared__ __align__(16) __half Bs[2][PG_BK][PG_BN];
@@ -131,9 +143,10 @@ __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restric
     const __half* Ap = Xh + (size_t) (m0 + ar) * a.ldx + ak;
     const bool brow_ok = n0 + br < S.rows;
     const size_t wbase = (size_t) (brow_ok ? n0 + br : 0) * nch;
-    uint4 ra; uint32_t w0, w1, w2; uint32_t rs; float rd;
+    uint4 ra; uint32_t w0, w1, w2; uint32_t rs; float rd; uint4 qw;
     auto load = [&](int c) {
         ra = arow_ok ? __ldg((const uint4*) (Ap + c * 32)) : make_uint4(0, 0, 0, 0);
+        if (FMT != 0) { qx_load(S, wbase, c, hb, FMT, qw, rd); return; }
         const uint4 A4 = __ldg(S.A + wbase + c);
         if (hb == 0) { w0 = A4.x; w1 = A4.y; w2 = A4.z; }
         else { const uint2 B2 = __ldg(S.B + wbase + c); w0 = A4.w; w1 = B2.x; w2 = B2.y; }
@@ -144,6 +157,13 @@ __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restric
         const __half* ah = (const __half*) &ra;
 #pragma unroll
         for (int i = 0; i < 8; ++i) As[b][ak + i][ar] = ah[i];
+        if (FMT != 0) {
+            const float f = rd * S.tsc;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) Bs[b][hb * 16 + i][br] = brow_ok ? __float2half_rn(qx_val(qw, hb, FMT, i) * f) : __float2half_rn(0.f);
+            if (hb == 0) Ds[b][br] = brow_ok ? 1.f / S.tsc : 0.f;
+            return;
+        }
         int q[16];
         p3_group_q(w0, w1, w2, q);
         const float sc = (float) (int) (int8_t) (hb ? (rs >> 8) : (rs & 0xFF)) * (1.f / 4096.f);
@@ -214,7 +234,7 @@ __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restric
     }
 }
 // v4: block 128 tokens x 128 rows, 256 threads, thread tile 8 tokens x 8 rows; FL-k fp16 partials; native half decode.
-template <int FL>
+template <int FL, int FMT = 0>
 __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restrict__ Xh) {
     constexpr int BM = 128, BN = 128, BK = 32;
     __shared__ __align__(16) __half As[2][BK][BM];
@@ -232,10 +252,11 @@ __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restric
     const __half* Ap = Xh + (size_t) (m0 + ar) * a.ldx + ak;
     const bool brow_ok = n0 + br < S.rows;
     const size_t wbase = (size_t) (brow_ok ? n0 + br : 0) * nch;
-    uint4 ra0, ra1; uint32_t w0, w1, w2; uint32_t rs; float rd;
+    uint4 ra0, ra1; uint32_t w0, w1, w2; uint32_t rs; float rd; uint4 qw;
     auto load = [&](int c) {
         if (arow_ok) { ra0 = __ldg((const uint4*) (Ap + c * 32)); ra1 = __ldg((const uint4*) (Ap + c * 32 + 8)); }
         else ra0 = ra1 = make_uint4(0, 0, 0, 0);
+        if (FMT != 0) { qx_load(S, wbase, c, hb, FMT, qw, rd); return; }
         const uint4 A4 = __ldg(S.A + wbase + c);
         if (hb == 0) { w0 = A4.x; w1 = A4.y; w2 = A4.z; }
         else { const uint2 B2 = __ldg(S.B + wbase + c); w0 = A4.w; w1 = B2.x; w2 = B2.y; }
@@ -246,6 +267,13 @@ __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restric
         const __half* ah0 = (const __half*) &ra0; const __half* ah1 = (const __half*) &ra1;
 #pragma unroll
         for (int i = 0; i < 8; ++i) { As[b][ak + i][ar] = ah0[i]; As[b][ak + 8 + i][ar] = ah1[i]; }
+        if (FMT != 0) {
+            const float f = rd * S.tsc;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) Bs[b][hb * 16 + i][br] = brow_ok ? __float2half_rn(qx_val(qw, hb, FMT, i) * f) : __float2half_rn(0.f);
+            if (hb == 0) Ds[b][br] = brow_ok ? 1.f / S.tsc : 0.f;
+            return;
+        }
         // pairs (q_k, q_k+1) -> half2 (1024 + q) via magic, then (h - 1056) * sc/4096 in fp16 (exact sub, one rounding)
         const int sci = (int) (int8_t) (hb ? (rs >> 8) : (rs & 0xFF));
         const __half2 sc2 = __float2half2_rn((float) sci * (1.f / 4096.f));
@@ -335,6 +363,7 @@ __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restric
 
 // small chunks (M <= 16): 16 tokens x 128 rows per block, thread tile 1 token x 8 rows; same weight decode / flush per
 // 32 k as k_pgemm2 (identical numerics), streaming-bound.
+template <int FMT = 0>
 __global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restrict__ Xh) {
     constexpr int BM = 16, BN = 128;
     __shared__ __align__(16) __half As[2][32][BM];
@@ -352,9 +381,10 @@ __global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restri
     const __half* Ap = Xh + (size_t) (m0 + ar) * a.ldx + ak;
     const bool brow_ok = n0 + br < S.rows;
     const size_t wbase = (size_t) (brow_ok ? n0 + br : 0) * nch;
-    uint4 ra; uint32_t w0, w1, w2; uint32_t rs; float rd;
+    uint4 ra; uint32_t w0, w1, w2; uint32_t rs; float rd; uint4 qw;
     auto load = [&](int c) {
         ra = arow_ok ? __ldg((const uint4*) (Ap + c * 32)) : make_uint4(0, 0, 0, 0);
+        if (FMT != 0) { qx_load(S, wbase, c, hb, FMT, qw, rd); return; }
         const uint4 A4 = __ldg(S.A + wbase + c);
         if (hb == 0) { w0 = A4.x; w1 = A4.y; w2 = A4.z; }
         else { const uint2 B2 = __ldg(S.B + wbase + c); w0 = A4.w; w1 = B2.x; w2 = B2.y; }
@@ -366,6 +396,13 @@ __global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restri
             const __half* ah = (const __half*) &ra;
 #pragma unroll
             for (int i = 0; i < 8; ++i) As[b][ak + i][ar] = ah[i];
+        }
+        if (FMT != 0) {
+            const float f = rd * S.tsc;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) Bs[b][hb * 16 + i][br] = brow_ok ? __float2half_rn(qx_val(qw, hb, FMT, i) * f) : __float2half_rn(0.f);
+            if (hb == 0) Ds[b][br] = brow_ok ? 1.f / S.tsc : 0.f;
+            return;
         }
         int q[16];
         p3_group_q(w0, w1, w2, q);

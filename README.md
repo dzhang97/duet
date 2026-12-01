@@ -149,7 +149,10 @@ sampling defaults (`general.sampling.*`) come from the same file:
   ~9.5 TFLOPS), DeltaNet scan with the 128x128 state per head in registers, flash attention, chunk halves pipelined
   so the all-reduce copies overlap compute. The conv / scan kernels can write a checkpoint at any position inside the
   forward: the server keeps one at the start of the final turn, so the next agent turn reuses everything before it.
-* vs llama.cpp-p100 logits (same GGUF): mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %.
+* Q8_0 / Q4_0: decode reads bytes / nibbles as float mantissas (`prmt` / `lop3`), prefill decodes them to fp16 scaled by a
+  per-tensor power of two.
+* vs llama.cpp-p100 logits (same GGUF): abliterated Q6_K mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %;
+  stock Q6_K (with Q8_0 tensors) 0.000022, top-1 99.2 %; stock decode 27.9 t/s, prefill 512 301 t/s.
 
 | Qwen3.8-27B Q6_K | duet | llama.cpp-p100 (tensor split) |
 |---|---|---|
@@ -184,6 +187,5 @@ in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (to
 * 512-token prefill is bound by the fp16 expert GEMMs (~7–8 TFLOPS with 64-row tiles, 40 % of the HFMA2 peak: the
   fp16 partials go back to fp32 every 16-k scale block, ~25 % of the instructions); 32k prefill by flash attention (fp32,
   2.7 TFLOPS).
-* Qwen: Q6_K and F32/F16/BF16 tensors only (the stock Qwen3.8-27B Q6_K GGUF also has Q8_0 / Q4_0 tensors); no MTP
-  speculation yet; no images.
+* Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; no MTP speculation yet; no images.
 * Images are not supported.

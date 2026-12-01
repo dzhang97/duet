@@ -42,9 +42,11 @@ struct Run { int64_t start, len; };
 
 // device matrix (one GEMV segment)
 struct DMat {
-    int fmt = -1;      // 0 p3 Q6_K, 1 f32
+    int fmt = -1;      // 0 p3 Q6_K, 1 f32, 2 Q8_0, 3 Q4_0
     int rows = 0, K = 0;
     uint4* A = nullptr; uint2* B = nullptr; uint16_t* S = nullptr; float* Dd = nullptr; float* F = nullptr;
+    uint4* Q = nullptr;
+    float tsc = 1.f;   // Q8_0 / Q4_0: power-of-two scale of the fp16 prefill weights (max |w| * tsc <= 1)
 };
 
 template <class T> T* dalloc(size_t n, size_t& total) {
@@ -212,6 +214,41 @@ struct QwEngine::Impl {
                         }
                 }
             m.A = upload(A, s.bytes); m.B = upload(B, s.bytes); m.S = upload(S, s.bytes); m.Dd = upload(Dv, s.bytes);
+        } else if (t.type == GT_Q8_0 || t.type == GT_Q4_0) {
+            const bool q8 = t.type == GT_Q8_0;
+            m.fmt = q8 ? 2 : 3;
+            if (K % 32) throw std::runtime_error("column slice not a multiple of 32: " + t.name);
+            const int64_t nch = K / 32;
+            const size_t bb = q8 ? 34 : 18;
+            std::vector<uint4> A((size_t) nrows * nch), Qv(q8 ? (size_t) nrows * nch : 0);
+            std::vector<float> Dv((size_t) nrows * nch);
+            float dmax = 0.f;
+            int64_t lr = 0;
+            for (const Run& rr : rows)
+                for (int64_t r = rr.start; r < rr.start + rr.len; ++r, ++lr) {
+                    if (!gg.read(t, (size_t) r * rb, rb, rowbuf.data(), err)) throw std::runtime_error(err);
+                    int64_t lc = 0;
+                    for (const Run& cr : cols)
+                        for (int64_t b = cr.start / 32; b < (cr.start + cr.len) / 32; ++b, ++lc) {
+                            const uint8_t* B = rowbuf.data() + b * bb;
+                            uint16_t dh; std::memcpy(&dh, B, 2);
+                            const float d = h2f(dh);
+                            dmax = std::max(dmax, std::fabs(d));
+                            const size_t ci = (size_t) lr * nch + lc;
+                            Dv[ci] = d;
+                            if (q8) {
+                                uint8_t u[32];
+                                for (int k = 0; k < 32; ++k) u[k] = (uint8_t) ((int) (int8_t) B[2 + k] + 128);
+                                std::memcpy(&A[ci], u, 16); std::memcpy(&Qv[ci], u + 16, 16);
+                            } else {
+                                std::memcpy(&A[ci], B + 2, 16);
+                            }
+                        }
+                }
+            m.A = upload(A, s.bytes); m.Dd = upload(Dv, s.bytes);
+            if (q8) m.Q = upload(Qv, s.bytes);
+            const float wmax = dmax * (q8 ? 128.f : 8.f);
+            m.tsc = wmax > 0.f ? std::exp2(std::floor(std::log2(1.f / wmax))) : 1.f;
         } else if (t.type == GT_F32 || t.type == GT_F16 || t.type == GT_BF16) {
             m.fmt = 1;
             std::vector<float> F((size_t) nrows * K);
@@ -439,24 +476,39 @@ struct QwEngine::Impl {
 
     // ---------------------------------------------------------------- forward (one token)
     void gemv(Shard& s, const DMat* mats, float* const* ys, int n, const float* x, float* const* ys2 = nullptr) {
-        qk::QGemv a{};
-        a.nseg = n; a.x = x; a.K = mats[0].K; a.ksplit = ys2 ? 2 : 1;
-        a.start[0] = 0;
-        for (int i = 0; i < n; ++i) {
-            const DMat& m = mats[i];
-            if (m.K != a.K) throw std::runtime_error("gemv: K mismatch");
-            a.s[i] = qk::QSeg{m.A, m.B, m.S, m.Dd, m.F, ys[i], m.rows, m.fmt, ys2 ? ys2[i] : nullptr};
-            if (ys2 && m.fmt != 0) throw std::runtime_error("gemv: ksplit needs p3 weights");
-            a.start[i + 1] = a.start[i] + m.rows;
-        }
-        const int Kp = a.K / a.ksplit;
-        const int ncl = (Kp / 32 + 31) / 32;
-        const size_t smem = (size_t) Kp * 4;
-        const int nb = a.ksplit == 2 ? 168 : 112;
-        switch (ncl) {
-            case 3: qk::k_qgemv<3><<<nb, 256, smem, s.st>>>(a); break;
-            case 5: qk::k_qgemv<5><<<nb, 256, smem, s.st>>>(a); break;
-            default: throw std::runtime_error("gemv: unsupported K " + std::to_string(a.K));
+        // one launch per format group (p3 + f32 rows, Q8_0, Q4_0): each stages x in its own layout
+        for (int grp = 0; grp < 3; ++grp) {
+            qk::QGemv a{};
+            a.x = x; a.K = mats[0].K; a.ksplit = ys2 ? 2 : 1;
+            a.start[0] = 0;
+            int ns = 0;
+            for (int i = 0; i < n; ++i) {
+                const DMat& m = mats[i];
+                const int g = m.fmt <= 1 ? 0 : m.fmt - 1;
+                if (g != grp) continue;
+                if (m.K != a.K) throw std::runtime_error("gemv: K mismatch");
+                if (ys2 && m.fmt == 1) throw std::runtime_error("gemv: ksplit needs quantized weights");
+                a.s[ns] = qk::QSeg{m.A, m.B, m.S, m.Dd, m.F, ys[i], m.rows, m.fmt, ys2 ? ys2[i] : nullptr, m.Q};
+                a.start[ns + 1] = a.start[ns] + m.rows;
+                ++ns;
+            }
+            if (!ns) continue;
+            a.nseg = ns;
+            const int Kp = a.K / a.ksplit;
+            const int ncl = (Kp / 32 + 31) / 32;
+            const size_t smem = (size_t) Kp * 4;
+            const int nb = a.ksplit == 2 ? 168 : 112;
+#define QG_LAUNCH(N) \
+            if (grp == 0) qk::k_qgemv<N, 0><<<nb, 256, smem, s.st>>>(a); \
+            else if (grp == 1) qk::k_qgemv<N, 2><<<nb, 256, smem, s.st>>>(a); \
+            else qk::k_qgemv<N, 3><<<nb, 256, smem, s.st>>>(a);
+            switch (ncl) {
+                case 3: QG_LAUNCH(3) break;
+                case 5: QG_LAUNCH(5) break;
+                case 10: QG_LAUNCH(10) break;
+                default: throw std::runtime_error("gemv: unsupported K " + std::to_string(a.K));
+            }
+#undef QG_LAUNCH
         }
     }
     void allreduce(int g, const float* w, bool part2_on = false) {
@@ -572,34 +624,41 @@ struct QwEngine::Impl {
     }
     // ---------------------------------------------------------------- prefill (batched forward of a chunk)
     void pgemm(Shard& s, const DMat* mats, float* const* ys, int n, const float* X, int ldx, int M) {
-        qk::PGemm a{};
-        a.x = X; a.ldx = ldx; a.K = mats[0].K; a.M = M;
-        int tiles = 0, np = 0;
-        for (int i = 0; i < n; ++i) {
-            const DMat& m = mats[i];
-            if (m.K != a.K) throw std::runtime_error("pgemm: K mismatch");
-            if (m.fmt == 1) {   // small f32 matrix
-                const int warps = m.rows * M;
-                qk::k_gemm_f32<<<(warps + 7) / 8, 256, 0, s.st>>>(m.F, m.rows, X, ldx, m.K, M, ys[i]);
-                continue;
-            }
-            a.s[np] = qk::PSeg{m.A, m.B, m.S, m.Dd, ys[i], m.rows, tiles};
-            tiles += (m.rows + qk::PG_BN - 1) / qk::PG_BN;
-            ++np;
-        }
-        a.nseg = np;
-        if (!np) return;
         static const int ver = std::getenv("QW_PGEMM") ? std::atoi(std::getenv("QW_PGEMM")) : 4;
-        const dim3 grid(tiles, (M + qk::PG_BM - 1) / qk::PG_BM);
-        const dim3 grid4(tiles, (M + 127) / 128);
-        if (ver == 1) { qk::k_pgemm<<<grid, 256, 0, s.st>>>(a); return; }
-        const size_t nx = (size_t) M * ldx;
-        qk::k_to_half<<<(unsigned) ((nx / 4 + 255) / 256 + 1), 256, 0, s.st>>>(X, s.XH, nx);
-        if (ver == 4 && M <= 16) qk::k_pgemm_s<<<dim3(tiles, 1), 256, 0, s.st>>>(a, s.XH);
-        else if (ver == 2 || (ver == 4 && M <= 64)) qk::k_pgemm2<32><<<grid, 256, 0, s.st>>>(a, s.XH);
-        else if (ver == 3) qk::k_pgemm2<16><<<grid, 256, 0, s.st>>>(a, s.XH);
-        else if (ver == 4) qk::k_pgemm4<64><<<grid4, 256, 0, s.st>>>(a, s.XH);
-        else qk::k_pgemm4<128><<<grid4, 256, 0, s.st>>>(a, s.XH);
+        bool converted = false;
+        for (int fmt : {0, 2, 3}) {
+            qk::PGemm a{};
+            a.x = X; a.ldx = ldx; a.K = mats[0].K; a.M = M;
+            int tiles = 0, np = 0;
+            for (int i = 0; i < n; ++i) {
+                const DMat& m = mats[i];
+                if (m.K != a.K) throw std::runtime_error("pgemm: K mismatch");
+                if (m.fmt == 1) {   // small f32 matrix
+                    if (fmt == 0) qk::k_gemm_f32<<<(m.rows * M + 7) / 8, 256, 0, s.st>>>(m.F, m.rows, X, ldx, m.K, M, ys[i]);
+                    continue;
+                }
+                if (m.fmt != fmt) continue;
+                a.s[np] = qk::PSeg{m.A, m.B, m.S, m.Dd, ys[i], m.rows, tiles, m.Q, m.tsc};
+                tiles += (m.rows + qk::PG_BN - 1) / qk::PG_BN;
+                ++np;
+            }
+            a.nseg = np;
+            if (!np) continue;
+            const dim3 grid(tiles, (M + qk::PG_BM - 1) / qk::PG_BM);
+            const dim3 grid4(tiles, (M + 127) / 128);
+            if (ver == 1 && fmt == 0) { qk::k_pgemm<<<grid, 256, 0, s.st>>>(a); continue; }
+            if (!converted) {
+                const size_t nx = (size_t) M * ldx;
+                qk::k_to_half<<<(unsigned) ((nx / 4 + 255) / 256 + 1), 256, 0, s.st>>>(X, s.XH, nx);
+                converted = true;
+            }
+#define PG_LAUNCH(F) \
+            if (M <= 16) qk::k_pgemm_s<F><<<dim3(tiles, 1), 256, 0, s.st>>>(a, s.XH); \
+            else if (M <= 64) qk::k_pgemm2<32, F><<<grid, 256, 0, s.st>>>(a, s.XH); \
+            else qk::k_pgemm4<64, F><<<grid4, 256, 0, s.st>>>(a, s.XH);
+            if (fmt == 0) { PG_LAUNCH(0) } else if (fmt == 2) { PG_LAUNCH(2) } else { PG_LAUNCH(3) }
+#undef PG_LAUNCH
+        }
     }
     // ---- two-half pipelined all-reduce: the partial of rows [r0, r0 + n) goes to the peer on the copy stream while the
     // compute stream continues with the other half.
