@@ -32,6 +32,9 @@ public:
     // start of the prompt's final turn (the generation prompt), which the next request of the conversation renders
     // differently (its assistant turn replaces it): the server keeps a checkpoint there as well. 0: none.
     virtual size_t turn_start(const Tokenizer&, const std::vector<int32_t>&) const { return 0; }
+    // end of the leading system block (system prompt + tool declarations): conversations that share it (an agent's new
+    // sessions) reuse a parked state there. 0: none.
+    virtual size_t prefix_end(const Tokenizer&, const std::vector<int32_t>&) const { return 0; }
 };
 
 std::unique_ptr<ChatFormat> make_inkling_format();

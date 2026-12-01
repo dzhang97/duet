@@ -387,6 +387,12 @@ public:
         for (size_t k = prompt.size(); k > 0; --k) if (prompt[k - 1] == s) return k - 1;
         return 0;
     }
+    size_t prefix_end(const Tokenizer& tk, const std::vector<int32_t>& prompt) const override {   // after "<|im_start|>system ... <|im_end|>\n"
+        const int32_t s = tk.special("<|im_start|>");
+        if (prompt.size() < 3 || prompt[0] != s || tk.decode(prompt[1]).compare(0, 6, "system") != 0) return 0;
+        for (size_t k = 1; k < prompt.size(); ++k) if (prompt[k] == s) return k;
+        return 0;
+    }
 };
 
 // ---------------------------------------------------------------- Inkling (chat.h) behind the same interface
@@ -409,6 +415,11 @@ public:
         const bool pre = prompt.size() >= 2 && prompt[prompt.size() - 1] == tk.special("<|content_text|>") &&
                          prompt[prompt.size() - 2] == tk.special("<|message_model|>");
         return std::unique_ptr<ChatParser>(new InklingParser(tk, pre));
+    }
+    size_t prefix_end(const Tokenizer& tk, const std::vector<int32_t>& prompt) const override {   // before the first user message
+        const int32_t u = tk.special("<|message_user|>");
+        for (size_t k = 0; k < prompt.size(); ++k) if (prompt[k] == u) return k;
+        return 0;
     }
 };
 

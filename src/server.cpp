@@ -56,7 +56,7 @@ long long unix_time() { return (long long) std::time(nullptr); }
 // ---------------------------------------------------------------- sampling
 // ---------------------------------------------------------------- engine service (one live sequence)
 struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; };
-struct Parked { int id; std::vector<int32_t> toks; std::vector<float> logits; };   // engine-parked prompt-end state
+struct Parked { int id; std::vector<int32_t> toks; std::vector<float> logits; bool prefix = false; };   // engine-parked state (prefix: shared system block)
 struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false; };
 
 class Service {
@@ -136,6 +136,25 @@ public:
         st.cached = start;
         st.prefilled = (int) prompt.size() - start;
         logits.assign((size_t) vocab, 0.f);
+        // shared prefix (system prompt + tools): parked once, so new conversations with the same system block start there
+        const size_t pe = fmt ? fmt->prefix_end(tk, prompt) : 0;
+        if (pe > (size_t) start && (int) pe >= park_min_ && pe + 1 < prompt.size()) {
+            bool have = false;
+            for (const Parked& q : pk_) if (q.toks.size() == pe && lcp(q.toks, prompt) == pe && engp->parked_alive(q.id)) have = true;
+            if (!have) {
+                const int slot = alloc_slot();
+                if (!engp->prefill(prompt.data() + start, (int) pe - start, start, nullptr, err)) { live_.clear(); return false; }
+                live_.assign(prompt.begin(), prompt.begin() + pe);
+                start = (int) pe;
+                std::vector<int32_t> pt(prompt.begin(), prompt.begin() + pe);
+                std::string e2;
+                if (engp->save_checkpoint(slot, (int) pe, e2)) {
+                    register_ckpt(slot, pt, {});
+                    const int id = engp->park_checkpoint(slot, e2);
+                    if (id) { pk_.push_back(Parked{id, pt, {}, true}); st.parked = true; }
+                }
+            }
+        }
         // checkpoint at the start of the final turn too (the next request of the conversation re-renders that turn):
         // taken inside the same forward
         const size_t ts = fmt ? fmt->turn_start(tk, prompt) : 0;
@@ -290,7 +309,7 @@ private:
         if (!id) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return; }
         // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
         pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) {
-            const bool covered = q.toks.size() <= c->toks.size() && lcp(q.toks, c->toks) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
+            const bool covered = !q.prefix && q.toks.size() <= c->toks.size() && lcp(q.toks, c->toks) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
             if (covered) engp->drop_parked(q.id);
             return covered;
         }), pk_.end());
@@ -300,7 +319,7 @@ private:
 public:
     int park_min_ = 1024;
     // ------------------------------------------------ prompt-cache persistence (model switches, restarts)
-    // File: "DUETCACHE1", identity string, then records {ntok, toks, nlogits, logits, pos, nbytes, engine bytes}. On save
+    // File: "DUETCACHE2", identity string, then records {ntok, toks, nlogits, logits, pos, flags, nbytes, engine bytes}. On save
     // every checkpoint of >= park_min tokens is parked first, so the file holds all reusable prefixes; on load the
     // records become parked sequences again (restored bit-exactly by the next request that starts with one).
     std::string cache_id;
@@ -320,7 +339,7 @@ public:
         bool ok = true;
         auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
         auto W32 = [&](uint32_t v) { W(&v, 4); };
-        W("DUETCACHE1", 10);
+        W("DUETCACHE2", 10);
         W32((uint32_t) cache_id.size()); W(cache_id.data(), cache_id.size());
         W32((uint32_t) pk_.size());
         size_t total = 0;
@@ -329,7 +348,7 @@ public:
             if (!engp->parked_data(q.id, d, n, pos)) { ok = false; break; }
             W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
             W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
-            W32((uint32_t) pos);
+            W32((uint32_t) pos); W32(q.prefix ? 1u : 0u);
             const uint64_t n64 = n; W(&n64, 8); W(d, n);
             total += n;
         }
@@ -350,7 +369,7 @@ public:
         std::string id(idn < 4096 ? idn : 0, '\0');
         if (idn >= 4096) ok = false;
         R(id.data(), id.size());
-        if (!ok || std::memcmp(magic, "DUETCACHE1", 10) != 0 || id != cache_id) {
+        if (!ok || std::memcmp(magic, "DUETCACHE2", 10) != 0 || id != cache_id) {
             std::fclose(f);
             std::fprintf(stderr, "[duet-server] prompt cache %s is for a different model or settings; ignored\n", path.c_str());
             return false;
@@ -359,12 +378,13 @@ public:
         std::vector<uint8_t> buf;
         int loaded = 0;
         for (uint32_t i = 0; ok && i < nrec; ++i) {
-            Parked q{0, {}, {}};
+            Parked q{0, {}, {}, false};
             const uint32_t nt = R32(); if (nt > (1u << 24)) { ok = false; break; }
             q.toks.resize(nt); R(q.toks.data(), q.toks.size() * 4);
             const uint32_t nl = R32(); if (nl > (1u << 24)) { ok = false; break; }
             q.logits.resize(nl); R(q.logits.data(), q.logits.size() * 4);
             const int pos = (int) R32();
+            q.prefix = (R32() & 1u) != 0;
             uint64_t n = 0; R(&n, 8);
             if (!ok || n > ((uint64_t) 64 << 30)) { ok = false; break; }
             buf.resize(n); R(buf.data(), n);

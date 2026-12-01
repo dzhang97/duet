@@ -199,6 +199,10 @@ disk-bound).
   sequences there (Qwen agent conversation of 6k tokens: ~1 GB, 1.5 s). The daemon passes
   `cache/<model>.cache`; returning to a model restores its conversations from host memory instead of prefilling them.
   Files are tied to the model file (path, size, mtime) and the context size.
+* Shared system prompts: the first prefill of a prompt with a long system block (system message + tool declarations,
+  >= `--park-min` tokens) stops there once and parks that state, so a new conversation with the same system block
+  (an agent's next session) restores it instead of prefilling it (Qwen, 5.8k-token Hermes-style prompt: 20.9 s ->
+  0.7 s; Inkling 6.3 s -> 1.1 s).
 * Scheduling: one request at a time; the next is the oldest request for the loaded model unless the oldest request
   overall has waited `max_wait` seconds (then that one, switching models). `POST /v1/daemon/load {"model": ...}`
   preloads a model; `GET /v1/daemon/status` shows the loaded model and queue.
@@ -207,8 +211,9 @@ disk-bound).
 ## Limitations / next
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
-  parked sequences in host memory and must match from their start: a parked record is not used for a shorter
-  shared prefix (e.g. only the system prompt).
+  parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared
+  prefix; the system block is parked separately for that). Each parked record holds its whole prefix, so records of
+  one conversation duplicate the shared part (the 4 GiB pool holds ~7 Qwen records of 6k tokens).
 * Short prompt suffixes pay ~100 ms of launch overhead in the prefill path (eager launches).
 * Speculation pays on predictable or copied text. On ordinary chat (DSpark acceptance ~0.45 greedy, ~0.1 sampled) it
   cannot: a verify costs 13.7 / 18.3 / 27.5 / 40.8 / 66 ms for 1 / 2 / 4 / 8 / 16 tokens against 11.2 ms per plain
