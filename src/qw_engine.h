@@ -69,6 +69,9 @@ public:
     bool commit(int n, std::string& err);
     // MTP: draft nd tokens after `anchor` (input token at `pos`, not yet processed), then verify [anchor, drafts]
     bool spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err);
+    // one MTP draft step for token `tok` at pos + i (i == 0 after the committed state, else after draft step i - 1):
+    // the k largest (logit, id) of its logits, descending (approximate: at most 16 per 1024-id chunk)
+    bool draft_topk(int32_t tok, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err);
 
 private:
     struct Impl;

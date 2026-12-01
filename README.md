@@ -161,6 +161,11 @@ sampling defaults (`general.sampling.*`) come from the same file:
   flushed to fp32 per chunk. Verify vs decode logits KLD <= 1.5e-6 (`qw vcheck`; `QW_VERIFY_F32=1` gives the exact fp32
   kernels). Verify of 1 / 2 / 4 / 5 / 8 tokens: 38 / 40 / 47 / 55 / 64 ms against 36 ms per plain token; ~2 ms per draft.
   Rejected drafts' DeltaNet state is rebuilt by replaying the accepted tokens.
+* Sampled requests draft llama.cpp-style: each draft is drawn from the MTP logits' top 20 (GPU chunk top-k) under the
+  request's temperature / top-p / min-p, drafting stops when the top draft probability is below 0.2
+  (`DUET_DRAFT_TOPK`, `DUET_DRAFT_PMIN`; `DUET_DRAFT_TOPK=0`: argmax drafts), and acceptance is min(1, p / q) with the
+  residual max(0, p - q) on rejection, so the output keeps the target distribution exactly. Greedy requests keep
+  argmax drafts.
 
 | Qwen3.8-27B Q6_K | duet | llama.cpp-p100 (tensor split) |
 |---|---|---|
@@ -173,8 +178,9 @@ code greedy); llama.cpp with `start.sh` flags (draft-mtp, 4 drafts, p-min 0.2, s
 | | duet | llama.cpp-p100 |
 |---|---|---|
 | prose, greedy | 50.5 t/s | 43.4 t/s |
-| story, T = 1.0 | 38.7 t/s | 35–39 t/s |
+| story, T = 1.0 | 39–40 t/s | 35–39 t/s |
 | code, greedy | 74 t/s | 66 t/s |
+| 5 prompts x 400 tokens, T = 1.0 (`qsamp`), no thinking / thinking | 46.0 / 47.0 t/s | 43.7 / 43.7 t/s |
 
 Tests: `qw acc` (KLD vs `llref`, which dumps llama.cpp logits), `qw ckcheck` / `snapcheck` (checkpoint, parking and
 in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (tokenizer vs llama.cpp test vectors),
@@ -204,5 +210,5 @@ in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (to
 * 512-token prefill is bound by the fp16 expert GEMMs (~7–8 TFLOPS with 64-row tiles, 40 % of the HFMA2 peak: the
   fp16 partials go back to fp32 every 16-k scale block, ~25 % of the instructions); 32k prefill by flash attention (fp32,
   2.7 TFLOPS).
-* Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; argmax drafts only (sampled requests accept fewer); no images.
+* Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; no images.
 * Images are not supported.

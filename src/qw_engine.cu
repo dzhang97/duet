@@ -116,6 +116,7 @@ struct QwEngine::Impl {
         float *qkv = nullptr, *conv_out = nullptr, *z = nullptr, *al = nullptr, *be = nullptr, *gdn_out = nullptr;
         float *gu_out = nullptr, *h = nullptr, *logits = nullptr;
         float* am_val = nullptr; int* am_idx = nullptr;
+        float* tkv = nullptr; int* tki = nullptr;   // draft candidates [TKQ chunks][TKQ_K]
         // all-reduce
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr;
@@ -162,6 +163,8 @@ struct QwEngine::Impl {
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, V_l = 0, C_l = 0, Z_l = 0;
     float* h_logits = nullptr;    // pinned [vocab]
     float* h_am = nullptr;        // pinned: val0, idx0, val1, idx1
+    float* h_tk = nullptr;        // pinned: draft candidates, per GPU [vals | ids]
+    int tk_nch() const { return (V_l + qk::TKQ_CH - 1) / qk::TKQ_CH; }
     int32_t last_am = -1;
     cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
     bool graph_ready = false;
@@ -487,6 +490,7 @@ struct QwEngine::Impl {
             s.gu_out = dalloc<float>(2 * F_l, s.bytes); s.h = dalloc<float>(F_l, s.bytes);
             s.logits = dalloc<float>(V_l, s.bytes);
             s.am_val = dalloc<float>(1, s.bytes); s.am_idx = dalloc<int>(1, s.bytes);
+            s.tkv = dalloc<float>((size_t) tk_nch() * qk::TKQ_K, s.bytes); s.tki = dalloc<int>((size_t) tk_nch() * qk::TKQ_K, s.bytes);
             s.recv = dalloc<float>(2 * c.D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes);
             const size_t M = (size_t) o.max_batch;
@@ -547,6 +551,7 @@ struct QwEngine::Impl {
         if (o.park_bytes) { QCK(cudaHostAlloc((void**) &park_mem, o.park_bytes, cudaHostAllocPortable)); park_cap = o.park_bytes; }
         QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
         QCK(cudaMallocHost(&h_am, 16));
+        QCK(cudaMallocHost(&h_tk, (size_t) NG * tk_nch() * qk::TKQ_K * 8));
     }
 
     // ---------------------------------------------------------------- forward (one token)
@@ -882,7 +887,7 @@ struct QwEngine::Impl {
     }
     // one draft step (eager): MTP layer at position q for (h, token *tok) -> draft hidden in mg (also the next step's h),
     // argmax of its logits in am_val / am_idx
-    void mtp_step(int q, const float* const* h, int32_t* const* tok) {
+    void mtp_step(int q, const float* const* h, int32_t* const* tok, bool topk = false) {
         const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
@@ -944,8 +949,38 @@ struct QwEngine::Impl {
             QCK(cudaMemcpyAsync(s.mg, s.mxn, (size_t) c.D * 4, cudaMemcpyDeviceToDevice, s.st));
             float* y = s.logits;
             gemv(s, &s.head, &y, 1, s.mxn);
-            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+            if (topk) qk::k_topk_chunk<<<tk_nch(), 256, 0, s.st>>>(s.logits, V_l, g * V_l, s.tkv, s.tki);
+            else qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
         }
+    }
+    // one draft step with candidates: token `t` at pos + i (i == 0: after hlast, else after the previous draft step);
+    // out = the k best (logit, id) of the MTP logits, descending
+    void draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out) {
+        const float* h[NG]; int32_t* tk[NG];
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.vtok + i, &t, 4, cudaMemcpyHostToDevice, s.st));
+            h[g] = i == 0 ? s.hlast : s.mg;
+            tk[g] = s.vtok + i;
+        }
+        mtp_step(pos + i, h, tk, true);
+        const size_t nc = (size_t) tk_nch() * qk::TKQ_K;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(h_tk + 2 * nc * g, s.tkv, nc * 4, cudaMemcpyDeviceToHost, s.st));
+            QCK(cudaMemcpyAsync(h_tk + 2 * nc * g + nc, s.tki, nc * 4, cudaMemcpyDeviceToHost, s.st));
+        }
+        sync_all();
+        out.clear();
+        for (int g = 0; g < NG; ++g) {
+            const float* v = h_tk + 2 * nc * g; const int32_t* id = (const int32_t*) (h_tk + 2 * nc * g + nc);
+            for (size_t j = 0; j < nc; ++j) if (v[j] > -1e38f) out.emplace_back(v[j], id[j]);
+        }
+        k = std::min<int>(k, (int) out.size());
+        std::partial_sort(out.begin(), out.begin() + k, out.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        out.resize(k);
     }
     int32_t read_argmax() {
         for (int g = 0; g < NG; ++g) {
@@ -1425,6 +1460,12 @@ bool QwEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std
 int32_t QwEngine::last_argmax() { return p_->last_am; }
 bool QwEngine::has_mtp() const { return p_->mtp; }
 int QwEngine::max_verify() const { return Impl::VMAX; }
+bool QwEngine::draft_topk(int32_t tok, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) {
+    if (!p_->mtp) { err = "no MTP layer"; return false; }
+    if (i < 0 || i + 1 >= Impl::VMAX) { err = "draft_topk: bad step"; return false; }
+    try { p_->draft_topk(tok, pos, i, k, out); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
 bool QwEngine::verify(const int32_t* toks, int m, int pos, float* logits, int32_t* argmax, std::string& err) {
     if (m < 1 || m > Impl::VMAX) { err = "verify: bad token count"; return false; }
     if (pos + m > p_->o.max_ctx) { err = "context full"; return false; }

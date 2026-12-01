@@ -201,4 +201,51 @@ inline int accept_round(int nd, const int32_t* drafts, const int32_t* argmax, co
     return nd;
 }
 
+// Draft distribution q from candidate logits (descending): the request's temperature, top-k (capped at kmax), min-p
+// and top-p applied to the candidates. Sorted by probability, normalised.
+inline void draft_probs(const std::vector<std::pair<float, int32_t>>& cand, const SampleParams& sp, int kmax,
+                        std::vector<std::pair<int32_t, double>>& out) {
+    out.clear();
+    if (cand.empty()) return;
+    int k = std::min<int>(kmax, (int) cand.size());
+    if (sp.top_k > 0) k = std::min(k, sp.top_k);
+    std::vector<double> p(k);
+    const double mx = cand[0].first;
+    double sum = 0;
+    for (int i = 0; i < k; ++i) { p[i] = std::exp((cand[i].first - mx) / sp.temperature); sum += p[i]; }
+    int keep = k;
+    if (sp.min_p > 0) { const double thr = sp.min_p * p[0]; keep = 1; while (keep < k && p[keep] >= thr) ++keep; }
+    if (sp.top_p < 1.0) {
+        double acc = 0; int kk = 0;
+        while (kk < keep) { acc += p[kk] / sum; ++kk; if (acc >= sp.top_p) break; }
+        keep = std::max(1, kk);
+    }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    for (int i = 0; i < keep; ++i) out.emplace_back(cand[i].second, p[i] / tot);
+}
+inline double prob_of(const std::vector<std::pair<int32_t, double>>& d, int32_t t) {
+    for (const auto& x : d) if (x.first == t) return x.second;
+    return 0.0;
+}
+// Speculative sampling with sampled drafts: drafts[k] ~ q[k]. Accept with probability min(1, p / q); on rejection the
+// next token is drawn from max(0, p - q) normalised. Lossless for any q (the target's filtered distribution p).
+inline int accept_round_q(int nd, const int32_t* drafts, const std::vector<std::vector<std::pair<int32_t, double>>>& q,
+                          const float* rows, int vocab, const SampleParams& sp, std::mt19937_64& rng, int32_t& out_next) {
+    std::vector<std::pair<int32_t, double>> d, r;
+    std::uniform_real_distribution<double> U(0.0, 1.0);
+    for (int k = 0; k <= nd; ++k) {
+        filtered_probs(rows + (size_t) k * vocab, vocab, sp, d);
+        if (k == nd) { out_next = sample_from(d, rng); return k; }
+        const double px = prob_of(d, drafts[k]), qx = prob_of(q[k], drafts[k]);
+        if (qx > 0 && U(rng) * qx < px) continue;
+        r.clear();
+        double tot = 0;
+        for (const auto& x : d) { const double v = x.second - prob_of(q[k], x.first); if (v > 0) { r.emplace_back(x.first, v); tot += v; } }
+        out_next = tot > 0 ? sample_from(r, rng) : sample_from(d, rng);
+        return k;
+    }
+    return nd;
+}
+
 }  // namespace duet

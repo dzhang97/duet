@@ -670,5 +670,43 @@ __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, in
     }
 }
 
+
+// ---------------------------------------------------------------- draft candidates: top TKQ_K per TKQ_CH-chunk
+// grid ceil(n / TKQ_CH), 256 threads; ov / oi[chunk * TKQ_K + r] = r-th largest of the chunk (ids + idx_off)
+constexpr int TKQ_CH = 1024, TKQ_K = 16;
+__global__ void __launch_bounds__(256) k_topk_chunk(const float* __restrict__ x, int n, int idx_off, float* __restrict__ ov,
+                                                    int* __restrict__ oi) {
+    __shared__ float wv[8]; __shared__ int wi[8]; __shared__ int win;
+    const int t = threadIdx.x, w = t >> 5, l = t & 31, base = blockIdx.x * TKQ_CH;
+    float v[4]; int id[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { id[j] = base + t + 256 * j; v[j] = id[j] < n ? x[id[j]] : -3e38f; }
+    for (int r = 0; r < TKQ_K; ++r) {
+        float bv = v[0]; int bi = id[0];
+#pragma unroll
+        for (int j = 1; j < 4; ++j) if (v[j] > bv) { bv = v[j]; bi = id[j]; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ovv = __shfl_xor_sync(0xffffffffu, bv, o); const int oii = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ovv > bv || (ovv == bv && oii < bi)) { bv = ovv; bi = oii; }
+        }
+        if (l == 0) { wv[w] = bv; wi[w] = bi; }
+        __syncthreads();
+        if (w == 0) {
+            bv = l < 8 ? wv[l] : -3e38f; bi = l < 8 ? wi[l] : 0x7fffffff;
+#pragma unroll
+            for (int o = 4; o; o >>= 1) {
+                const float ovv = __shfl_xor_sync(0xffffffffu, bv, o); const int oii = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ovv > bv || (ovv == bv && oii < bi)) { bv = ovv; bi = oii; }
+            }
+            if (l == 0) { ov[blockIdx.x * TKQ_K + r] = bv; oi[blockIdx.x * TKQ_K + r] = bi + idx_off; win = bi; }
+        }
+        __syncthreads();
+        const int wn = win;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (id[j] == wn) v[j] = -3e38f;
+    }
+}
+
 }  // namespace qk
 }  // namespace duet

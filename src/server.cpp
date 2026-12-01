@@ -293,6 +293,8 @@ public:
         const bool greedy = sp.temperature <= 0.0;
         if (!greedy) vrows.resize((size_t) (nd + 1) * vocab);
         const double t0 = now_s();
+        last_nd = nd;
+        if (!greedy && !lk && draft_topk_k > 0 && engp->can_draft_topk()) return spec_step_sampled(anchor, nd, sp, rng, emitted, err);
         if (lk) {
             int32_t toks[16]; toks[0] = anchor;
             for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
@@ -312,6 +314,49 @@ public:
         return true;
     }
     uint64_t stats_rounds = 0, stats_tokens = 0;
+    int last_nd = 0;   // drafts actually verified in the last spec_step (sampled drafting may stop early)
+    // sampled drafting (llama.cpp-style): drafts drawn from the drafter's filtered distribution q (the request's sampling
+    // settings, top-k <= DUET_DRAFT_TOPK = 20); drafting stops when q's top probability falls below DUET_DRAFT_PMIN = 0.2.
+    // Acceptance min(1, p / q), residual max(0, p - q): the output keeps the target distribution exactly.
+    const int draft_topk_k = std::getenv("DUET_DRAFT_TOPK") ? std::atoi(std::getenv("DUET_DRAFT_TOPK")) : 20;
+    const double draft_pmin = std::getenv("DUET_DRAFT_PMIN") ? std::atof(std::getenv("DUET_DRAFT_PMIN")) : 0.2;
+    std::vector<std::pair<float, int32_t>> dcand;
+    std::vector<std::vector<std::pair<int32_t, double>>> dq;
+    bool spec_step_sampled(int32_t anchor, int nd_max, const SampleParams& sp, std::mt19937_64& rng, std::vector<int32_t>& emitted,
+                           std::string& err) {
+        const int pos = (int) live_.size();
+        const double t0 = now_s();
+        int32_t toks[16], am[16];
+        toks[0] = anchor;
+        dq.resize(nd_max);
+        int nd = 0;
+        for (int32_t t = anchor; nd < nd_max; ++nd) {
+            if (!engp->draft_topk(t, pos, nd, draft_topk_k, dcand, err)) { live_.clear(); return false; }
+            draft_probs(dcand, sp, draft_topk_k, dq[nd]);
+            if (dq[nd].empty() || dq[nd][0].second < draft_pmin) break;
+            t = toks[1 + nd] = sample_from(dq[nd], rng);
+        }
+        last_nd = nd;
+        vrows.resize((size_t) (nd + 1) * vocab);
+        int32_t next = 0;
+        int k = 0;
+        if (nd == 0) {   // nothing confident to draft: plain decode
+            if (!engp->decode(anchor, pos, vrows.data(), err)) { live_.clear(); return false; }
+            next = sample(vrows.data(), vocab, sp, rng);
+        } else {
+            if (!engp->verify(toks, nd + 1, pos, vrows.data(), am, err)) { live_.clear(); return false; }
+            k = accept_round_q(nd, toks + 1, dq, vrows.data(), vocab, sp, rng, next);
+            if (!engp->commit(k + 1, err)) { live_.clear(); return false; }
+            pol().on_round(nd, k, now_s() - t0);
+        }
+        if (trace) std::fprintf(stderr, "[trace] sampled nd=%d/%d acc=%d %.1f ms\n", nd, nd_max, k, (now_s() - t0) * 1e3);
+        live_.push_back(anchor);
+        emitted.clear();
+        for (int i = 0; i < k; ++i) { live_.push_back(toks[1 + i]); emitted.push_back(toks[1 + i]); }
+        emitted.push_back(next);
+        stats_rounds++; stats_tokens += k + 1;
+        return true;
+    }
 
 private:
     std::vector<int32_t> live_;
@@ -445,7 +490,7 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
         const int nd = S.plan(tok, room, lk, lookup);
         if (nd > 0) {
             if (!S.spec_step(tok, nd, lookup ? lk : nullptr, sp, rng, em, R.err)) break;
-            R.drafted += nd; R.accepted += (int) em.size() - 1;
+            R.drafted += S.last_nd; R.accepted += (int) em.size() - 1;
             bool go = true;
             for (size_t i = 0; i + 1 < em.size(); ++i) {
                 ++R.n;

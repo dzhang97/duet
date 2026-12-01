@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ink_engine.h"
 #include "qw_engine.h"
@@ -39,6 +41,9 @@ public:
     virtual bool verify(const int32_t*, int, int, float*, int32_t*, std::string& err) { err = "no verify"; return false; }
     virtual bool commit(int, std::string& err) { err = "no verify"; return false; }
     virtual bool spec_round(int32_t, int, int, int32_t*, int32_t*, float*, std::string& err) { err = "no drafter"; return false; }
+    // sampled drafting: one draft step's best k (logit, id) candidates (step i follows step i - 1; i == 0 the anchor)
+    virtual bool can_draft_topk() const { return false; }
+    virtual bool draft_topk(int32_t, int, int, int, std::vector<std::pair<float, int32_t>>&, std::string& err) { err = "no drafter"; return false; }
 };
 
 class InkLlm : public LlmEngine {
@@ -90,6 +95,10 @@ public:
     bool commit(int n, std::string& err) override { return e.commit(n, err); }
     bool spec_round(int32_t a, int pos, int nd, int32_t* d, int32_t* am, float* l, std::string& err) override {
         return e.spec_round(a, pos, nd, d, am, l, err);
+    }
+    bool can_draft_topk() const override { return e.has_mtp(); }
+    bool draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) override {
+        return e.draft_topk(t, pos, i, k, out, err);
     }
 };
 
