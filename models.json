@@ -5,7 +5,7 @@
   "server": "build/duet-server",
   "cache_dir": "cache",
   "default": "inkling-2-mini",
-  "max_wait": 120,
+  "switch_idle": 20,
   "load_timeout": 900,
   "models": [
     { "name": "inkling-2-mini", "aliases": ["inkling"],

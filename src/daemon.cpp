@@ -5,14 +5,17 @@
 // its prompt cache - checkpoints and parked conversations - to <cache_dir>/<model>.cache) and starts the other (which
 // restores its own cache file), so returning to a model keeps its cached prefixes.
 //
-// Scheduling: requests are served one at a time. The next request is the oldest one for the loaded model (no swap),
-// unless the oldest request overall has waited longer than `max_wait` seconds; then the oldest request overall.
+// Scheduling: requests are served one at a time, always the loaded model's queue first (oldest first). Requests for
+// other models wait until that queue is empty and the loaded model has been idle `switch_idle` seconds (an agent's
+// pause between tool calls does not trigger a swap); then the oldest waiting request picks the next model.
+// Forced switches: type `load MODEL` (or `unload`, `status`, `help`) in the daemon's terminal, or POST
+// /v1/daemon/load {"model": ...}; the switch happens after the running request, ahead of the queue.
 //
 //   duet-daemon --config models.json [--host H] [--port P] [--default MODEL]
 //
 // models.json:
 //   { "host": "0.0.0.0", "port": 8080, "server": "build/duet-server", "cache_dir": "cache", "worker_port": 18080,
-//     "default": "qwen3.8-27b", "max_wait": 120, "load_timeout": 900,
+//     "default": "qwen3.8-27b", "switch_idle": 20, "load_timeout": 900,
 //     "models": [ { "name": "qwen3.8-27b", "aliases": ["qwen"], "cwd": ".", "args": ["--model", "x.gguf", "--ctx", "49152"] } ] }
 //
 // Endpoints: the worker endpoints (/v1/chat/completions, /v1/completions, /v1/responses) routed by the body's "model";
@@ -69,7 +72,7 @@ struct Model {
 struct Config {
     std::string host = "0.0.0.0", server = "build/duet-server", cache_dir = "cache", def;
     int port = 8080, worker_port = 18080;
-    double max_wait = 120, load_timeout = 900;
+    double switch_idle = 20, load_timeout = 900;
     std::vector<Model> models;
 };
 
@@ -105,14 +108,13 @@ bool worker_healthy(int port) {
     std::string r; char b[1024];
     for (;;) { const ssize_t n = ::recv(fd, b, sizeof b, 0); if (n <= 0) break; r.append(b, (size_t) n); }
     ::close(fd);
-    return r.compare(0, 12, "HTTP/1.1 200") == 0;
+    return r.size() > 12 && r.compare(0, 7, "HTTP/1.") == 0 && r.compare(8, 4, " 200") == 0;
 }
 
 // ---------------------------------------------------------------- scheduler
 struct Job {
     int model;
     double t;
-    bool load_only = false;
     bool granted = false, failed = false, done = false;
     std::string error;
 };
@@ -193,43 +195,77 @@ public:
     }
 
     // ------------------------------------------------ dispatcher
-    std::shared_ptr<Job> pick() {   // mu held, queue non-empty
-        auto oldest = queue.begin();
-        if (now_s() - (*oldest)->t < cfg.max_wait && w.model >= 0)
-            for (auto it = queue.begin(); it != queue.end(); ++it)
-                if ((*it)->model == w.model) { oldest = it; break; }
-        auto j = *oldest;
-        queue.erase(oldest);
-        return j;
+    int force = -1;              // forced switch: model index, FORCE_UNLOAD, or -1
+    static constexpr int FORCE_UNLOAD = -2;
+    double last_active = 0;      // end of the loaded model's last request (or its load)
+    // switch to model m (mu held on entry and exit; released while the workers stop / start)
+    bool switch_to(std::unique_lock<std::mutex>& lk, int m, std::string& err) {
+        loading = m;
+        lk.unlock();
+        stop_worker();
+        const bool ok = m < 0 || start_worker(m, err);
+        lk.lock();
+        loading = -1;
+        last_active = now_s();
+        return ok;
+    }
+    void fail_queued(int m, const std::string& err) {   // mu held
+        for (auto it = queue.begin(); it != queue.end();) {
+            if ((*it)->model == m) { (*it)->failed = true; (*it)->error = err; (*it)->done = true; it = queue.erase(it); }
+            else ++it;
+        }
+        cv.notify_all();
     }
     void dispatch_loop() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            cv.wait(lk, [&] { return stopping || (!queue.empty() && !active); });
+            cv.wait(lk, [&] { return stopping || (!active && (force != -1 || !queue.empty())); });
             if (stopping) return;
-            auto j = pick();
+            if (force != -1) {
+                const int m = force == FORCE_UNLOAD ? -1 : force;
+                force = -1;
+                if (m != w.model || (m >= 0 && !w.alive())) {
+                    std::string err;
+                    if (!switch_to(lk, m, err)) { logf("%s", err.c_str()); fail_queued(m, err); }
+                }
+                continue;
+            }
+            const bool loaded = w.model >= 0 && w.alive();
+            auto it = queue.end();
+            if (loaded) it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j->model == w.model; });
+            if (it == queue.end()) {
+                // nothing for the loaded model: switch once it has been idle long enough
+                const double idle = now_s() - last_active;
+                if (loaded && idle < cfg.switch_idle) {
+                    cv.wait_for(lk, std::chrono::duration<double>(cfg.switch_idle - idle));
+                    continue;
+                }
+                it = queue.begin();
+            }
+            auto j = *it;
+            queue.erase(it);
             active = j;
             if (j->model != w.model || !w.alive()) {
-                loading = j->model;
-                lk.unlock();
-                stop_worker();
                 std::string err;
-                const bool ok = start_worker(j->model, err);
-                lk.lock();
-                loading = -1;
-                if (!ok) {
+                if (!switch_to(lk, j->model, err)) {
                     logf("%s", err.c_str());
                     j->failed = true; j->error = err; j->done = true; active.reset();
-                    cv.notify_all();
+                    fail_queued(j->model, err);
                     continue;
                 }
             }
             j->granted = true;
-            if (j->load_only) { j->done = true; active.reset(); }
             cv.notify_all();
             cv.wait(lk, [&] { return stopping || !active; });
+            last_active = now_s();
             if (stopping) return;
         }
+    }
+    // forced switch (terminal / HTTP): m = model index or FORCE_UNLOAD
+    void request_switch(int m) {
+        std::lock_guard<std::mutex> lk(mu);
+        force = m;
+        cv.notify_all();
     }
     // client side: wait for the job's turn (true) or failure (false, error set)
     bool acquire(const std::shared_ptr<Job>& j) {
@@ -257,6 +293,13 @@ public:
         o.set("loading", loading >= 0 ? JV::str(cfg.models[loading].name) : JV());
         o.set("busy", JV::boolean((bool) active));
         o.set("queued", JV::num((long long) queue.size()));
+        JV q = JV::obj();
+        for (const auto& j : queue) {
+            const std::string& n = cfg.models[j->model].name;
+            const JV* c = q.get(n);
+            q.set(n, JV::num(c ? c->i + 1 : 1));
+        }
+        o.set("queue", q);
         return o;
     }
     JV models_json() const {
@@ -312,11 +355,15 @@ void handle_conn(int fd) {
             std::lock_guard<std::mutex> lk(D.mu);
             m = D.default_model();   // unknown names go to the loaded (or default) model
         }
-        auto j = std::make_shared<Job>();
-        j->model = m; j->t = now_s(); j->load_only = r.path == "/v1/daemon/load";
-        if (!D.acquire(j)) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error");
-        else if (j->load_only) respond(fd, 200, D.status().dump());
-        else { proxy(fd, r); D.release(j); }
+        if (r.path == "/v1/daemon/load") {
+            D.request_switch(m);
+            respond(fd, 200, D.status().dump());
+        } else {
+            auto j = std::make_shared<Job>();
+            j->model = m; j->t = now_s();
+            if (!D.acquire(j)) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error");
+            else { proxy(fd, r); D.release(j); }
+        }
     } else {
         respond_error(fd, 404, "not found: " + r.method + " " + r.path);
     }
@@ -335,10 +382,10 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
     c.cache_dir = j["cache_dir"].str_or(c.cache_dir);
     if (j["worker_port"].kind == JV::Int) c.worker_port = (int) j["worker_port"].i;
     c.def = j["default"].str_or("");
-    for (const char* k : {"max_wait", "load_timeout"}) {
+    for (const char* k : {"switch_idle", "load_timeout"}) {
         const JV& v = j[k];
         double x = v.kind == JV::Int ? (double) v.i : v.kind == JV::Float ? v.f : -1;
-        if (x >= 0) (std::string(k) == "max_wait" ? c.max_wait : c.load_timeout) = x;
+        if (x >= 0) (std::string(k) == "switch_idle" ? c.switch_idle : c.load_timeout) = x;
     }
     for (const JV& m : j["models"].a) {
         Model M;
@@ -414,11 +461,38 @@ int main(int argc, char** argv) {
     logf("listening on http://%s:%d (models: %s; workers on port %d; caches in %s)", c.host.c_str(), c.port, names.c_str(), c.worker_port,
          c.cache_dir.c_str());
     const int d = g_d->resolve(c.def);
-    if (d >= 0) {   // preload the default model
-        auto j = std::make_shared<Job>();
-        j->model = d; j->t = now_s(); j->load_only = true;
-        std::thread([j] { g_d->acquire(j); }).detach();
-    }
+    if (d >= 0) g_d->request_switch(d);   // preload the default model
+    // terminal commands (stdin): load MODEL | unload | status | models | help
+    std::thread([] {
+        std::string line;
+        char buf[1024];
+        while (std::fgets(buf, sizeof buf, stdin)) {
+            std::istringstream is(buf);
+            std::string cmd, arg;
+            is >> cmd >> arg;
+            if (cmd.empty()) continue;
+            Daemon& D = *g_d;
+            if (cmd == "load" || cmd == "switch" || cmd == "use") {
+                const int m = D.resolve(arg);
+                if (m < 0) { logf("unknown model '%s' (type `models`)", arg.c_str()); continue; }
+                logf("switching to %s after the running request", D.cfg.models[m].name.c_str());
+                D.request_switch(m);
+            } else if (cmd == "unload") {
+                logf("unloading after the running request (GPUs free until the next request)");
+                D.request_switch(Daemon::FORCE_UNLOAD);
+            } else if (cmd == "status") {
+                logf("%s", D.status().dump().c_str());
+            } else if (cmd == "models") {
+                for (const Model& M : D.cfg.models) {
+                    std::string al;
+                    for (const auto& a : M.aliases) al += " " + a;
+                    logf("  %s%s%s (ctx %d)", M.name.c_str(), al.empty() ? "" : " | aliases:", al.c_str(), M.ctx);
+                }
+            } else {
+                logf("commands: load MODEL | unload | status | models");
+            }
+        }
+    }).detach();
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;

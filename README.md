@@ -203,9 +203,12 @@ disk-bound).
   >= `--park-min` tokens) stops there once and parks that state, so a new conversation with the same system block
   (an agent's next session) restores it instead of prefilling it (Qwen, 5.8k-token Hermes-style prompt: 20.9 s ->
   0.7 s; Inkling 6.3 s -> 1.1 s).
-* Scheduling: one request at a time; the next is the oldest request for the loaded model unless the oldest request
-  overall has waited `max_wait` seconds (then that one, switching models). `POST /v1/daemon/load {"model": ...}`
-  preloads a model; `GET /v1/daemon/status` shows the loaded model and queue.
+* Scheduling: one request at a time, the loaded model's queue always first. Requests for another model wait until
+  that queue is empty and the loaded model has been idle `switch_idle` seconds (default 20, so an agent's pause between
+  tool calls does not cause a swap); then the oldest waiting request picks the next model. Force a switch by typing
+  `load MODEL` in the daemon's terminal (`unload` frees the GPUs, `status`, `models`) or with
+  `POST /v1/daemon/load {"model": ...}`; it happens after the running request, ahead of the queue.
+  `GET /v1/daemon/status` shows the loaded model and the queue per model.
 * The worker gets SIGTERM if the daemon dies; stopping the daemon saves the loaded model's cache.
 
 ## Limitations / next
