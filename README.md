@@ -226,6 +226,9 @@ disk-bound).
   parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared
   prefix; the system block is parked separately for that). Each parked record holds its whole prefix, so records of
   one conversation duplicate the shared part (the 4 GiB pool holds ~7 Qwen records of 6k tokens).
+* Qwen at long context (stock Q6_K, 128k configuration): a 117.5k-token prompt prefills in 22 min (87 t/s; the fp32
+  flash attention is quadratic), then decodes at 32 t/s with MTP; parked to disk (4.5 GB record) and reused in 9.4 s with
+  identical output.
 * Short prompt suffixes pay ~100 ms of launch overhead in the prefill path (eager launches).
 * Speculation pays on predictable or copied text. On ordinary chat (DSpark acceptance ~0.45 greedy, ~0.1 sampled) it
   cannot: a verify costs 13.7 / 18.3 / 27.5 / 40.8 / 66 ms for 1 / 2 / 4 / 8 / 16 tokens against 11.2 ms per plain
