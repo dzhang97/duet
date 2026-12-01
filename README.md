@@ -154,10 +154,27 @@ sampling defaults (`general.sampling.*`) come from the same file:
 * vs llama.cpp-p100 logits (same GGUF): abliterated Q6_K mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %;
   stock Q6_K (with Q8_0 tensors) 0.000022, top-1 99.2 %; stock decode 27.9 t/s, prefill 512 301 t/s.
 
+* MTP speculation (the GGUF's `blk.64` nextn layer): drafts chain the MTP layer's own hidden state (argmax drafts);
+  the MTP KV cache is caught up for every committed token (prefill, decode, commit). Verify forwards (up to 8 tokens)
+  use fp16 GEMVs (`qw_vgemvh.cuh`): weights decoded to exact half2 integers (Q6_K sub-scales folded in), x staged once
+  per call as per-token power-of-two-normalised half2, warp per row pair / lane per 32-weight chunk, 16-HFMA2 chains
+  flushed to fp32 per chunk. Verify vs decode logits KLD <= 1.5e-6 (`qw vcheck`; `QW_VERIFY_F32=1` gives the exact fp32
+  kernels). Verify of 1 / 2 / 4 / 5 / 8 tokens: 38 / 40 / 47 / 55 / 64 ms against 36 ms per plain token; ~2 ms per draft.
+  Rejected drafts' DeltaNet state is rebuilt by replaying the accepted tokens.
+
 | Qwen3.8-27B Q6_K | duet | llama.cpp-p100 (tensor split) |
 |---|---|---|
 | decode (no speculation) | 29.3 t/s | 28.0 t/s |
 | prefill 512 / 2048 | 316 / 328 t/s | 312 / 390 t/s |
+
+Server with MTP, stock Q6_K, chat requests without thinking (`qstory`: prose greedy / story at T = 1.0, top-k 20 /
+code greedy); llama.cpp with `start.sh` flags (draft-mtp, 4 drafts, p-min 0.2, sampled drafts):
+
+| | duet | llama.cpp-p100 |
+|---|---|---|
+| prose, greedy | 50.5 t/s | 43.4 t/s |
+| story, T = 1.0 | 38.7 t/s | 35–39 t/s |
+| code, greedy | 74 t/s | 66 t/s |
 
 Tests: `qw acc` (KLD vs `llref`, which dumps llama.cpp logits), `qw ckcheck` / `snapcheck` (checkpoint, parking and
 in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (tokenizer vs llama.cpp test vectors),
@@ -187,5 +204,5 @@ in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (to
 * 512-token prefill is bound by the fp16 expert GEMMs (~7–8 TFLOPS with 64-row tiles, 40 % of the HFMA2 peak: the
   fp16 partials go back to fp32 every 16-k scale block, ~25 % of the instructions); 32k prefill by flash attention (fp32,
   2.7 TFLOPS).
-* Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; no MTP speculation yet; no images.
+* Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; argmax drafts only (sampled requests accept fewer); no images.
 * Images are not supported.

@@ -198,6 +198,38 @@ int main(int argc, char** argv) {
                     P, E, nd, E / t_plain, E / t_spec, rounds, (double) E / rounds, (double) acc / (rounds * nd), same, E);
         return 0;
     }
+    if (mode == "vtime") {   // qw vtime model ids.txt P : timing of decode, verify(M), commit, spec_round(nd)
+        std::vector<int32_t> ids = read_ids(argv[3]);
+        const int P = std::atoi(argv[4]);
+        eng.reset();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int pos = P; int32_t t = eng.last_argmax();
+        auto dec = [&](int n) { double t0 = now_s(); for (int i = 0; i < n; ++i) { eng.decode(t, pos++, nullptr, err); t = eng.last_argmax(); } return (now_s() - t0) / n * 1e3; };
+        dec(4);
+        std::printf("[qw vtime] decode %.2f ms\n", dec(16));
+        const int R = 8;
+        for (int M = 1; M <= eng.max_verify(); ++M) {
+            double tv = 0, tc = 0, tr = 0;
+            for (int r = 0; r < R; ++r) {
+                int32_t toks[16], am[16], dr[16];
+                for (int i = 0; i < M; ++i) toks[i] = t;
+                double t0 = now_s();
+                eng.verify(toks, M, pos, nullptr, am, err);
+                double t1 = now_s();
+                eng.commit(1, err);
+                double t2 = now_s();
+                tv += t1 - t0; tc += t2 - t1; pos += 1; t = am[0];
+                if (M >= 2) {
+                    t0 = now_s();
+                    eng.spec_round(t, pos, M - 1, dr, am, nullptr, err);
+                    eng.commit(1, err);
+                    tr += now_s() - t0; pos += 1; t = am[0];
+                }
+            }
+            std::printf("[qw vtime] M=%d verify %.2f ms  commit(1) %.2f ms  spec_round(nd=%d)+commit %.2f ms\n", M, tv / R * 1e3, tc / R * 1e3, M - 1, tr / R * 1e3);
+        }
+        return 0;
+    }
     if (mode == "pbench") {   // prefill speed: qw pbench model P
         const int P = argc > 3 ? std::atoi(argv[3]) : 512;
         std::vector<int32_t> ids(P);

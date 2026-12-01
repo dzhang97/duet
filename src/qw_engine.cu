@@ -14,6 +14,7 @@
 #include "gguf.h"
 #include "qw_kernels.cuh"
 #include "qw_prefill.cuh"
+#include "qw_vgemvh.cuh"
 
 namespace duet {
 
@@ -142,6 +143,7 @@ struct QwEngine::Impl {
         float *Hv = nullptr, *hist0 = nullptr, *ssm0 = nullptr;
         float *RQKV = nullptr, *RCONV = nullptr, *RQN = nullptr, *RKN = nullptr, *RDB = nullptr;   // [n_rec][VMAX][..]
         float* Yp = nullptr; size_t yp_cap = 0;
+        uint4* vimg = nullptr; float* vtsc = nullptr;   // fp16 verify: staged x image, per-split token scales
         float* VL = nullptr; float* vam_val = nullptr; int* vam_idx = nullptr;
         float *VPM = nullptr, *VPL = nullptr, *VPO = nullptr;   // verify attention partials [VMAX][nqh_l][NSPLIT](x hd)   // per checkpoint slot
     } sh[NG];
@@ -530,7 +532,11 @@ struct QwEngine::Impl {
             s.RQKV = dalloc<float>((size_t) c.n_rec * VMAX * C_l, s.bytes); s.RCONV = dalloc<float>((size_t) c.n_rec * VMAX * C_l, s.bytes);
             s.RQN = dalloc<float>((size_t) c.n_rec * VMAX * nkh_l * c.dk, s.bytes); s.RKN = dalloc<float>((size_t) c.n_rec * VMAX * nkh_l * c.dk, s.bytes);
             s.RDB = dalloc<float>((size_t) c.n_rec * VMAX * nvh_l * 2, s.bytes);
-            s.yp_cap = (size_t) 10 * VMAX * V_l + 17 * VMAX * 2 * F_l;
+            // partials: fp16 path ns = ceil(K / 1024) splits (head 5, down 9); exact fp32 path K / 512
+            s.yp_cap = vf32 ? (size_t) 10 * VMAX * V_l + 17 * VMAX * 2 * F_l
+                            : std::max({(size_t) 5 * VMAX * V_l, (size_t) 5 * VMAX * 2 * F_l, (size_t) ((F_l / 32 + 31) / 32) * VMAX * c.D});
+            s.vimg = dalloc<uint4>((size_t) qk::VH_MAXSPLIT * 8 * 4 * qk::VH_NCH, s.bytes);
+            s.vtsc = dalloc<float>((size_t) qk::VH_MAXSPLIT * 8, s.bytes);
             s.Yp = dalloc<float>(s.yp_cap, s.bytes);
             s.VL = dalloc<float>((size_t) VMAX * V_l, s.bytes);
             s.vam_val = dalloc<float>(VMAX, s.bytes); s.vam_idx = dalloc<int>(VMAX, s.bytes);
@@ -693,8 +699,65 @@ struct QwEngine::Impl {
         last_am = v1 > v0 ? i1 : i0;
         if (logits) std::memcpy(logits, h_logits, (size_t) c.vocab * 4);
     }
-    // ---------------------------------------------------------------- verify GEMV (M tokens, fp32)
+    // ---------------------------------------------------------------- verify GEMV (M <= 8 tokens)
+    // default: fp16 HFMA2 (qw_vgemvh.cuh; ~5e-4 relative error per output, like the fp16 prefill GEMMs);
+    // QW_VERIFY_F32=1: exact fp32 (k_vgemv), for accuracy comparisons
+    const bool vf32 = std::getenv("QW_VERIFY_F32") != nullptr;
+    int n_sm = 56;
+    template <int FMT, int MT>
+    void vgemvh_launch(Shard& s, const qk::VGemvH& a, int total) {
+        static int occ = 0;
+        const int smem = MT * 4 * qk::VH_NCH * 16;
+        if (!occ) { QCK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, qk::k_vgemvh<FMT, MT>, 256, smem)); occ = std::max(occ, 1); }
+        const int nblk = std::max(1, std::min((total + 15) / 16, n_sm * occ / a.nsplit));
+        qk::k_vgemvh<FMT, MT><<<nblk * a.nsplit, 256, smem, s.st>>>(a);
+    }
+    template <int FMT>
+    void vgemvh_fmt(Shard& s, const qk::VGemvH& a, int total, int M) {
+        if (M <= 2) vgemvh_launch<FMT, 2>(s, a, total);
+        else if (M <= 4) vgemvh_launch<FMT, 4>(s, a, total);
+        else if (M <= 6) vgemvh_launch<FMT, 6>(s, a, total);
+        else vgemvh_launch<FMT, 8>(s, a, total);
+    }
     void vgemv(Shard& s, const DMat* mats, float* const* ys, int n, const float* X, int ldx, int M) {
+        if (vf32) { vgemv_f32(s, mats, ys, n, X, ldx, M); return; }
+        const int K = mats[0].K;
+        if (K % 256) throw std::runtime_error("vgemv: K not a multiple of 256");
+        const int ldc = K / 32, ns = (ldc + qk::VH_NCH - 1) / qk::VH_NCH;
+        if (ns > qk::VH_MAXSPLIT) throw std::runtime_error("vgemv: K too large");
+        for (int fmt : {0, 2, 3}) {
+            qk::VGemvH a{};
+            qk::VSumH vs{};
+            a.start[0] = 0; vs.start[0] = 0;
+            int ns_ = 0;
+            for (int i = 0; i < n; ++i) {
+                const DMat& m = mats[i];
+                if (m.K != K) throw std::runtime_error("vgemv: K mismatch");
+                if (m.fmt == 1) {
+                    if (fmt == 0) qk::k_gemm_f32<<<dim3(m.rows, M), 256, 0, s.st>>>(m.F, m.rows, X, ldx, K, M, ys[i]);
+                    continue;
+                }
+                if (m.fmt != fmt) continue;
+                a.s[ns_] = qk::QSeg{m.A, m.B, m.S, m.Dd, nullptr, nullptr, m.rows, m.fmt, nullptr, m.Q};
+                a.y[ns_] = ys[i]; vs.y[ns_] = ys[i];
+                a.start[ns_ + 1] = a.start[ns_] + m.rows; vs.start[ns_ + 1] = a.start[ns_ + 1];
+                ++ns_;
+            }
+            if (!ns_) continue;
+            const int total = a.start[ns_];
+            if ((size_t) ns * M * total > s.yp_cap) throw std::runtime_error("vgemv: partial buffer too small");
+            a.nseg = ns_; a.img = s.vimg; a.tsc = s.vtsc; a.K = K; a.nsplit = ns; a.M = M; a.Yp = s.Yp;
+            const dim3 sg(ns, M <= 2 ? 2 : M <= 4 ? 4 : M <= 6 ? 6 : 8);
+            if (fmt == 0) { qk::k_vstage<0><<<sg, 32, 0, s.st>>>(X, ldx, K, M, ns, s.vimg, s.vtsc); vgemvh_fmt<0>(s, a, total, M); }
+            else if (fmt == 2) { qk::k_vstage<2><<<sg, 32, 0, s.st>>>(X, ldx, K, M, ns, s.vimg, s.vtsc); vgemvh_fmt<2>(s, a, total, M); }
+            else { qk::k_vstage<3><<<sg, 32, 0, s.st>>>(X, ldx, K, M, ns, s.vimg, s.vtsc); vgemvh_fmt<3>(s, a, total, M); }
+            if (ns > 1) {
+                vs.nseg = ns_; vs.total = total; vs.M = M; vs.nsplit = ns; vs.Yp = s.Yp;
+                qk::k_vsumh<<<dim3((total + 255) / 256, M), 256, 0, s.st>>>(vs);
+            }
+        }
+    }
+    void vgemv_f32(Shard& s, const DMat* mats, float* const* ys, int n, const float* X, int ldx, int M) {
         const int K = mats[0].K;
         if (K % 512) throw std::runtime_error("vgemv: K not a multiple of 512");
         const int ks = K / 512;
