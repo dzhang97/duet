@@ -39,6 +39,8 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     QwOpts o;
     if (mode == "acc" && argc > 5) o.max_ctx = std::atoi(argv[5]);
+    if (mode == "pbench" && argc > 3) o.max_ctx = std::max(o.max_ctx, std::atoi(argv[3]) + 16);
+    if (const char* e = std::getenv("QW_BATCH")) o.max_batch = std::atoi(e);
     if (const char* e = std::getenv("QW_GRAPHS")) o.graphs = std::atoi(e) != 0;
     QwEngine eng;
     std::string err;
@@ -53,8 +55,7 @@ int main(int argc, char** argv) {
         if (std::fread(hdr, 4, 3, f) != 3 || hdr[1] != V) { std::fprintf(stderr, "bad reference header\n"); return 1; }
         const int rows = hdr[0], first = hdr[2];
         const double t0 = now_s();
-        for (int p = 0; p < first; ++p)
-            if (!eng.decode(ids[p], p, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+        if (!eng.prefill(ids.data(), first, 0, nullptr, err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
         const double t1 = now_s();
         std::vector<float> ref(V);
         std::vector<double> lr, lg;
@@ -87,6 +88,19 @@ int main(int argc, char** argv) {
                     "prompt %.1f s (%.1f t/s), eval %.1f s\n",
                     first, n, kld_sum / n, p99, kld_max, 100.0 * top1 / n, std::exp(nll_ref / n), std::exp(nll_got / n), nonfinite,
                     t1 - t0, first / (t1 - t0), now_s() - t1);
+        return 0;
+    }
+    if (mode == "pbench") {   // prefill speed: qw pbench model P
+        const int P = argc > 3 ? std::atoi(argv[3]) : 512;
+        std::vector<int32_t> ids(P);
+        for (int i = 0; i < P; ++i) ids[i] = 1000 + (i * 7919) % 50000;
+        eng.reset();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        eng.reset();
+        const double t0 = now_s();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const double dt = now_s() - t0;
+        std::printf("[qw pbench] P=%d prefill %.1f t/s (%.2f s)\n", P, P / dt, dt);
         return 0;
     }
     if (mode == "bench") {

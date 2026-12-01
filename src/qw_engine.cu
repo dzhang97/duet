@@ -7,11 +7,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
 #include "gguf.h"
 #include "qw_kernels.cuh"
+#include "qw_prefill.cuh"
 
 namespace duet {
 
@@ -114,7 +116,17 @@ struct QwEngine::Impl {
         // all-reduce
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr;
+        // prefill (M = max_batch rows)
+        int32_t* tok_m = nullptr;
+        float *X = nullptr, *XN = nullptr, *P = nullptr, *R[2] = {nullptr, nullptr};
+        float *QKV = nullptr, *CONV = nullptr, *Z = nullptr, *AL = nullptr, *BE = nullptr, *Y = nullptr;
+        float *QG = nullptr, *KK = nullptr, *VV = nullptr, *Q = nullptr, *G = nullptr, *U = nullptr, *H = nullptr;
+        __half* XH = nullptr;
+        float *QN = nullptr, *KN = nullptr, *DB = nullptr;
+        cudaEvent_t ev = nullptr, ev_comp[2] = {nullptr, nullptr}, ev_copy[2] = {nullptr, nullptr};
+        cudaStream_t cst = nullptr;
     } sh[NG];
+    int par_idx = 0;
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, V_l = 0, C_l = 0, Z_l = 0;
     float* h_logits = nullptr;    // pinned [vocab]
     float* h_am = nullptr;        // pinned: val0, idx0, val1, idx1
@@ -384,6 +396,21 @@ struct QwEngine::Impl {
             s.am_val = dalloc<float>(1, s.bytes); s.am_idx = dalloc<int>(1, s.bytes);
             s.recv = dalloc<float>(2 * c.D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes);
+            const size_t M = (size_t) o.max_batch;
+            s.tok_m = dalloc<int32_t>(M, s.bytes);
+            s.X = dalloc<float>(M * c.D, s.bytes); s.XN = dalloc<float>(M * c.D, s.bytes); s.P = dalloc<float>(M * c.D, s.bytes);
+            s.R[0] = dalloc<float>(M * c.D, s.bytes); s.R[1] = dalloc<float>(M * c.D, s.bytes);
+            s.QKV = dalloc<float>(M * C_l, s.bytes); s.CONV = dalloc<float>(M * C_l, s.bytes); s.Z = dalloc<float>(M * Z_l, s.bytes);
+            s.AL = dalloc<float>(M * nvh_l, s.bytes); s.BE = dalloc<float>(M * nvh_l, s.bytes);
+            s.Y = dalloc<float>(M * std::max(Z_l, nqh_l * c.hd), s.bytes);
+            s.QG = dalloc<float>(M * nqh_l * 2 * c.hd, s.bytes); s.KK = dalloc<float>(M * nkv_l * c.hd, s.bytes);
+            s.VV = dalloc<float>(M * nkv_l * c.hd, s.bytes); s.Q = dalloc<float>(M * nqh_l * c.hd, s.bytes);
+            s.G = dalloc<float>(M * F_l, s.bytes); s.U = dalloc<float>(M * F_l, s.bytes); s.H = dalloc<float>(M * F_l, s.bytes);
+            s.QN = dalloc<float>(M * nkh_l * c.dk, s.bytes); s.KN = dalloc<float>(M * nkh_l * c.dk, s.bytes); s.DB = dalloc<float>(M * nvh_l * 2, s.bytes);
+            s.XH = dalloc<__half>(M * (size_t) std::max(F_l, std::max(c.D, std::max(Z_l, nqh_l * c.hd))), s.bytes);
+            QCK(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming));
+            for (int h = 0; h < 2; ++h) { QCK(cudaEventCreateWithFlags(&s.ev_comp[h], cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_copy[h], cudaEventDisableTiming)); }
+            QCK(cudaStreamCreateWithFlags(&s.cst, cudaStreamNonBlocking));
         }
         QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
         QCK(cudaMallocHost(&h_am, 16));
@@ -522,6 +549,138 @@ struct QwEngine::Impl {
         last_am = v1 > v0 ? i1 : i0;
         if (logits) std::memcpy(logits, h_logits, (size_t) c.vocab * 4);
     }
+    // ---------------------------------------------------------------- prefill (batched forward of a chunk)
+    void pgemm(Shard& s, const DMat* mats, float* const* ys, int n, const float* X, int ldx, int M) {
+        qk::PGemm a{};
+        a.x = X; a.ldx = ldx; a.K = mats[0].K; a.M = M;
+        int tiles = 0, np = 0;
+        for (int i = 0; i < n; ++i) {
+            const DMat& m = mats[i];
+            if (m.K != a.K) throw std::runtime_error("pgemm: K mismatch");
+            if (m.fmt == 1) {   // small f32 matrix
+                const int warps = m.rows * M;
+                qk::k_gemm_f32<<<(warps + 7) / 8, 256, 0, s.st>>>(m.F, m.rows, X, ldx, m.K, M, ys[i]);
+                continue;
+            }
+            a.s[np] = qk::PSeg{m.A, m.B, m.S, m.Dd, ys[i], m.rows, tiles};
+            tiles += (m.rows + qk::PG_BN - 1) / qk::PG_BN;
+            ++np;
+        }
+        a.nseg = np;
+        if (!np) return;
+        static const int ver = std::getenv("QW_PGEMM") ? std::atoi(std::getenv("QW_PGEMM")) : 4;
+        const dim3 grid(tiles, (M + qk::PG_BM - 1) / qk::PG_BM);
+        const dim3 grid4(tiles, (M + 127) / 128);
+        if (ver == 1) { qk::k_pgemm<<<grid, 256, 0, s.st>>>(a); return; }
+        const size_t nx = (size_t) M * ldx;
+        qk::k_to_half<<<(unsigned) ((nx / 4 + 255) / 256 + 1), 256, 0, s.st>>>(X, s.XH, nx);
+        if (ver == 2) qk::k_pgemm2<32><<<grid, 256, 0, s.st>>>(a, s.XH);
+        else if (ver == 3) qk::k_pgemm2<16><<<grid, 256, 0, s.st>>>(a, s.XH);
+        else if (ver == 4) qk::k_pgemm4<64><<<grid4, 256, 0, s.st>>>(a, s.XH);
+        else qk::k_pgemm4<128><<<grid4, 256, 0, s.st>>>(a, s.XH);
+    }
+    // ---- two-half pipelined all-reduce: the partial of rows [r0, r0 + n) goes to the peer on the copy stream while the
+    // compute stream continues with the other half.
+    void ar_send(int g, int h, int r0, int n, int k) {
+        Shard& s = sh[g]; Shard& p = sh[1 - g];
+        QCK(cudaEventRecord(s.ev_comp[h], s.st));
+        QCK(cudaStreamWaitEvent(s.cst, s.ev_comp[h], 0));
+        QCK(cudaMemcpyPeerAsync(p.R[k & 1] + (size_t) r0 * c.D, p.dev, s.P + (size_t) r0 * c.D, s.dev, (size_t) n * c.D * 4, s.cst));
+        QCK(cudaEventRecord(s.ev_copy[h], s.cst));
+    }
+    void ar_recv(int g, int h, int r0, int n, const float* w, int k) {
+        Shard& s = sh[g]; Shard& p = sh[1 - g];
+        QCK(cudaStreamWaitEvent(s.st, p.ev_copy[h], 0));
+        const size_t o = (size_t) r0 * c.D;
+        qk::k_res_norm_m<<<n, 256, 0, s.st>>>(s.X + o, s.P + o, nullptr, s.R[k & 1] + o, s.XN + o, w, c.D, c.eps);
+    }
+    // token mixer of layer l for rows [r0, r0 + n) of the chunk (positions pos0 + r0 ...); result in P
+    void mixer(int g, int l, int r0, int n, int pos0) {
+        Shard& s = sh[g];
+        Layer& L = s.L[l];
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        const float* xn = s.XN + (size_t) r0 * c.D;
+        float* P = s.P + (size_t) r0 * c.D;
+        if (!c.recurrent[l]) {
+            float* ys[3] = {s.QG, s.KK, s.VV};
+            pgemm(s, L.in, ys, 3, xn, c.D, n);
+            const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+            qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, pos0 + r0, nqh_l, nkv_l, c.hd,
+                                c.n_rot, theta_scale, c.eps, o.max_ctx};
+            qk::k_att_prep_m<<<dim3(n, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
+            qk::FAttnArgs fa{s.Q, s.kc + lay, s.vc + lay, s.QG, s.Y, pos0 + r0, n, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+            qk::k_fattn<<<dim3((n + qk::FA_BQ - 1) / qk::FA_BQ, nqh_l), 128, 0, s.st>>>(fa);
+            pgemm(s, &L.out, &P, 1, s.Y, nqh_l * c.hd, n);
+        } else {
+            float* ys[4] = {s.QKV, s.Z, s.AL, s.BE};
+            pgemm(s, L.in, ys, 4, xn, c.D, n);
+            float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
+            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(s.QKV, hist, L.conv_w, s.CONV, C_l, n);
+            float* S = s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk;
+            static const bool scan1 = std::getenv("QW_SCAN1") != nullptr;
+            if (scan1) {
+                qk::GdnScanArgs ga{s.CONV, s.Z, s.AL, s.BE, L.dt, L.A, L.ssm_norm, S, s.Y, nkh_l, nvh_l, C_l, n, c.eps};
+                qk::k_gdn_scan<<<nvh_l, 512, 0, s.st>>>(ga);
+            } else {
+                qk::GdnPrepArgs gp{s.CONV, s.AL, s.BE, L.dt, L.A, s.QN, s.KN, (float2*) s.DB, nkh_l, nvh_l, C_l, c.eps};
+                qk::k_gdn_prep_m<<<dim3(n, nkh_l), 128, 0, s.st>>>(gp);
+                qk::GdnScan2Args g2{s.QN, s.KN, (const float2*) s.DB, s.CONV, S, s.Y, nkh_l, nvh_l, C_l, n};
+                qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
+                qk::k_gdn_out_m<<<dim3(n, nvh_l), 128, 0, s.st>>>(s.Y, s.Z, L.ssm_norm, s.Y, nvh_l, c.eps);
+            }
+            pgemm(s, &L.out, &P, 1, s.Y, Z_l, n);
+        }
+    }
+    void ffn(int g, int l, int r0, int n) {
+        Shard& s = sh[g];
+        Layer& L = s.L[l];
+        const DMat gu[2] = {L.gu, ffn_up[g][l]};
+        float* ys[2] = {s.G, s.U};
+        pgemm(s, gu, ys, 2, s.XN + (size_t) r0 * c.D, c.D, n);
+        const size_t cnt = (size_t) n * F_l;
+        qk::k_swiglu_m<<<(unsigned) ((cnt + 255) / 256), 256, 0, s.st>>>(s.G, s.U, s.H, cnt);
+        float* P = s.P + (size_t) r0 * c.D;
+        pgemm(s, &L.down, &P, 1, s.H, F_l, n);
+    }
+    void prefill_chunk(const int32_t* tokens, int M, int pos0) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.tok_m, tokens, (size_t) M * 4, cudaMemcpyHostToDevice, s.st));
+            qk::k_embed_q6k_m<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, c.D, s.X, s.XN, s.L[0].attn_norm, c.eps);
+        }
+        // halves (a single one for short chunks)
+        const int nh = M >= 128 ? 2 : 1;
+        int hr0[2], hn[2];
+        hr0[0] = 0; hn[0] = nh == 2 ? ((M / 2 + 63) / 64) * 64 : M;
+        if (nh == 2) { hr0[1] = hn[0]; hn[1] = M - hn[0]; }
+        // Schedule (per half h, in order): [residual+norm of the previous all-reduce k] -> op -> send (all-reduce k+1).
+        // All waits of all-reduce k (both GPUs) are enqueued before any send of k+1 reuses the per-half events.
+        int k = -1;   // index of the last all-reduce sent
+        auto stage = [&](auto op, auto wfn) {
+            for (int h = 0; h < nh; ++h) {
+                if (k >= 0) for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); ar_recv(g, h, hr0[h], hn[h], wfn(g), k); }
+                for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); op(g, h); ar_send(g, h, hr0[h], hn[h], k + 1); }
+            }
+            ++k;
+        };
+        for (int l = 0; l < c.n_layer; ++l) {
+            // the norm applied when receiving all-reduce k is that of the op that follows it
+            stage([&](int g, int h) { mixer(g, l, hr0[h], hn[h], pos0); }, [&](int g) { return (const float*) sh[g].L[l].attn_norm; });
+            stage([&](int g, int h) { ffn(g, l, hr0[h], hn[h]); }, [&](int g) { return (const float*) sh[g].L[l].post_norm; });
+        }
+        for (int h = 0; h < nh; ++h)
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); ar_recv(g, h, hr0[h], hn[h], sh[g].out_norm, k); }
+        // last row -> LM head (decode GEMV)
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.xn, s.XN + (size_t) (M - 1) * c.D, (size_t) c.D * 4, cudaMemcpyDeviceToDevice, s.st));
+            float* y = s.logits;
+            gemv(s, &s.head, &y, 1, s.xn);
+            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+        }
+    }
     void reset() {
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
@@ -543,8 +702,20 @@ bool QwEngine::decode(int32_t token, int pos, float* logits, std::string& err) {
     return true;
 }
 bool QwEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
-    for (int i = 0; i < n; ++i)
-        if (!decode(tokens[i], pos + i, i + 1 == n ? logits : nullptr, err)) return false;
+    if (n <= 0) return true;
+    if (pos + n > p_->o.max_ctx) { err = "context full"; return false; }
+    if (std::getenv("QW_PREFILL_DECODE")) {
+        for (int i = 0; i < n; ++i)
+            if (!decode(tokens[i], pos + i, i + 1 == n ? logits : nullptr, err)) return false;
+        return true;
+    }
+    try {
+        for (int i = 0; i < n; i += p_->o.max_batch) {
+            const int m = std::min(p_->o.max_batch, n - i);
+            p_->prefill_chunk(tokens + i, m, pos + i);
+        }
+        p_->fetch(logits);
+    } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
 int32_t QwEngine::last_argmax() { return p_->last_am; }

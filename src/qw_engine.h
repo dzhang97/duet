@@ -28,7 +28,7 @@ struct QwConfig {
 
 struct QwOpts {
     int max_ctx = 8192;
-    int max_batch = 512;
+    int max_batch = 1024;
     bool graphs = true;
     bool verbose = true;
 };
