@@ -206,6 +206,165 @@ __global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
     }
 }
 
+// ---------------------------------------------------------------- verify GEMV: M <= MT tokens, fp32 (each weight decoded once)
+// Blocks are split over K parts (part = blockIdx.x % ksplit) so that the M activation vectors of a part fit in shared
+// memory; partial sums go to Yp[part][m][global row] and k_vsum adds them in part order into the segment outputs
+// (Y[m][rows]). Same weight formats / x staging as k_qgemv (no f32 rows).
+struct VGemv { QSeg s[QG_MAXSEG]; int nseg; int start[QG_MAXSEG + 1]; const float* x; int ldx; int K; int ksplit; int M; float* Yp; };
+
+template <int FMT>
+__device__ __forceinline__ void stage_x(float* xs, const float* __restrict__ xg, int K) {
+    if (FMT == 3) {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) {
+            const int c = i >> 5, L = i & 31, wi = L >> 3, f = L & 7;
+            const int w_index = 4 * wi + (f >> 1) + 16 * (f & 1);
+            const float scale = (f & 3) == 0 ? 1.f : (f & 3) == 1 ? 1.f / 16.f : (f & 3) == 2 ? 1.f / 256.f : 1.f / 4096.f;
+            xs[c * 32 + ((L + (c & 7) * 4) & 31)] = __ldg(xg + c * 32 + w_index) * scale;
+        }
+    } else {
+        for (int i4 = threadIdx.x; i4 < (K >> 2); i4 += blockDim.x) {
+            const int i = i4 << 2, c = i >> 5, j = i & 31;
+            float4 v = __ldg((const float4*) xg + i4);
+            if (FMT == 0) { const float4 sc = c_slot4[i4 & 3]; v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w; }
+            *(float4*) (xs + c * 32 + ((j + (c & 7) * 4) & 31)) = v;
+        }
+    }
+}
+// Lane layout: K parts of 512 (ksplit = K / 512); lane l owns half (l & 1) of chunk (l >> 1) of the part: 16 weights,
+// whose x values (M tokens, pre-scaled per format) stay in registers. A warp walks RR rows at a time; per row the lane
+// decodes its 16 weights once, forms M dot products and the M sums are reduced across the warp by a transposed butterfly
+// (after it, lane l holds token (l / (32 / MT))'s sum).
+template <int MT>
+__device__ __forceinline__ void tred(float (&v)[MT], int lane) {
+#pragma unroll
+    for (int w = MT / 2, o = 16; w >= 1; w >>= 1, o >>= 1) {
+        const bool hi = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < w; ++i) {
+            const float send = hi ? v[i] : v[i + w];
+            const float keep = hi ? v[i + w] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+#pragma unroll
+    for (int o = 16 / MT; o >= 1; o >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+}
+// x position scale of the lane's 16 weights (Q4_0: even lane = low nibbles of bytes 0..15, odd = high nibbles)
+template <int FMT>
+__device__ __forceinline__ float xscale(int k, int odd) {
+    if (FMT == 0) { const float4 sc = c_slot4[k >> 2]; return (&sc.x)[k & 3]; }
+    if (FMT == 2) return 1.f;
+    const int j = k & 3;                     // byte within the word
+    const int p = 8 * (j & 1) + 4 * odd;     // bit position after the optional 16-bit shift
+    return p == 0 ? 1.f : p == 4 ? 1.f / 16.f : p == 8 ? 1.f / 256.f : 1.f / 4096.f;
+}
+template <int FMT, int MT, int RR>
+__global__ void __launch_bounds__(256) k_vgemv(VGemv a) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ks = a.ksplit, part = blockIdx.x % ks, bid = blockIdx.x / ks, nblk = gridDim.x / ks;
+    const int ldc = a.K >> 5, c0 = part * 16;
+    const int M = a.M;
+    const int total = a.start[a.nseg];
+    const int ch = lane >> 1, g = lane & 1;
+    float xr[MT][16];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float* xp = a.x + (size_t) (m < M ? m : 0) * a.ldx + part * 512 + ch * 32;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            // weight index within the chunk of the lane's k-th value
+            const int wi = FMT == 3 ? (k + 16 * g) : (16 * g + k);
+            xr[m][k] = m < M ? __ldg(xp + wi) * xscale<FMT>(k, g) : 0.f;
+        }
+    }
+    uint32_t wv[RR][4]; float sc[RR];
+    auto ld = [&](int row, uint32_t (&w)[4], float& scale) {
+        int seg = 0; while (row >= a.start[seg + 1]) ++seg;
+        const QSeg& S = a.s[seg];
+        const size_t ci = (size_t) (row - a.start[seg]) * ldc + c0 + ch;
+        if (FMT == 0) {
+            const uint4 A4 = __ldg(S.A + ci);
+            if (g == 0) { w[0] = A4.x; w[1] = A4.y; w[2] = A4.z; }
+            else { const uint2 B2 = __ldg(S.B + ci); w[0] = A4.w; w[1] = B2.x; w[2] = B2.y; }
+            const uint32_t s_ = __ldg(S.S + ci);
+            scale = __ldg(S.D + ci / 8) * (float) (int8_t) (g ? (s_ >> 8) : (s_ & 0xFF));
+        } else {
+            const uint4 A4 = (FMT == 2 && g) ? __ldg(S.Q + ci) : __ldg(S.A + ci);
+            w[0] = A4.x; w[1] = A4.y; w[2] = A4.z; w[3] = A4.w;
+            scale = __ldg(S.D + ci);
+        }
+    };
+    int r = (bid * 8 + warp) * RR;
+    const int rstep = nblk * 8 * RR;
+#pragma unroll
+    for (int q = 0; q < RR; ++q) if (r + q < total) ld(r + q, wv[q], sc[q]);
+    for (; r < total; r += rstep) {
+        uint32_t nw[RR][4]; float nsc[RR];
+#pragma unroll
+        for (int q = 0; q < RR; ++q) { nsc[q] = 0.f; if (r + rstep + q < total) ld(r + rstep + q, nw[q], nsc[q]); }
+#pragma unroll
+        for (int q = 0; q < RR; ++q) {
+            float v[16];
+            if (FMT == 0) {
+                const float o0 = 8388608.f + 32.f, o6 = 8388608.f + 32.f * 64.f, o12 = 8388608.f + 32.f * 4096.f;
+                const float o2 = 8388608.f + 32.f * 4.f, o8 = 8388608.f + 32.f * 256.f;
+                const uint32_t W0 = wv[q][0], W1 = wv[q][1], W2 = wv[q][2];
+                const uint32_t ah = W0 >> 16, bh = W1 >> 16, chh = W2 >> 16;
+                v[0] = fld(W0, 63u, o0); v[1] = fld(W0, 63u << 6, o6); v[2] = fld(W0, 63u << 12, o12); v[3] = fld(ah, 63u << 2, o2);
+                v[4] = fld(ah, 63u << 8, o8); v[5] = fld(W1, 63u, o0); v[6] = fld(W1, 63u << 6, o6); v[7] = fld(W1, 63u << 12, o12);
+                v[8] = fld(bh, 63u << 2, o2); v[9] = fld(bh, 63u << 8, o8); v[10] = fld(W2, 63u, o0); v[11] = fld(W2, 63u << 6, o6);
+                v[12] = fld(W2, 63u << 12, o12); v[13] = fld(chh, 63u << 2, o2); v[14] = fld(chh, 63u << 8, o8);
+                v[15] = __uint_as_float(((W0 >> 30) | ((W1 >> 28) & 0xCu) | ((W2 >> 26) & 0x30u)) | 0x4B000000u) - o0;
+            } else if (FMT == 2) {
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    v[4 * w] = q8b(wv[q][w], 0x7650); v[4 * w + 1] = q8b(wv[q][w], 0x7651);
+                    v[4 * w + 2] = q8b(wv[q][w], 0x7652); v[4 * w + 3] = q8b(wv[q][w], 0x7653);
+                }
+            } else {
+                // byte j of word w: low nibble at bits 8j (even lane) / high at 8j + 4 (odd lane); j >= 2 after >> 16
+                const float oA = g ? 8388608.f + 128.f : 8388608.f + 8.f;          // p = 4g
+                const float oB = g ? 8388608.f + 32768.f : 8388608.f + 2048.f;     // p = 8 + 4g
+                const uint32_t mA = 15u << (4 * g), mB = 15u << (8 + 4 * g);
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t h = wv[q][w] >> 16;
+                    v[4 * w] = fld(wv[q][w], mA, oA); v[4 * w + 1] = fld(wv[q][w], mB, oB);
+                    v[4 * w + 2] = fld(h, mA, oA); v[4 * w + 3] = fld(h, mB, oB);
+                }
+            }
+            float acc[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                float s0 = v[0] * xr[m][0], s1 = v[1] * xr[m][1];
+#pragma unroll
+                for (int k = 2; k < 16; k += 2) { s0 = fmaf(v[k], xr[m][k], s0); s1 = fmaf(v[k + 1], xr[m][k + 1], s1); }
+                acc[m] = (s0 + s1) * sc[q];
+            }
+            tred<MT>(acc, lane);
+            const int m = lane / (32 / MT);
+            if ((lane & (32 / MT - 1)) == 0 && m < M && r + q < total) a.Yp[((size_t) part * M + m) * total + r + q] = acc[0];
+        }
+#pragma unroll
+        for (int q = 0; q < RR; ++q) { sc[q] = nsc[q];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) wv[q][i] = nw[q][i]; }
+    }
+}
+// Y_seg[m][lr] = sum over parts of Yp[part][m][row]
+struct VSum { float* y[QG_MAXSEG]; int start[QG_MAXSEG + 1]; int nseg; int total; int M; int ksplit; const float* Yp; };
+__global__ void k_vsum(VSum a) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.total * a.M) return;
+    const int m = i / a.total, row = i % a.total;
+    float s = 0.f;
+    for (int p = 0; p < a.ksplit; ++p) s += a.Yp[((size_t) p * a.M + m) * a.total + row];
+    int seg = 0;
+    while (row >= a.start[seg + 1]) ++seg;
+    const int rows = a.start[seg + 1] - a.start[seg];
+    a.y[seg][(size_t) m * rows + (row - a.start[seg])] = s;
+}
+
 // ---------------------------------------------------------------- embedding (raw ggml Q6_K row) + rmsnorm
 // x = dequant(row tok), xn = rmsnorm(x) * w. One block of 256 threads; D % 256 == 0.
 __global__ void __launch_bounds__(256) k_embed_q6k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
@@ -389,6 +548,8 @@ __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
 // split-K attention: grid (nkv, NSPLIT), 128 threads = 4 warps. Each block: the G = nqh/nkv query heads of kv head kh over
 // its key range; warp w handles keys w, w+4, ...; lanes split hd=256 (8 dims each). Partials (m, l, o) per (head, split).
 constexpr int ATT_NSPLIT = 32;
+// blockIdx.z = token m of a verify (M tokens at *pos ...): query rows q + m * nqh * 256, keys [0, *pos + m], partials at
+// (m * nqh + head) * ATT_NSPLIT + split. Decode: gridDim.z = 1.
 struct AttArgs { const float* q; const __half* kc; const __half* vc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale; };
 template <int G>
 __global__ void __launch_bounds__(128) k_att(AttArgs a) {
@@ -396,7 +557,10 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     __shared__ float wm[4][G], wl[4][G];
     __shared__ __align__(16) float wo[4][G][256];
     const int kh = blockIdx.x, sp = blockIdx.y, t = threadIdx.x, w = t >> 5, lane = t & 31;
-    const int n = *a.pos + 1;
+    const int mz = blockIdx.z;
+    a.q += (size_t) mz * a.nqh * 256; a.pm += (size_t) mz * a.nqh * ATT_NSPLIT; a.pl += (size_t) mz * a.nqh * ATT_NSPLIT;
+    a.po += (size_t) mz * a.nqh * ATT_NSPLIT * 256;
+    const int n = *a.pos + 1 + mz;
     const int per = (n + ATT_NSPLIT - 1) / ATT_NSPLIT;
     const int k0 = sp * per, k1 = min(n, k0 + per);
     for (int i = t; i < G * 256; i += 128) qs[i / 256][i % 256] = a.q[(size_t) (kh * G + i / 256) * 256 + i % 256];
@@ -459,7 +623,10 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
 // merge splits, divide, * sigmoid(gate). grid nqh, 256 threads. out [nqh][256]
 __global__ void __launch_bounds__(256) k_att_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
                                                   const float* __restrict__ qg, float* __restrict__ out) {
-    const int h = blockIdx.x, t = threadIdx.x;
+    const int t = threadIdx.x, nh = gridDim.x, mz = blockIdx.y;
+    pm += (size_t) mz * nh * ATT_NSPLIT; pl += (size_t) mz * nh * ATT_NSPLIT; po += (size_t) mz * nh * ATT_NSPLIT * 256;
+    qg += (size_t) mz * nh * 512; out += (size_t) mz * nh * 256;
+    const int h = blockIdx.x;
     float M = -INFINITY;
     for (int s = 0; s < ATT_NSPLIT; ++s) M = fmaxf(M, pm[h * ATT_NSPLIT + s]);
     float L = 0.f, O = 0.f;

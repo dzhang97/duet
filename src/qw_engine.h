@@ -32,6 +32,7 @@ struct QwOpts {
     int max_checkpoints = 4;
     size_t park_bytes = 0;    // pinned host memory for parked sequences (0: none)
     bool graphs = true;
+    bool mtp = true;          // load the MTP (nextn) layer for speculative decoding when the GGUF has one
     bool verbose = true;
 };
 
@@ -57,6 +58,17 @@ public:
     bool restore_parked(int id, int& pos, std::string& err);
     bool parked_alive(int id) const;
     void drop_parked(int id);
+
+    // ---- speculative decoding with the MTP layer (exact fp32 verify)
+    bool has_mtp() const;
+    int max_verify() const;   // tokens per verify (anchor + drafts)
+    // forward of m tokens at [pos, pos + m): argmax[i] (and logits rows, m x vocab, optional) is the prediction after
+    // tokens[0..i]; attention KV for all m positions is written
+    bool verify(const int32_t* tokens, int m, int pos, float* logits, int32_t* argmax, std::string& err);
+    // accept the first n tokens of the last verify: the state then equals n decode() calls
+    bool commit(int n, std::string& err);
+    // MTP: draft nd tokens after `anchor` (input token at `pos`, not yet processed), then verify [anchor, drafts]
+    bool spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err);
 
 private:
     struct Impl;

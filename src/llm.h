@@ -34,6 +34,7 @@ public:
     // speculative decoding (engines without it: has_drafter() false and can_verify() false)
     virtual bool has_drafter() const { return false; }
     virtual bool can_verify() const { return false; }
+    virtual int max_verify() const { return 17; }   // tokens per verify (anchor + drafts)
     virtual bool prepare_speculative(std::string& err) { err = "no speculative decoding"; return false; }
     virtual bool verify(const int32_t*, int, int, float*, int32_t*, std::string& err) { err = "no verify"; return false; }
     virtual bool commit(int, std::string& err) { err = "no verify"; return false; }
@@ -81,6 +82,15 @@ public:
     bool restore_parked(int id, int& pos, std::string& err) override { return e.restore_parked(id, pos, err); }
     bool parked_alive(int id) const override { return e.parked_alive(id); }
     void drop_parked(int id) override { e.drop_parked(id); }
+    bool has_drafter() const override { return e.has_mtp(); }
+    bool can_verify() const override { return e.has_mtp(); }
+    int max_verify() const override { return e.max_verify(); }
+    bool prepare_speculative(std::string&) override { return true; }
+    bool verify(const int32_t* t, int m, int pos, float* l, int32_t* am, std::string& err) override { return e.verify(t, m, pos, l, am, err); }
+    bool commit(int n, std::string& err) override { return e.commit(n, err); }
+    bool spec_round(int32_t a, int pos, int nd, int32_t* d, int32_t* am, float* l, std::string& err) override {
+        return e.spec_round(a, pos, nd, d, am, l, err);
+    }
 };
 
 }  // namespace duet

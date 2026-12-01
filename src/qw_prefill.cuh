@@ -465,15 +465,17 @@ __global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, s
     } else for (size_t k = i; k < n; ++k) y[k] = __float2half_rn(x[k]);
 }
 
-// f32 weights (small matrices), warp per (token, row): Y[m][r] = <X[m], W[r]>
-__global__ void k_gemm_f32(const float* __restrict__ W, int rows, const float* __restrict__ X, int ldx, int K, int M, float* __restrict__ Y) {
-    const int wi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (wi >= rows * M) return;
-    const int m = wi / rows, r = wi % rows;
+// f32 weights (small matrices): block (256 threads) per (row, token): Y[m][r] = <X[m], W[r]>
+__global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, int rows, const float* __restrict__ X, int ldx, int K, int M, float* __restrict__ Y) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, m = blockIdx.y;
     float s = 0.f;
-    for (int k = lane; k < K; k += 32) s = fmaf(W[(size_t) r * K + k], X[(size_t) m * ldx + k], s);
-    s = warp_sum(s);
-    if (lane == 0) Y[(size_t) m * rows + r] = s;
+    for (int k = threadIdx.x * 4; k < K; k += blockDim.x * 4) {
+        const float4 w = __ldg((const float4*) (W + (size_t) r * K + k)), x = __ldg((const float4*) (X + (size_t) m * ldx + k));
+        s = fmaf(w.x, x.x, s); s = fmaf(w.y, x.y, s); s = fmaf(w.z, x.z, s); s = fmaf(w.w, x.w, s);
+    }
+    s = block_sum(s, red);
+    if (threadIdx.x == 0) Y[(size_t) m * rows + r] = s;
 }
 
 // ---------------------------------------------------------------- embedding of M tokens (grid M) + rmsnorm
@@ -560,6 +562,18 @@ __global__ void __launch_bounds__(256) k_ar_res_norm_m(ArMArgs a) {
     ss = block_sum(ss, red);
     const float scale = 1.f / sqrtf(ss / (float) a.D + a.eps);
     for (int i = threadIdx.x; i < a.D; i += blockDim.x) a.XN[o + i] = (a.X[o + i] * scale) * a.w[i];
+}
+// MTP inputs: Y[m] = rmsnorm(m == 0 ? first : rows[m - 1]) * w   (grid M, 256 threads)
+__global__ void __launch_bounds__(256) k_rows_norm(const float* __restrict__ first, const float* __restrict__ rows, int M, int D,
+                                                  float* __restrict__ Y, const float* __restrict__ w, float eps) {
+    __shared__ float red[32];
+    const int m = blockIdx.x;
+    const float* x = m == 0 ? first : rows + (size_t) (m - 1) * D;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+    ss = block_sum(ss, red);
+    const float scale = 1.f / sqrtf(ss / (float) D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) Y[(size_t) m * D + i] = (x[i] * scale) * w[i];
 }
 // own partial sum (when two K halves were used) before the exchange
 __global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size_t n) {

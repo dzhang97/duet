@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     if (mode == "pbench" && argc > 3) o.max_ctx = std::max(o.max_ctx, std::atoi(argv[3]) + 16);
     if (const char* e = std::getenv("QW_BATCH")) o.max_batch = std::atoi(e);
     if (mode == "ckcheck") o.park_bytes = (size_t) 2 << 30;
+    if (std::getenv("QW_NO_MTP")) o.mtp = false;
     if (const char* e = std::getenv("QW_GRAPHS")) o.graphs = std::atoi(e) != 0;
     QwEngine eng;
     std::string err;
@@ -139,6 +140,63 @@ int main(int argc, char** argv) {
         int d = 0; for (int i = 0; i < E; ++i) d += a[i] != b[i];
         std::printf("[qw snapcheck] P=%d S=%d (restored pos %d): %d/%d greedy tokens differ\n", P, S, pos, d, E);
         return d != 0;
+    }
+    if (mode == "spec" || mode == "vcheck") {
+        // qw spec model ids.txt P E nd : greedy plain vs MTP speculative (nd drafts per round)
+        // qw vcheck model ids.txt P M  : verify logits of M tokens vs decode logits (KLD)
+        std::vector<int32_t> ids = read_ids(argv[3]);
+        const int P = std::atoi(argv[4]), E = std::atoi(argv[5]);
+        if (mode == "vcheck") {
+            const int M = E;
+            eng.reset();
+            if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            std::vector<float> dec((size_t) M * V);
+            int32_t t = eng.last_argmax();
+            std::vector<int32_t> toks;
+            for (int i = 0; i < M; ++i) { toks.push_back(t); if (!eng.decode(t, P + i, dec.data() + (size_t) i * V, err)) return 1; t = eng.last_argmax(); }
+            eng.reset();
+            if (!eng.prefill(ids.data(), P, 0, nullptr, err)) return 1;
+            std::vector<float> ver((size_t) M * V); std::vector<int32_t> am(M);
+            if (!eng.verify(toks.data(), M, P, ver.data(), am.data(), err)) { std::fprintf(stderr, "verify: %s\n", err.c_str()); return 1; }
+            std::vector<double> a, b;
+            for (int i = 0; i < M; ++i) {
+                log_softmax(dec.data() + (size_t) i * V, V, a); log_softmax(ver.data() + (size_t) i * V, V, b);
+                double kl = 0, md = 0; int ad = 0;
+                for (int k = 0; k < V; ++k) { kl += std::exp(a[k]) * (a[k] - b[k]); md = std::max(md, (double) std::fabs(dec[(size_t) i * V + k] - ver[(size_t) i * V + k])); if (dec[(size_t) i * V + k] > dec[(size_t) i * V + ad]) ad = k; }
+                std::printf("[qw vcheck] row %d: KLD %.2e max|dlogit| %.2e argmax dec %d ver %d\n", i, kl, md, ad, am[i]);
+            }
+            return 0;
+        }
+        const int nd = argc > 6 ? std::atoi(argv[6]) : 3;
+        eng.reset();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::vector<int32_t> plain;
+        double t0 = now_s();
+        { int32_t t = eng.last_argmax(); for (int i = 0; i < E; ++i) { plain.push_back(t); if (!eng.decode(t, P + i, nullptr, err)) return 1; t = eng.last_argmax(); } }
+        const double t_plain = now_s() - t0;
+        eng.reset();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) return 1;
+        std::vector<int32_t> out;
+        int32_t anchor = eng.last_argmax();
+        int pos = P, rounds = 0, acc = 0;
+        t0 = now_s();
+        while ((int) out.size() < E) {
+            int32_t drafts[16], am[16];
+            if (!eng.spec_round(anchor, pos, nd, drafts, am, nullptr, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            int k = 0;
+            while (k < nd && drafts[k] == am[k]) ++k;
+            if (!eng.commit(k + 1, err)) { std::fprintf(stderr, "commit: %s\n", err.c_str()); return 1; }
+            out.push_back(anchor);
+            for (int i = 0; i < k; ++i) out.push_back(drafts[i]);
+            anchor = am[k];
+            pos += k + 1; ++rounds; acc += k;
+        }
+        const double t_spec = now_s() - t0;
+        out.resize(E);
+        int same = 0; while (same < E && out[same] == plain[same]) ++same;
+        std::printf("[qw spec] P=%d E=%d nd=%d | plain %.2f t/s | spec %.2f t/s (%d rounds, %.2f tok/round, accept %.2f) | identical prefix %d/%d\n",
+                    P, E, nd, E / t_plain, E / t_spec, rounds, (double) E / rounds, (double) acc / (rounds * nd), same, E);
+        return 0;
     }
     if (mode == "pbench") {   // prefill speed: qw pbench model P
         const int P = argc > 3 ? std::atoi(argv[3]) : 512;

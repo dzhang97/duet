@@ -273,14 +273,15 @@ public:
         if (!spec_on || room < 1) return 0;
         live_.push_back(anchor);
         int ml = 0;
-        const int k = lookup_draft(live_, 4, std::min(SpecPolicy::ND_MAX, room), lk, 16384, &ml);
+        const int vmax = engp->max_verify() - 1;
+        const int k = lookup_draft(live_, 4, std::min(std::min(SpecPolicy::ND_MAX, room), vmax), lk, 16384, &ml);
         live_.pop_back();
         lbucket = lookup_bucket(ml);
         SpecPolicy& lp = lpol[lbucket];
         lp.t_plain = pol().t_plain;
         int bl = 0; double br = 0;
         for (int nd = 1; nd <= k; ++nd) { const double r = lp.rate(nd); if (r > br) { br = r; bl = nd; } }
-        const int nd = pol().choose(std::min(7, room));
+        const int nd = pol().choose(std::min(std::min(7, vmax), room));
         const double dr = nd > 0 ? pol().rate(nd) : pol().plain_rate();
         if (bl > 0 && br > dr && br > pol().plain_rate() * 1.03) { lookup = true; return bl; }
         return nd;
