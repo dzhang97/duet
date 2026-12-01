@@ -2085,6 +2085,22 @@ bool InkEngine::parked_alive(int id) const {
     for (const auto& r : p_->parked) if (r.id == id) return true;
     return false;
 }
+
+bool InkEngine::parked_data(int id, const void*& data, size_t& bytes, int& pos) const {
+    for (const auto& r : p_->parked)
+        if (r.id == id) { data = p_->park_mem + r.off; bytes = r.size; pos = r.pos; return true; }
+    return false;
+}
+int InkEngine::import_parked(const void* data, size_t bytes, int pos, std::string& err) {
+    if (!p_->park_mem) { err = "no parking pool"; return 0; }
+    if (pos <= 0 || pos > p_->o.max_ctx || bytes != (size_t) NG * p_->park_gpu_bytes(pos)) { err = "parked record does not match this model / context"; return 0; }
+    size_t off = 0;
+    if (!p_->park_alloc(bytes, off)) { err = "parking pool full"; return 0; }
+    std::memcpy(p_->park_mem + off, data, bytes);
+    Impl::ParkRec r; r.id = p_->park_next++; r.pos = pos; r.off = off; r.size = bytes; r.used = ++p_->park_clock;
+    p_->parked.push_back(r);
+    return r.id;
+}
 void InkEngine::drop_parked(int id) {
     auto& v = p_->parked;
     v.erase(std::remove_if(v.begin(), v.end(), [&](const Impl::ParkRec& r) { return r.id == id; }), v.end());

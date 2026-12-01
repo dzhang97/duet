@@ -37,6 +37,11 @@ target_link_libraries(duet PRIVATE duet_core)
 add_executable(duet-server src/server.cpp)
 target_link_libraries(duet-server PRIVATE duet_core)
 
+# supervisor: one API port, model workers (duet-server) started on demand, prompt caches kept across switches
+find_package(Threads REQUIRED)
+add_executable(duet-daemon src/daemon.cpp)
+target_link_libraries(duet-daemon PRIVATE Threads::Threads)
+
 add_executable(tok_test tools/tok_test.cpp)
 target_link_libraries(tok_test PRIVATE duet_core)
 

@@ -186,6 +186,24 @@ Tests: `qw acc` (KLD vs `llref`, which dumps llama.cpp logits), `qw ckcheck` / `
 in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (tokenizer vs llama.cpp test vectors),
 `chat_test` (rendered prompt).
 
+## Daemon (several models, one endpoint)
+
+`duet-daemon --config models.json` (or `~/start_daemon.sh [MODEL]`) serves every model in `models.json` on one port. The
+request's `"model"` picks the model (names or aliases; unknown names go to the loaded model); `/v1/models` lists all
+of them with their context lengths. Each model runs in a `duet-server` worker process on an internal port; only one
+LLM fits the GPUs, so a request for another model stops the running worker and starts the other (~1 min, the load is
+disk-bound).
+
+* Prompt caches survive switches and restarts: a worker started with `--cache-file` restores it after loading, and on
+  SIGTERM / SIGINT (after the running request) or `POST /admin/save` parks every checkpoint and writes all parked
+  sequences there (Qwen agent conversation of 6k tokens: ~1 GB, 1.5 s). The daemon passes
+  `cache/<model>.cache`; returning to a model restores its conversations from host memory instead of prefilling them.
+  Files are tied to the model file (path, size, mtime) and the context size.
+* Scheduling: one request at a time; the next is the oldest request for the loaded model unless the oldest request
+  overall has waited `max_wait` seconds (then that one, switching models). `POST /v1/daemon/load {"model": ...}`
+  preloads a model; `GET /v1/daemon/status` shows the loaded model and queue.
+* The worker gets SIGTERM if the daemon dies; stopping the daemon saves the loaded model's cache.
+
 ## Limitations / next
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as

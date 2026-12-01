@@ -17,6 +17,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -39,6 +41,7 @@
 #include "chat_format.h"
 #include "gguf.h"
 #include "llm.h"
+#include "http.h"
 #include "jsonv.h"
 #include "spec.h"
 #include "tokenizer.h"
@@ -49,98 +52,6 @@ namespace {
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 long long unix_time() { return (long long) std::time(nullptr); }
-
-// ---------------------------------------------------------------- HTTP
-struct HttpReq { std::string method, path; std::map<std::string, std::string> headers; std::string body; };
-
-bool send_all(int fd, const std::string& s) {
-    size_t off = 0;
-    while (off < s.size()) {
-        const ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
-        if (n <= 0) return false;
-        off += (size_t) n;
-    }
-    return true;
-}
-bool read_request(int fd, HttpReq& r) {
-    std::string buf;
-    char tmp[8192];
-    size_t hdr_end = std::string::npos;
-    while (hdr_end == std::string::npos) {
-        const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
-        if (n <= 0) return false;
-        buf.append(tmp, (size_t) n);
-        hdr_end = buf.find("\r\n\r\n");
-        if (buf.size() > (1u << 20) && hdr_end == std::string::npos) return false;
-    }
-    const std::string head = buf.substr(0, hdr_end);
-    size_t p = head.find("\r\n");
-    const std::string line = head.substr(0, p);
-    const size_t s1 = line.find(' '), s2 = line.find(' ', s1 + 1);
-    if (s1 == std::string::npos || s2 == std::string::npos) return false;
-    r.method = line.substr(0, s1);
-    r.path = line.substr(s1 + 1, s2 - s1 - 1);
-    const size_t q = r.path.find('?');
-    if (q != std::string::npos) r.path.resize(q);
-    while (p != std::string::npos && p < head.size()) {
-        const size_t e = head.find("\r\n", p + 2);
-        const std::string h = head.substr(p + 2, (e == std::string::npos ? head.size() : e) - p - 2);
-        const size_t c = h.find(':');
-        if (c != std::string::npos) {
-            std::string k = h.substr(0, c), v = h.substr(c + 1);
-            for (auto& ch : k) ch = (char) std::tolower((unsigned char) ch);
-            v.erase(0, v.find_first_not_of(' '));
-            r.headers[k] = v;
-        }
-        p = e;
-    }
-    size_t clen = 0;
-    if (r.headers.count("content-length")) clen = (size_t) std::strtoull(r.headers["content-length"].c_str(), nullptr, 10);
-    if (clen > (256u << 20)) return false;
-    r.body = buf.substr(hdr_end + 4);
-    while (r.body.size() < clen) {
-        const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
-        if (n <= 0) return false;
-        r.body.append(tmp, (size_t) n);
-    }
-    r.body.resize(std::min(r.body.size(), clen));
-    return true;
-}
-const char* status_text(int code) {
-    switch (code) {
-        case 200: return "OK"; case 400: return "Bad Request"; case 404: return "Not Found";
-        case 413: return "Payload Too Large"; case 500: return "Internal Server Error"; default: return "Error";
-    }
-}
-const char* kCors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-void respond(int fd, int code, const std::string& body, const char* ctype = "application/json") {
-    std::string h = "HTTP/1.1 " + std::to_string(code) + " " + status_text(code) + "\r\nContent-Type: " + ctype +
-                    "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + kCors + "Connection: close\r\n\r\n";
-    send_all(fd, h + body);
-}
-void respond_error(int fd, int code, const std::string& msg, const char* type = "invalid_request_error") {
-    JV e = JV::obj(), o = JV::obj();
-    o.set("message", JV::str(msg)); o.set("type", JV::str(type));
-    e.set("error", o);
-    respond(fd, code, e.dump());
-}
-struct Sse {
-    int fd;
-    bool ok = true;
-    void begin() {
-        ok = send_all(fd, std::string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n") + kCors +
-                              "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    }
-    bool chunk(const std::string& data) {
-        if (!ok) return false;
-        char hex[16];
-        std::snprintf(hex, sizeof hex, "%zx\r\n", data.size());
-        ok = send_all(fd, std::string(hex) + data + "\r\n");
-        return ok;
-    }
-    bool event(const std::string& json) { return chunk("data: " + json + "\n\n"); }
-    void end() { if (ok) { chunk("data: [DONE]\n\n"); send_all(fd, "0\r\n\r\n"); } }
-};
 
 // ---------------------------------------------------------------- sampling
 // ---------------------------------------------------------------- engine service (one live sequence)
@@ -388,6 +299,88 @@ private:
     }
 public:
     int park_min_ = 1024;
+    // ------------------------------------------------ prompt-cache persistence (model switches, restarts)
+    // File: "DUETCACHE1", identity string, then records {ntok, toks, nlogits, logits, pos, nbytes, engine bytes}. On save
+    // every checkpoint of >= park_min tokens is parked first, so the file holds all reusable prefixes; on load the
+    // records become parked sequences again (restored bit-exactly by the next request that starts with one).
+    std::string cache_id;
+    bool save_cache(const std::string& path, std::string& err) {
+        for (Ckpt& c : ck_) {
+            if ((int) c.toks.size() < park_min_) continue;
+            bool have = false;
+            for (const Parked& q : pk_) if (q.toks == c.toks && engp->parked_alive(q.id)) have = true;
+            if (have) continue;
+            const int id = engp->park_checkpoint(c.slot, err);
+            if (id) pk_.push_back(Parked{id, c.toks, c.logits});
+        }
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
+        const std::string tmp = path + ".tmp";
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) { err = "cannot write " + tmp; return false; }
+        bool ok = true;
+        auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
+        auto W32 = [&](uint32_t v) { W(&v, 4); };
+        W("DUETCACHE1", 10);
+        W32((uint32_t) cache_id.size()); W(cache_id.data(), cache_id.size());
+        W32((uint32_t) pk_.size());
+        size_t total = 0;
+        for (const Parked& q : pk_) {
+            const void* d = nullptr; size_t n = 0; int pos = 0;
+            if (!engp->parked_data(q.id, d, n, pos)) { ok = false; break; }
+            W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
+            W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
+            W32((uint32_t) pos);
+            const uint64_t n64 = n; W(&n64, 8); W(d, n);
+            total += n;
+        }
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); err = "write failed: " + path; return false; }
+        std::fprintf(stderr, "[duet-server] prompt cache saved: %zu sequences, %.1f MiB -> %s\n", pk_.size(), total / 1048576.0, path.c_str());
+        return true;
+    }
+    bool load_cache(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return true;   // nothing saved yet
+        bool ok = true;
+        auto R = [&](void* p, size_t n) { if (ok && n && std::fread(p, 1, n, f) != n) ok = false; };
+        auto R32 = [&]() { uint32_t v = 0; R(&v, 4); return v; };
+        char magic[10] = {};
+        R(magic, 10);
+        const uint32_t idn = R32();
+        std::string id(idn < 4096 ? idn : 0, '\0');
+        if (idn >= 4096) ok = false;
+        R(id.data(), id.size());
+        if (!ok || std::memcmp(magic, "DUETCACHE1", 10) != 0 || id != cache_id) {
+            std::fclose(f);
+            std::fprintf(stderr, "[duet-server] prompt cache %s is for a different model or settings; ignored\n", path.c_str());
+            return false;
+        }
+        const uint32_t nrec = R32();
+        std::vector<uint8_t> buf;
+        int loaded = 0;
+        for (uint32_t i = 0; ok && i < nrec; ++i) {
+            Parked q{0, {}, {}};
+            const uint32_t nt = R32(); if (nt > (1u << 24)) { ok = false; break; }
+            q.toks.resize(nt); R(q.toks.data(), q.toks.size() * 4);
+            const uint32_t nl = R32(); if (nl > (1u << 24)) { ok = false; break; }
+            q.logits.resize(nl); R(q.logits.data(), q.logits.size() * 4);
+            const int pos = (int) R32();
+            uint64_t n = 0; R(&n, 8);
+            if (!ok || n > ((uint64_t) 64 << 30)) { ok = false; break; }
+            buf.resize(n); R(buf.data(), n);
+            if (!ok) break;
+            std::string e2;
+            const int pid = engp->import_parked(buf.data(), n, pos, e2);
+            if (!pid) { std::fprintf(stderr, "[duet-server] prompt cache record %u: %s\n", i, e2.c_str()); continue; }
+            q.id = pid;
+            pk_.push_back(std::move(q));
+            ++loaded;
+        }
+        std::fclose(f);
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
+        std::fprintf(stderr, "[duet-server] prompt cache restored: %d of %u sequences from %s%s\n", loaded, nrec, path.c_str(), ok ? "" : " (truncated file)");
+        return true;
+    }
 private:
     uint64_t tick_ = 0;
     int nslots_ = 4;
@@ -417,6 +410,8 @@ public:
     void set_slots(int n) { nslots_ = n; }
 };
 
+std::string g_cache_file;
+std::atomic<bool> g_ready{false};
 Service* g_svc = nullptr;
 
 std::string rand_id(const char* prefix) {
@@ -1045,6 +1040,13 @@ void handle_conn(int fd) {
     try {
         if (r.method == "OPTIONS") respond(fd, 204, "");
         else if (r.method == "GET" && (r.path == "/health" || r.path == "/v1/health")) respond(fd, 200, "{\"status\":\"ok\"}");
+        else if (r.method == "POST" && r.path == "/admin/save") {
+            std::lock_guard<std::mutex> lock(g_svc->mu);
+            std::string e;
+            if (g_cache_file.empty()) respond(fd, 400, "{\"error\":\"no --cache-file\"}");
+            else if (!g_svc->save_cache(g_cache_file, e)) respond(fd, 500, "{\"error\":\"" + e + "\"}");
+            else respond(fd, 200, "{\"status\":\"saved\"}");
+        }
         else if (r.method == "GET" && r.path == "/v1/models") {
             JV m = JV::obj(); m.set("id", JV::str(g_svc->model_name)); m.set("object", JV::str("model"));
             m.set("created", JV::num(unix_time())); m.set("owned_by", JV::str("duet"));
@@ -1069,7 +1071,25 @@ void handle_conn(int fd) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string pack, tok_path, host = "127.0.0.1", name;
+    // SIGTERM / SIGINT: blocked in every thread (set before CUDA starts its own threads) and handled by one waiter: while
+    // loading, exit at once; once serving, finish the running request, save the prompt cache (--cache-file), exit
+    {
+        sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+        pthread_sigmask(SIG_BLOCK, &ss, nullptr);
+        std::thread([ss] {
+            int sig = 0;
+            sigwait(&ss, &sig);
+            std::fprintf(stderr, "[duet-server] signal %d: shutting down\n", sig);
+            if (g_ready) {
+                std::lock_guard<std::mutex> lock(g_svc->mu);
+                std::string e;
+                if (!g_cache_file.empty() && !g_svc->save_cache(g_cache_file, e)) std::fprintf(stderr, "[duet-server] cache save: %s\n", e.c_str());
+            }
+            std::fflush(stderr);
+            _exit(0);
+        }).detach();
+    }
+    std::string pack, tok_path, host = "127.0.0.1", name, cache_file;
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
     Service* svc = new Service();
@@ -1079,6 +1099,7 @@ int main(int argc, char** argv) {
         auto next = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
         if (a == "--pack" || a == "--model" || a == "-m") pack = next();
         else if (a == "--tokenizer") tok_path = next();
+        else if (a == "--cache-file") cache_file = next();
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
@@ -1098,7 +1119,7 @@ int main(int argc, char** argv) {
     if (pack.empty() || (is_strata && tok_path.empty())) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
-                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS]\n"
+                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-file F]\n"
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
@@ -1151,6 +1172,16 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[duet-server] sampling defaults: temp %.2f top_p %.2f top_k %d min_p %.2f, chat format %s\n",
                  svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->fmt->name());
 
+    // prompt cache persistence: restore now, save on SIGTERM / SIGINT (after the running request) and on POST /admin/save
+    {
+        struct stat st{};
+        if (::stat(pack.c_str(), &st) == 0)
+            svc->cache_id = std::string(is_strata ? "inkling " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
+                            std::to_string((long long) st.st_mtime) + " ctx " + std::to_string(ctx);
+        if (!cache_file.empty()) svc->load_cache(cache_file);
+        g_cache_file = cache_file;
+        g_ready = true;
+    }
     signal(SIGPIPE, SIG_IGN);
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

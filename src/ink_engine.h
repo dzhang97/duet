@@ -66,6 +66,9 @@ public:
     bool restore_parked(int id, int& pos, std::string& err);   // the live state becomes that sequence at its position
     bool parked_alive(int id) const;
     void drop_parked(int id);
+    // cache persistence: a parked record's bytes (valid until the pool changes) and re-import of such bytes (0: failed)
+    bool parked_data(int id, const void*& data, size_t& bytes, int& pos) const;
+    int import_parked(const void* data, size_t bytes, int pos, std::string& err);
     // argmax of the last decode's logits, computed on the GPUs
     int32_t last_argmax();
 

@@ -1,0 +1,26 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "worker_port": 18080,
+  "server": "build/duet-server",
+  "cache_dir": "cache",
+  "default": "inkling-2-mini",
+  "max_wait": 120,
+  "load_timeout": 900,
+  "models": [
+    { "name": "inkling-2-mini", "aliases": ["inkling"],
+      "args": ["--model", "../models/Inkling-2-Mini/Inkling-2-Mini-SQ-20.strata",
+               "--tokenizer", "../models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+               "--ctx", "131072", "--batch", "2048", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
+    { "name": "inkling-2-mini-abliterated", "aliases": ["inkling-abliterated"],
+      "args": ["--model", "../models/Inkling-2-Mini/Inkling-2-Mini-SQ-20-abliterated.strata",
+               "--tokenizer", "../models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+               "--ctx", "131072", "--batch", "2048", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
+    { "name": "qwen3.8-27b", "aliases": ["qwen"],
+      "args": ["--model", "../llama.cpp-p100/models/Qwen3.8-27B-Q6_K.gguf",
+               "--ctx", "49152", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
+    { "name": "qwen3.8-27b-abliterated", "aliases": ["qwen-abliterated"],
+      "args": ["--model", "../models/Qwen3.8-27B/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf",
+               "--ctx", "65536", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] }
+  ]
+}
