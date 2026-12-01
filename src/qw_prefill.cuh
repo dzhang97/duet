@@ -333,6 +333,92 @@ __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restric
     }
 }
 
+// small chunks (M <= 16): 16 tokens x 128 rows per block, thread tile 1 token x 8 rows; same weight decode / flush per
+// 32 k as k_pgemm2 (identical numerics), streaming-bound.
+__global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restrict__ Xh) {
+    constexpr int BM = 16, BN = 128;
+    __shared__ __align__(16) __half As[2][32][BM];
+    __shared__ __align__(16) __half Bs[2][32][BN];
+    __shared__ __align__(16) float Ds[2][BN];
+    int seg = 0;
+    while (seg + 1 < a.nseg && (int) blockIdx.x >= a.s[seg + 1].tile0) ++seg;
+    const PSeg& S = a.s[seg];
+    const int n0 = ((int) blockIdx.x - S.tile0) * BN, m0 = blockIdx.y * BM;
+    const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    const int K = a.K, nch = K >> 5;
+    const int ar = (t & 63) >> 2, ak = (t & 3) * 8, br = t >> 1, hb = t & 1;
+    const bool aload = t < 64;
+    const bool arow_ok = aload && m0 + ar < a.M;
+    const __half* Ap = Xh + (size_t) (m0 + ar) * a.ldx + ak;
+    const bool brow_ok = n0 + br < S.rows;
+    const size_t wbase = (size_t) (brow_ok ? n0 + br : 0) * nch;
+    uint4 ra; uint32_t w0, w1, w2; uint32_t rs; float rd;
+    auto load = [&](int c) {
+        ra = arow_ok ? __ldg((const uint4*) (Ap + c * 32)) : make_uint4(0, 0, 0, 0);
+        const uint4 A4 = __ldg(S.A + wbase + c);
+        if (hb == 0) { w0 = A4.x; w1 = A4.y; w2 = A4.z; }
+        else { const uint2 B2 = __ldg(S.B + wbase + c); w0 = A4.w; w1 = B2.x; w2 = B2.y; }
+        rs = __ldg(S.S + wbase + c);
+        rd = __ldg(S.D + (wbase + c) / 8);
+    };
+    auto store = [&](int b) {
+        if (aload) {
+            const __half* ah = (const __half*) &ra;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) As[b][ak + i][ar] = ah[i];
+        }
+        int q[16];
+        p3_group_q(w0, w1, w2, q);
+        const float sc = (float) (int) (int8_t) (hb ? (rs >> 8) : (rs & 0xFF)) * (1.f / 4096.f);
+#pragma unroll
+        for (int i = 0; i < 16; i += 2) {
+            const uint32_t w = (uint32_t) q[i] | ((uint32_t) q[i + 1] << 16) | 0x64006400u;
+            const __half2 h = *(const __half2*) &w;
+            const float2 f = __half22float2(h);
+            const float v0 = (f.x - 1056.f) * sc, v1 = (f.y - 1056.f) * sc;
+            Bs[b][hb * 16 + i][br] = brow_ok ? __float2half_rn(v0) : __float2half_rn(0.f);
+            Bs[b][hb * 16 + i + 1][br] = brow_ok ? __float2half_rn(v1) : __float2half_rn(0.f);
+        }
+        if (hb == 0) Ds[b][br] = brow_ok ? rd * 4096.f : 0.f;
+    };
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+    load(0); store(0);
+    __syncthreads();
+    int buf = 0;
+    for (int c = 0; c < nch; ++c) {
+        const bool more = c + 1 < nch;
+        if (more) load(c + 1);
+        __half2 p[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[j] = __float2half2_rn(0.f);
+#pragma unroll
+        for (int kk = 0; kk < 32; ++kk) {
+            const __half av = As[buf][kk][ty];
+            const __half2 a2 = __halves2half2(av, av);
+            const uint2 b0 = *(const uint2*) &Bs[buf][kk][tx * 4];
+            const uint2 b1 = *(const uint2*) &Bs[buf][kk][64 + tx * 4];
+            p[0] = __hfma2(a2, *(const __half2*) &b0.x, p[0]); p[1] = __hfma2(a2, *(const __half2*) &b0.y, p[1]);
+            p[2] = __hfma2(a2, *(const __half2*) &b1.x, p[2]); p[3] = __hfma2(a2, *(const __half2*) &b1.y, p[3]);
+        }
+        const float4 s0 = *(const float4*) &Ds[buf][tx * 4];
+        const float4 s1 = *(const float4*) &Ds[buf][64 + tx * 4];
+        const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(p[j]); acc[2 * j] = fmaf(f.x, sv[2 * j], acc[2 * j]); acc[2 * j + 1] = fmaf(f.y, sv[2 * j + 1], acc[2 * j + 1]); }
+        if (more) { store(buf ^ 1); __syncthreads(); buf ^= 1; }
+    }
+    const int m = m0 + ty;
+    if (m < a.M) {
+        float* y = S.y + (size_t) m * S.rows;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);
+            if (n < S.rows) y[n] = acc[j];
+        }
+    }
+}
 __global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
     const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i + 3 < n) {
@@ -405,6 +491,39 @@ __global__ void __launch_bounds__(256) k_res_norm_m(float* __restrict__ X, const
     const float scale = 1.f / sqrtf(ss / (float) D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) XN[o + i] = (X[o + i] * scale) * w[i];
 }
+// small chunks: kernel all-reduce through P2P stores, one block per row with its own flag (flags [2][rows]):
+// X[m] += P[m] + peer P[m]; XN[m] = rmsnorm(X[m]) * w. seq is a host counter (strictly increasing per call).
+struct ArMArgs { const float* P; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
+                 unsigned seq; int buf; int D; int maxM; float* X; float* XN; const float* w; float eps; };
+__global__ void __launch_bounds__(256) k_ar_res_norm_m(ArMArgs a) {
+    __shared__ float red[32];
+    const int m = blockIdx.x;
+    const size_t o = (size_t) m * a.D;
+    float* pr = a.peer_recv + (size_t) a.buf * a.maxM * a.D + o;
+    const float* orc = a.own_recv + (size_t) a.buf * a.maxM * a.D + o;
+    for (int i = threadIdx.x * 4; i < a.D; i += blockDim.x * 4) {
+        const float4 v = *(const float4*) (a.P + o + i);
+        asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(pr + i), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile unsigned*) (a.peer_flag + a.buf * a.maxM + m) = a.seq;
+        unsigned v;
+        do { v = *(volatile unsigned*) (a.own_flag + a.buf * a.maxM + m); } while (v < a.seq);
+        __threadfence();
+    }
+    __syncthreads();
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < a.D; i += blockDim.x) {
+        const float xv = a.X[o + i] + (a.P[o + i] + *(volatile const float*) (orc + i));
+        a.X[o + i] = xv;
+        ss += xv * xv;
+    }
+    ss = block_sum(ss, red);
+    const float scale = 1.f / sqrtf(ss / (float) a.D + a.eps);
+    for (int i = threadIdx.x; i < a.D; i += blockDim.x) a.XN[o + i] = (a.X[o + i] * scale) * a.w[i];
+}
 // own partial sum (when two K halves were used) before the exchange
 __global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -413,18 +532,22 @@ __global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size
 
 // ---------------------------------------------------------------- Gated DeltaNet over a chunk
 // conv: one thread per channel, sequential over the M tokens; QKV[m][C] -> OUT[m][C]; history (3 x C) advances.
-__global__ void k_gdn_conv_m(const float* __restrict__ QKV, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ OUT, int C, int M) {
+// snap (0 < snap <= M): the history after `snap` tokens is also written to snap_hist
+__global__ void k_gdn_conv_m(const float* __restrict__ QKV, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ OUT, int C, int M,
+                             int snap = 0, float* __restrict__ snap_hist = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float4 wc = ((const float4*) w)[c];
     float h0 = hist[c], h1 = hist[C + c], h2 = hist[2 * C + c];
     for (int m = 0; m < M; ++m) {
+        if (m == snap && snap_hist) { snap_hist[c] = h0; snap_hist[C + c] = h1; snap_hist[2 * C + c] = h2; }
         const float xv = QKV[(size_t) m * C + c];
         float s = 0.f;
         s += h0 * wc.x; s += h1 * wc.y; s += h2 * wc.z; s += xv * wc.w;
         OUT[(size_t) m * C + c] = s / (1.f + expf(-s));
         h0 = h1; h1 = h2; h2 = xv;
     }
+    if (snap == M && snap_hist) { snap_hist[c] = h0; snap_hist[C + c] = h1; snap_hist[2 * C + c] = h2; }
     hist[c] = h0; hist[C + c] = h1; hist[2 * C + c] = h2;
 }
 // scan: one block per local value head (512 threads, same layout as k_gdn_step), state in registers across the tokens.
@@ -506,7 +629,8 @@ __global__ void __launch_bounds__(128) k_gdn_prep_m(GdnPrepArgs a) {
         a.db[(size_t) m * a.nvh + h] = make_float2(expf(sp * a.A[h]), 1.f / (1.f + expf(-a.beta[(size_t) m * a.nvh + h])));
     }
 }
-struct GdnScan2Args { const float* qn; const float* kn; const float2* db; const float* qkv; float* S; float* o; int nkh; int nvh; int C; int M; };
+struct GdnScan2Args { const float* qn; const float* kn; const float2* db; const float* qkv; float* S; float* o; int nkh; int nvh; int C; int M;
+                      int snap; float* snap_S; };   // snap (0 < snap <= M): state after `snap` tokens also to snap_S
 __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
     __shared__ float q[2][128], k[2][128], part[2][4][128];
     const int h = blockIdx.x, t = threadIdx.x, j = t & 127, qq = t >> 7;
@@ -522,6 +646,10 @@ __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
     float vv = a.qkv[vo];
     __syncthreads();
     for (int m = 0; m < a.M; ++m) {
+        if (m == a.snap && a.snap_S) {
+#pragma unroll
+            for (int r = 0; r < 32; ++r) a.snap_S[(size_t) h * 128 * 128 + (qq * 32 + r) * 128 + j] = s[r];
+        }
         const int b = m & 1;
         // prefetch token m + 1 into the other buffers
         float vn = 0.f; float2 dbn = dbv;
@@ -545,6 +673,10 @@ __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
         __syncthreads();
         if (t < 128) a.o[(size_t) m * a.nvh * 128 + h * 128 + j] = (((part[1][0][j] + part[1][1][j]) + part[1][2][j]) + part[1][3][j]) * (1.f / sqrtf(128.f));
         dbv = dbn; vv = vn;
+    }
+    if (a.snap == a.M && a.snap_S) {
+#pragma unroll
+        for (int r = 0; r < 32; ++r) a.snap_S[(size_t) h * 128 * 128 + (qq * 32 + r) * 128 + j] = s[r];
     }
 #pragma unroll
     for (int r = 0; r < 32; ++r) S[(qq * 32 + r) * 128 + j] = s[r];

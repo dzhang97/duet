@@ -19,6 +19,7 @@ add_library(duet_core STATIC
   src/pack.cpp
   src/tokenizer.cpp
   src/chat.cpp
+  src/qwen_chat.cpp
   src/ink_engine.cu
   src/gguf.cpp
   src/qw_engine.cu
@@ -41,3 +42,6 @@ target_link_libraries(tok_test PRIVATE duet_core)
 
 add_executable(qw tools/qw_main.cpp)
 target_link_libraries(qw PRIVATE duet_core)
+
+add_executable(chat_test tools/chat_test.cpp)
+target_link_libraries(chat_test PRIVATE duet_core)

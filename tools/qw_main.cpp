@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
     if (mode == "acc" && argc > 5) o.max_ctx = std::atoi(argv[5]);
     if (mode == "pbench" && argc > 3) o.max_ctx = std::max(o.max_ctx, std::atoi(argv[3]) + 16);
     if (const char* e = std::getenv("QW_BATCH")) o.max_batch = std::atoi(e);
+    if (mode == "ckcheck") o.park_bytes = (size_t) 2 << 30;
     if (const char* e = std::getenv("QW_GRAPHS")) o.graphs = std::atoi(e) != 0;
     QwEngine eng;
     std::string err;
@@ -89,6 +90,55 @@ int main(int argc, char** argv) {
                     first, n, kld_sum / n, p99, kld_max, 100.0 * top1 / n, std::exp(nll_ref / n), std::exp(nll_got / n), nonfinite,
                     t1 - t0, first / (t1 - t0), now_s() - t1);
         return 0;
+    }
+    if (mode == "ckcheck") {   // qw ckcheck model ids.txt P E : checkpoint / parking round trips must reproduce greedy decode
+        std::vector<int32_t> ids = read_ids(argv[3]);
+        const int P = argc > 4 ? std::atoi(argv[4]) : 512, E = argc > 5 ? std::atoi(argv[5]) : 32;
+        auto run = [&](std::vector<int32_t>& out) {
+            int32_t t = eng.last_argmax();
+            out.clear();
+            for (int i = 0; i < E; ++i) { out.push_back(t); if (!eng.decode(t, P + i, nullptr, err)) return false; t = eng.last_argmax(); }
+            return true;
+        };
+        std::vector<int32_t> a, b, c;
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err) || !eng.save_checkpoint(0, P, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const int32_t first = eng.last_argmax();
+        if (!run(a)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int pos = 0;
+        if (!eng.restore_checkpoint(0, pos, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        // last_argmax refers to the last decode: re-seed with the first token
+        std::vector<int32_t> tmp = {first};
+        { int32_t t = first; b.clear(); for (int i = 0; i < E; ++i) { b.push_back(t); if (!eng.decode(t, P + i, nullptr, err)) return 1; t = eng.last_argmax(); } }
+        const int id = eng.park_checkpoint(0, err);
+        if (!id) { std::fprintf(stderr, "park failed: %s\n", err.c_str()); return 1; }
+        // overwrite everything with another prompt
+        eng.reset();
+        std::vector<int32_t> other(ids.begin() + 100, ids.begin() + 100 + P);
+        if (!eng.prefill(other.data(), P, 0, nullptr, err)) return 1;
+        if (!eng.restore_parked(id, pos, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        { int32_t t = first; c.clear(); for (int i = 0; i < E; ++i) { c.push_back(t); if (!eng.decode(t, P + i, nullptr, err)) return 1; t = eng.last_argmax(); } }
+        int db = 0, dc = 0;
+        for (int i = 0; i < E; ++i) { db += a[i] != b[i]; dc += a[i] != c[i]; }
+        std::printf("[qw ckcheck] P=%d E=%d restored-checkpoint mismatches %d, parked mismatches %d (pos %d)\n", P, E, db, dc, pos);
+        return db || dc;
+    }
+    if (mode == "snapcheck") {   // qw snapcheck model ids.txt P S E : snapshot at S inside a P-token prefill
+        std::vector<int32_t> ids = read_ids(argv[3]);
+        const int P = std::atoi(argv[4]), S = std::atoi(argv[5]), E = argc > 6 ? std::atoi(argv[6]) : 32;
+        auto gen = [&](std::vector<int32_t>& out) {
+            int32_t t = eng.last_argmax(); out.clear();
+            for (int i = 0; i < E; ++i) { out.push_back(t); if (!eng.decode(t, P + i, nullptr, err)) return false; t = eng.last_argmax(); }
+            return true;
+        };
+        std::vector<int32_t> a, b;
+        eng.reset();
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err, S, 1) || !gen(a)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int pos = 0;
+        if (!eng.restore_checkpoint(1, pos, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (!eng.prefill(ids.data() + S, P - S, S, nullptr, err) || !gen(b)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int d = 0; for (int i = 0; i < E; ++i) d += a[i] != b[i];
+        std::printf("[qw snapcheck] P=%d S=%d (restored pos %d): %d/%d greedy tokens differ\n", P, S, pos, d, E);
+        return d != 0;
     }
     if (mode == "pbench") {   // prefill speed: qw pbench model P
         const int P = argc > 3 ? std::atoi(argv[3]) : 512;

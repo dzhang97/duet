@@ -1,0 +1,86 @@
+// llm.h - the engine interface the server uses, with adapters for the Inkling (.strata) and Qwen3.5/3.8 (GGUF) engines.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "ink_engine.h"
+#include "qw_engine.h"
+
+namespace duet {
+
+class LlmEngine {
+public:
+    virtual ~LlmEngine() = default;
+    virtual int vocab() const = 0;
+    virtual bool decode(int32_t token, int pos, float* logits, std::string& err) = 0;
+    virtual bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) = 0;
+    // prefill that also leaves a checkpoint of the state after tokens [0, snap_pos) in slot snap_slot
+    virtual bool prefill_snap(const int32_t* tokens, int n, int pos, float* logits, int snap_pos, int snap_slot, std::string& err) {
+        const int k = snap_pos - pos;
+        if (k <= 0 || k >= n) return prefill(tokens, n, pos, logits, err);
+        std::string e2;
+        if (!prefill(tokens, k, pos, nullptr, err) || !save_checkpoint(snap_slot, snap_pos, err)) return false;
+        return prefill(tokens + k, n - k, snap_pos, logits, err);
+    }
+    virtual int32_t last_argmax() = 0;
+    virtual void reset() = 0;
+    virtual bool save_checkpoint(int slot, int pos, std::string& err) = 0;
+    virtual bool restore_checkpoint(int slot, int& pos, std::string& err) = 0;
+    virtual int park_checkpoint(int slot, std::string& err) = 0;
+    virtual bool restore_parked(int id, int& pos, std::string& err) = 0;
+    virtual bool parked_alive(int id) const = 0;
+    virtual void drop_parked(int id) = 0;
+    // speculative decoding (engines without it: has_drafter() false and can_verify() false)
+    virtual bool has_drafter() const { return false; }
+    virtual bool can_verify() const { return false; }
+    virtual bool prepare_speculative(std::string& err) { err = "no speculative decoding"; return false; }
+    virtual bool verify(const int32_t*, int, int, float*, int32_t*, std::string& err) { err = "no verify"; return false; }
+    virtual bool commit(int, std::string& err) { err = "no verify"; return false; }
+    virtual bool spec_round(int32_t, int, int, int32_t*, int32_t*, float*, std::string& err) { err = "no drafter"; return false; }
+};
+
+class InkLlm : public LlmEngine {
+public:
+    InkEngine e;
+    int vocab() const override { return e.config().vocab; }
+    bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
+    bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
+    int32_t last_argmax() override { return e.last_argmax(); }
+    void reset() override { e.reset(); }
+    bool save_checkpoint(int s, int pos, std::string& err) override { return e.save_checkpoint(s, pos, err); }
+    bool restore_checkpoint(int s, int& pos, std::string& err) override { return e.restore_checkpoint(s, pos, err); }
+    int park_checkpoint(int s, std::string& err) override { return e.park_checkpoint(s, err); }
+    bool restore_parked(int id, int& pos, std::string& err) override { return e.restore_parked(id, pos, err); }
+    bool parked_alive(int id) const override { return e.parked_alive(id); }
+    void drop_parked(int id) override { e.drop_parked(id); }
+    bool has_drafter() const override { return e.has_drafter(); }
+    bool can_verify() const override { return true; }
+    bool prepare_speculative(std::string& err) override { return e.prepare_speculative(err); }
+    bool verify(const int32_t* t, int m, int pos, float* l, int32_t* am, std::string& err) override { return e.verify(t, m, pos, l, am, err); }
+    bool commit(int n, std::string& err) override { return e.commit(n, err); }
+    bool spec_round(int32_t a, int pos, int nd, int32_t* d, int32_t* am, float* l, std::string& err) override {
+        return e.spec_round(a, pos, nd, d, am, l, err);
+    }
+};
+
+class QwLlm : public LlmEngine {
+public:
+    QwEngine e;
+    int vocab() const override { return e.config().vocab; }
+    bool prefill_snap(const int32_t* t, int n, int pos, float* l, int sp, int ss, std::string& err) override {
+        return e.prefill(t, n, pos, l, err, sp, ss);
+    }
+    bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
+    bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
+    int32_t last_argmax() override { return e.last_argmax(); }
+    void reset() override { e.reset(); }
+    bool save_checkpoint(int s, int pos, std::string& err) override { return e.save_checkpoint(s, pos, err); }
+    bool restore_checkpoint(int s, int& pos, std::string& err) override { return e.restore_checkpoint(s, pos, err); }
+    int park_checkpoint(int s, std::string& err) override { return e.park_checkpoint(s, err); }
+    bool restore_parked(int id, int& pos, std::string& err) override { return e.restore_parked(id, pos, err); }
+    bool parked_alive(int id) const override { return e.parked_alive(id); }
+    void drop_parked(int id) override { e.drop_parked(id); }
+};
+
+}  // namespace duet

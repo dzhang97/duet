@@ -29,6 +29,8 @@ struct QwConfig {
 struct QwOpts {
     int max_ctx = 8192;
     int max_batch = 1024;
+    int max_checkpoints = 4;
+    size_t park_bytes = 0;    // pinned host memory for parked sequences (0: none)
     bool graphs = true;
     bool verbose = true;
 };
@@ -41,10 +43,20 @@ public:
     const QwConfig& config() const;
     // one token at `pos` (in order). logits (host, vocab floats) optional
     bool decode(int32_t token, int pos, float* logits, std::string& err);
-    // n tokens at [pos, pos + n); logits of the last one (optional)
-    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err);
+    // n tokens at [pos, pos + n); logits of the last one (optional). snap_pos in (pos, pos + n): the recurrent state
+    // after tokens [0, snap_pos) is also stored in checkpoint slot snap_slot (taken inside the forward, no extra pass).
+    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, int snap_pos = -1, int snap_slot = -1);
     int32_t last_argmax();
     void reset();
+    // Checkpoints: the recurrent state (GDN conv history + state) at `pos`; valid while the live sequence still shares
+    // tokens [0, pos) with the one it was taken from (attention KV of those positions is append-only, not copied).
+    bool save_checkpoint(int slot, int pos, std::string& err);
+    bool restore_checkpoint(int slot, int& pos, std::string& err);
+    // Parking: checkpoint `slot` plus the attention KV of [0, pos) into host memory (LRU pool); id > 0 or 0 if it does not fit
+    int park_checkpoint(int slot, std::string& err);
+    bool restore_parked(int id, int& pos, std::string& err);
+    bool parked_alive(int id) const;
+    void drop_parked(int id);
 
 private:
     struct Impl;

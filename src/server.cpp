@@ -36,7 +36,9 @@
 #include <vector>
 
 #include "chat.h"
-#include "ink_engine.h"
+#include "chat_format.h"
+#include "gguf.h"
+#include "llm.h"
 #include "jsonv.h"
 #include "spec.h"
 #include "tokenizer.h"
@@ -148,7 +150,8 @@ struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; boo
 
 class Service {
 public:
-    InkEngine eng;
+    std::unique_ptr<LlmEngine> engp;
+    std::unique_ptr<ChatFormat> fmt;
     Tokenizer tk;
     std::string model_name = "inkling-2-mini";
     SampleParams defaults;
@@ -164,29 +167,36 @@ public:
             size_t i = 0; while (i < a.size() && i < b.size() && a[i] == b[i]) ++i; return i;
         };
         const size_t l_live = lcp(live_, prompt);
+        if (std::getenv("DUET_DEBUG_CACHE")) {
+            std::fprintf(stderr, "[cache] live %zu prompt %zu lcp %zu:", live_.size(), prompt.size(), l_live);
+            for (size_t i = l_live > 3 ? l_live - 3 : 0; i < l_live + 4 && i < std::max(live_.size(), prompt.size()); ++i)
+                std::fprintf(stderr, " [%zu] live=%d prompt=%d", i, i < live_.size() ? live_[i] : -1, i < prompt.size() ? prompt[i] : -1);
+            std::fprintf(stderr, "\n");
+        }
         int start = -1;
         if (l_live == live_.size() && live_.size() < prompt.size()) {
             start = (int) live_.size();   // pure extension of the live sequence
-            if (start == 0) eng.reset();
+            if (start == 0) engp->reset();
         } else {
             // the live sequence is about to be replaced: keep its latest prompt-end state in host memory
             park_live(prompt, st);
             // longest checkpoint that is a prefix of the prompt and of the live tokens (its global KV is still live)
             Ckpt* best = nullptr;
             for (Ckpt& c : ck_) {
-                if (c.toks.size() > prompt.size() || c.toks.size() > live_.size()) continue;
+                if (c.toks.empty() || c.toks.size() > prompt.size() || c.toks.size() > live_.size()) continue;
+                if (c.toks.size() == prompt.size() && c.logits.empty()) continue;
                 if (lcp(c.toks, prompt) != c.toks.size() || lcp(c.toks, live_) != c.toks.size()) continue;
                 if (!best || c.toks.size() > best->toks.size()) best = &c;
             }
             // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt
             Parked* pbest = nullptr;
             for (Parked& q : pk_) {
-                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !eng.parked_alive(q.id)) continue;
+                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !engp->parked_alive(q.id)) continue;
                 if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
             }
             if (pbest && (!best || pbest->toks.size() > best->toks.size())) {
                 int pos = 0;
-                if (!eng.restore_parked(pbest->id, pos, err)) return false;
+                if (!engp->restore_parked(pbest->id, pos, err)) return false;
                 st.unparked = true;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
                 if ((size_t) pos == prompt.size()) {
@@ -197,7 +207,7 @@ public:
                 start = pos;
             } else if (best) {
                 int pos = 0;
-                if (!eng.restore_checkpoint(best->slot, pos, err)) return false;
+                if (!engp->restore_checkpoint(best->slot, pos, err)) return false;
                 best->used = ++tick_;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
                 if ((size_t) pos == prompt.size()) {   // identical prompt: reuse its logits
@@ -207,7 +217,7 @@ public:
                 }
                 start = pos;
             } else {
-                eng.reset();
+                engp->reset();
                 live_.clear();
                 start = 0;
             }
@@ -215,7 +225,19 @@ public:
         st.cached = start;
         st.prefilled = (int) prompt.size() - start;
         logits.assign((size_t) vocab, 0.f);
-        if (!eng.prefill(prompt.data() + start, (int) prompt.size() - start, start, logits.data(), err)) { live_.clear(); return false; }
+        // checkpoint at the start of the final turn too (the next request of the conversation re-renders that turn):
+        // taken inside the same forward
+        const size_t ts = fmt ? fmt->turn_start(tk, prompt) : 0;
+        int tslot = -1;
+        if (ts > (size_t) start && ts + 1 < prompt.size()) {
+            bool have = false;
+            for (Ckpt& c : ck_) if (c.toks.size() == ts && lcp(c.toks, prompt) == ts) { have = true; c.used = ++tick_; }
+            if (!have) tslot = alloc_slot();
+        }
+        if (!engp->prefill_snap(prompt.data() + start, (int) prompt.size() - start, start, logits.data(), tslot >= 0 ? (int) ts : -1, tslot, err)) {
+            live_.clear(); return false;
+        }
+        if (tslot >= 0) register_ckpt(tslot, std::vector<int32_t>(prompt.begin(), prompt.begin() + ts), {});
         live_ = prompt;
         save_ckpt(prompt, logits);
         st.ms = (now_s() - t0) * 1e3;
@@ -226,10 +248,10 @@ public:
         const int pos = (int) live_.size();
         if (pos >= max_ctx) { err = "context full"; return false; }
         const double t0 = now_s();
-        if (!eng.decode(tok, pos, logits ? logits->data() : nullptr, err)) { live_.clear(); return false; }
+        if (!engp->decode(tok, pos, logits ? logits->data() : nullptr, err)) { live_.clear(); return false; }
         if (spec_on) { const double dt = now_s() - t0; dpol[0].on_plain(dt); dpol[1].on_plain(dt); }
         live_.push_back(tok);
-        argmax = eng.last_argmax();
+        argmax = engp->last_argmax();
         return true;
     }
     size_t live_size() const { return live_.size(); }
@@ -273,11 +295,11 @@ public:
         if (lk) {
             int32_t toks[16]; toks[0] = anchor;
             for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
-            if (!eng.verify(toks, nd + 1, pos, greedy ? nullptr : vrows.data(), am, err)) { live_.clear(); return false; }
-        } else if (!eng.spec_round(anchor, pos, nd, drafts, am, greedy ? nullptr : vrows.data(), err)) { live_.clear(); return false; }
+            if (!engp->verify(toks, nd + 1, pos, greedy ? nullptr : vrows.data(), am, err)) { live_.clear(); return false; }
+        } else if (!engp->spec_round(anchor, pos, nd, drafts, am, greedy ? nullptr : vrows.data(), err)) { live_.clear(); return false; }
         int32_t next = 0;
         const int k = accept_round(nd, drafts, am, greedy ? nullptr : vrows.data(), vocab, sp, rng, next);
-        if (!eng.commit(k + 1, err)) { live_.clear(); return false; }
+        if (!engp->commit(k + 1, err)) { live_.clear(); return false; }
         (lk ? lpol[lbucket] : pol()).on_round(nd, k, now_s() - t0);
         if (trace) std::fprintf(stderr, "[trace] %s nd=%d acc=%d %.1f ms | dspark acc %.2f lookup acc %.2f/%.2f tp %.1f ms\n", lk ? (lbucket ? "lookupL" : "lookupS") : "dspark", nd, k,
                                 (now_s() - t0) * 1e3, pol().acc(), lpol[0].acc(), lpol[1].acc(), pol().t_plain * 1e3);
@@ -303,16 +325,16 @@ private:
         Ckpt* c = nullptr;
         for (Ckpt& k : ck_)
             if (!k.toks.empty() && k.toks.size() <= live_.size() && lcp(k.toks, live_) == k.toks.size() && (!c || k.toks.size() > c->toks.size())) c = &k;
-        if (!c || (int) c->toks.size() < park_min_ || lcp(c->toks, prompt) == c->toks.size()) return;
-        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !eng.parked_alive(q.id); }), pk_.end());
+        if (!c || (int) c->toks.size() < park_min_ || lcp(c->toks, prompt) + 64 >= c->toks.size()) return;
+        pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) { return !engp->parked_alive(q.id); }), pk_.end());
         for (const Parked& q : pk_) if (q.toks == c->toks) return;   // already parked
         std::string err;
-        const int id = eng.park_checkpoint(c->slot, err);
+        const int id = engp->park_checkpoint(c->slot, err);
         if (!id) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return; }
         // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
         pk_.erase(std::remove_if(pk_.begin(), pk_.end(), [&](const Parked& q) {
             const bool covered = q.toks.size() <= c->toks.size() && lcp(q.toks, c->toks) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
-            if (covered) eng.drop_parked(q.id);
+            if (covered) engp->drop_parked(q.id);
             return covered;
         }), pk_.end());
         pk_.push_back(Parked{id, c->toks, c->logits});
@@ -323,19 +345,27 @@ public:
 private:
     uint64_t tick_ = 0;
     int nslots_ = 4;
-    void save_ckpt(const std::vector<int32_t>& prompt, const std::vector<float>& logits) {
-        for (Ckpt& c : ck_) if (c.toks == prompt) { c.used = ++tick_; return; }
+    // slot for a new checkpoint: a free one, else the least recently used (its record is cleared)
+    int alloc_slot() {
         int slot = -1;
         if ((int) ck_.size() < nslots_) { slot = (int) ck_.size(); ck_.push_back(Ckpt{slot, {}, {}, 0}); }
         else {
-            // evict: prefer checkpoints no longer valid for the live sequence, then least recently used
             Ckpt* v = &ck_[0];
             for (Ckpt& c : ck_) if (c.used < v->used) v = &c;
             slot = v->slot;
         }
+        for (Ckpt& c : ck_) if (c.slot == slot) { c.toks.clear(); c.logits.clear(); c.used = ++tick_; }
+        return slot;
+    }
+    void register_ckpt(int slot, std::vector<int32_t> toks, std::vector<float> logits) {
+        for (Ckpt& c : ck_) if (c.slot == slot) { c.toks = std::move(toks); c.logits = std::move(logits); c.used = ++tick_; }
+    }
+    void save_ckpt(const std::vector<int32_t>& prompt, const std::vector<float>& logits) {
+        for (Ckpt& c : ck_) if (c.toks == prompt) { c.used = ++tick_; return; }
+        const int slot = alloc_slot();
         std::string err;
-        if (!eng.save_checkpoint(slot, (int) prompt.size(), err)) { std::fprintf(stderr, "[duet-server] checkpoint: %s\n", err.c_str()); return; }
-        for (Ckpt& c : ck_) if (c.slot == slot) { c.toks = prompt; c.logits = logits; c.used = ++tick_; }
+        if (!engp->save_checkpoint(slot, (int) prompt.size(), err)) { std::fprintf(stderr, "[duet-server] checkpoint: %s\n", err.c_str()); return; }
+        register_ckpt(slot, prompt, logits);
     }
 public:
     void set_slots(int n) { nslots_ = n; }
@@ -444,16 +474,15 @@ struct ChatSink {   // callbacks during generation; returning false stops it (cl
 struct ChatOut { std::string content, reasoning, finish; std::vector<ToolCallOut> tcs; PrepStats ps; GenResult R; };
 // prefill `prompt` and generate; stop strings are removed from the content. The caller holds S.mu. Returns false (with
 // err) only when the prompt cannot be prepared (before sink.start()).
-bool run_chat(const std::vector<int32_t>& prompt, int max_tokens, const SampleParams& sp, const std::vector<std::string>& stops,
+bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_tokens, const SampleParams& sp, const std::vector<std::string>& stops,
               ChatSink& sink, ChatOut& out, std::string& err, const char* label) {
     Service& S = *g_svc;
-    const bool pre_opened = prompt.size() >= 2 && prompt[prompt.size() - 1] == S.tk.special("<|content_text|>") &&
-                            prompt[prompt.size() - 2] == S.tk.special("<|message_model|>");
     std::vector<float> logits;
     if (!S.prepare(prompt, logits, out.ps, err)) return false;
     max_tokens = std::max(1, std::min(max_tokens, S.max_ctx - (int) prompt.size() - 1));
     sink.start();
-    ChatStream cs(S.tk, pre_opened);
+    std::unique_ptr<ChatParser> csp = S.fmt->parser(S.tk, prompt, tools);
+    ChatParser& cs = *csp;
     bool stopped_by_string = false;
     std::vector<ChatEvent> ev;
     std::string held;   // content held back while it could be the start of a stop string
@@ -525,7 +554,7 @@ void handle_chat(int fd, const JV& req) {
     Service& S = *g_svc;
     std::vector<int32_t> prompt;
     std::string err;
-    if (!render_chat(S.tk, req["messages"], req["tools"], effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    if (!S.fmt->render(S.tk, req["messages"], req["tools"], effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
     const bool stream = req["stream"].truthy();
     const bool include_usage = req["stream_options"]["include_usage"].truthy();
     const int max_tokens = (int) (req["max_completion_tokens"].is_num() ? req["max_completion_tokens"].as_int()
@@ -565,7 +594,7 @@ void handle_chat(int fd, const JV& req) {
     }
     std::lock_guard<std::mutex> lock(S.mu);
     ChatOut out;
-    if (!run_chat(prompt, max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, 400, err); return; }
+    if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, 400, err); return; }
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     if (stream) {
         JV d = JV::obj();
@@ -724,7 +753,7 @@ void handle_responses(int fd, const JV& req) {
     JV clean = JV::arr();   // without our bookkeeping fields
     for (const JV& m : msgs.a) { JV c = JV::obj(); for (const auto& kv : m.o) if (kv.first[0] != '_') c.set(kv.first, kv.second); clean.push(c); }
     std::vector<int32_t> prompt;
-    if (!render_chat(S.tk, clean, tools, effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    if (!S.fmt->render(S.tk, clean, tools, effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
     const bool stream = req["stream"].truthy();
     const int max_tokens = (int) (req["max_output_tokens"].is_num() ? req["max_output_tokens"].as_int() : 1 << 30);
     const SampleParams sp = parse_sampling(req);
@@ -865,7 +894,7 @@ void handle_responses(int fd, const JV& req) {
     };
     std::lock_guard<std::mutex> lock(S.mu);
     ChatOut out;
-    if (!run_chat(prompt, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, 400, err); return; }
+    if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, 400, err); return; }
     close_open();
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     JV usage = JV::obj();
@@ -934,7 +963,7 @@ void handle_completion(int fd, const JV& req) {
         return c;
     };
     GenResult R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
-        if (tok == S.tk.eos()) return false;
+        if (S.fmt->is_end(S.tk, tok)) return false;
         pending += S.tk.decode(tok);
         // emit complete UTF-8 only
         size_t n = pending.size(), i = n;
@@ -994,14 +1023,15 @@ void handle_conn(int fd) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string pack, tok_path, host = "127.0.0.1", name = "inkling-2-mini";
-    int port = 8080, ctx = 32768, batch = 2048, ckpts = 4, park_mb = 4096;
+    std::string pack, tok_path, host = "127.0.0.1", name;
+    int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
     Service* svc = new Service();
+    bool user_temp = false, user_topp = false, user_topk = false, user_minp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
-        if (a == "--pack") pack = next();
+        if (a == "--pack" || a == "--model" || a == "-m") pack = next();
         else if (a == "--tokenizer") tok_path = next();
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
@@ -1011,36 +1041,69 @@ int main(int argc, char** argv) {
         else if (a == "--park-mb") park_mb = std::atoi(next().c_str());
         else if (a == "--park-min") svc->park_min_ = std::atoi(next().c_str());
         else if (a == "--name") name = next();
-        else if (a == "--temp") svc->defaults.temperature = std::atof(next().c_str());
-        else if (a == "--top-p") svc->defaults.top_p = std::atof(next().c_str());
-        else if (a == "--top-k") svc->defaults.top_k = std::atoi(next().c_str());
-        else if (a == "--min-p") svc->defaults.min_p = std::atof(next().c_str());
+        else if (a == "--temp") { svc->defaults.temperature = std::atof(next().c_str()); user_temp = true; }
+        else if (a == "--top-p") { svc->defaults.top_p = std::atof(next().c_str()); user_topp = true; }
+        else if (a == "--top-k") { svc->defaults.top_k = std::atoi(next().c_str()); user_topk = true; }
+        else if (a == "--min-p") { svc->defaults.min_p = std::atof(next().c_str()); user_minp = true; }
         else if (a == "--no-spec") spec = false;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
-    if (pack.empty() || tok_path.empty()) {
-        std::fprintf(stderr, "usage: duet-server --pack MODEL.strata --tokenizer MODEL.gguf [--host H] [--port P] [--ctx N] [--batch N]\n"
-                             "                   [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
+    const bool is_strata = pack.size() > 7 && pack.compare(pack.size() - 7, 7, ".strata") == 0;
+    if (pack.empty() || (is_strata && tok_path.empty())) {
+        std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
+                             "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
+                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS]\n"
+                             "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
     std::string err;
-    if (!svc->tk.load_gguf(tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
-    EngineOpts o;
-    o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
-    std::fprintf(stderr, "[duet-server] pack: %s\n", pack.c_str());
-    if (!svc->eng.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
-    svc->max_ctx = ctx; svc->vocab = svc->eng.config().vocab; svc->model_name = name;
+    std::fprintf(stderr, "[duet-server] model: %s\n", pack.c_str());
+    if (is_strata) {
+        if (!svc->tk.load_gguf(tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+        if (ctx <= 0) ctx = 32768;
+        if (batch <= 0) batch = 2048;
+        if (name.empty()) name = "inkling-2-mini";
+        auto* ink = new InkLlm();
+        svc->engp.reset(ink);
+        EngineOpts o;
+        o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.drafter = spec; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+        if (!ink->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+        svc->fmt = make_inkling_format();
+    } else {
+        Gguf meta;
+        if (!meta.open(pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const std::string arch = meta.get_str("general.architecture");
+        if (arch != "qwen35") { std::fprintf(stderr, "unsupported GGUF architecture '%s'\n", arch.c_str()); return 1; }
+        if (!svc->tk.load_gguf(tok_path.empty() ? pack : tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+        if (ctx <= 0) ctx = 32768;
+        if (batch <= 0) batch = 1024;
+        if (name.empty()) name = "qwen3.8-27b";
+        // the model card's sampling defaults (general.sampling.*) unless given on the command line
+        if (!user_temp) svc->defaults.temperature = meta.get_float("general.sampling.temp", svc->defaults.temperature);
+        if (!user_topp) svc->defaults.top_p = meta.get_float("general.sampling.top_p", svc->defaults.top_p);
+        if (!user_topk) svc->defaults.top_k = (int) meta.get_int("general.sampling.top_k", svc->defaults.top_k);
+        if (!user_minp) svc->defaults.min_p = meta.get_float("general.sampling.min_p", svc->defaults.min_p);
+        auto* qw = new QwLlm();
+        svc->engp.reset(qw);
+        QwOpts o;
+        o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+        if (!qw->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+        svc->fmt = make_qwen_format();
+    }
+    svc->max_ctx = ctx; svc->vocab = svc->engp->vocab(); svc->model_name = name;
     svc->set_slots(ckpts);
-    svc->spec_on = spec && svc->eng.has_drafter();
+    svc->spec_on = spec && svc->engp->has_drafter();
     g_svc = svc;
     // warm up (graph capture, first-launch costs)
     { std::vector<float> lg; PrepStats ps; std::vector<int32_t> w = svc->tk.encode("Hello"); svc->prepare(w, lg, ps, err); int32_t am; svc->step(w[0], nullptr, am, err);
-      if (svc->spec_on && !svc->eng.prepare_speculative(err)) { std::fprintf(stderr, "spec graphs: %s\n", err.c_str()); svc->spec_on = false; }
+      if (svc->spec_on && !svc->engp->prepare_speculative(err)) { std::fprintf(stderr, "spec graphs: %s\n", err.c_str()); svc->spec_on = false; }
       // the speculation policy compares against the plain-decode time: seed it with the median of a few warm steps
       // (the first step above includes graph capture)
       std::vector<double> ts;
       for (int i = 0; i < 9; ++i) { const double t = now_s(); if (!svc->step(am, nullptr, am, err)) break; ts.push_back(now_s() - t); }
       if (!ts.empty()) { std::sort(ts.begin(), ts.end()); svc->dpol[0].t_plain = svc->dpol[1].t_plain = ts[ts.size() / 2]; } }
+    std::fprintf(stderr, "[duet-server] sampling defaults: temp %.2f top_p %.2f top_k %d min_p %.2f, chat format %s\n",
+                 svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->fmt->name());
 
     signal(SIGPIPE, SIG_IGN);
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
