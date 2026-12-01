@@ -129,6 +129,10 @@ bool Tokenizer::load_gguf(const std::string& path, std::string& err) {
             for (uint64_t k = 0; k < n && r.ok; ++k) types_[k] = (int32_t) read_int(r, et);
         } else if (key == "tokenizer.ggml.eos_token_id") {
             eos_ = (int32_t) read_int(r, t);
+        } else if (key == "tokenizer.ggml.bos_token_id") {
+            bos_ = (int32_t) read_int(r, t);
+        } else if (key == "tokenizer.ggml.add_bos_token" && t == 7) {
+            add_bos_ = r.rd<uint8_t>() != 0;
         } else if (key == "tokenizer.ggml.model" && t == 8) {
             model = r.str();
         } else if (key == "tokenizer.ggml.pre" && t == 8) {
@@ -144,6 +148,10 @@ bool Tokenizer::load_gguf(const std::string& path, std::string& err) {
     if (model != "gpt2") { err = "unsupported tokenizer model '" + model + "' (need byte-level BPE)"; return false; }
     if (tokens_.empty() || types_.size() != tokens_.size()) { err = "tokenizer vocabulary missing"; return false; }
     ignore_merges_ = pre == "inkling2" || pre == "llama3" || pre == "llama-bpe";
+    if (pre == "qwen35") pre_ = Pre::QWEN35;
+    else if (pre != "inkling2" && pre != "o200k" && pre != "gpt-4o" && !pre.empty()) {
+        err = "unsupported pre-tokenizer '" + pre + "'"; return false;
+    }
     // GPT-2 byte <-> unicode mapping
     byte_to_str_.assign(256, std::string());
     {
@@ -184,6 +192,7 @@ int32_t Tokenizer::special(const std::string& name) const {
 //  B [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 //  C \p{N}{1,3}     D  ?[^\s\p{L}\p{N}]+[\r\n/]*     E \s*[\r\n]+     F \s+(?!\S)     G \s+
 std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
+    if (pre_ == Pre::QWEN35) return pretokenize_qwen35(text);
     const std::vector<CP> c = decode_utf8(text);
     const int n = (int) c.size();
     auto fl = [&](int i) -> uint8_t { return i < n ? c[i].fl : 0; };
@@ -247,6 +256,60 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
             else end = q;                                              // G
         }
         if (end < 0) end = p + 1;   // unreachable for valid categories; keep progress
+        const uint32_t b0 = c[p].off, b1 = end < n ? c[end].off : (uint32_t) text.size();
+        out.emplace_back(text.substr(b0, b1 - b0));
+        p = end;
+    }
+    return out;
+}
+
+// Qwen3.5+ pattern, alternatives in order:
+//  A (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])   B [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+   C \p{N}
+//  D  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*   E \s*[\r\n]+   F \s+(?!\S)   G \s+
+std::vector<std::string> Tokenizer::pretokenize_qwen35(const std::string& text) const {
+    const std::vector<CP> c = decode_utf8(text);
+    const int n = (int) c.size();
+    auto fl = [&](int i) -> uint8_t { return i < n ? c[i].fl : 0; };
+    auto is_nl = [&](int i) { return i < n && (c[i].cp == '\r' || c[i].cp == '\n'); };
+    auto lm = [&](int i) { return (fl(i) & (uni::L | uni::M)) != 0; };
+    std::vector<std::string> out;
+    int p = 0;
+    while (p < n) {
+        int end = -1;
+        // A
+        if (c[p].cp == '\'') {
+            auto lc = [&](int k) -> uint32_t { return k < n && c[k].cp < 128 ? (uint32_t) std::tolower((int) c[k].cp) : 0u; };
+            const uint32_t a = lc(p + 1), b = lc(p + 2);
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') end = p + 2;
+            else if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) end = p + 3;
+        }
+        // B: with the optional prefix first, then without
+        if (end < 0 && !is_nl(p) && !(fl(p) & (uni::L | uni::N)) && lm(p + 1)) {
+            int j = p + 1; while (j < n && lm(j)) ++j; end = j;
+        }
+        if (end < 0 && lm(p)) { int j = p; while (j < n && lm(j)) ++j; end = j; }
+        // C
+        if (end < 0 && (fl(p) & uni::N)) end = p + 1;
+        // D
+        if (end < 0) {
+            int i = p;
+            if (c[i].cp == ' ') ++i;
+            int j = i;
+            while (j < n && !(fl(j) & (uni::WS | uni::L | uni::M | uni::N))) ++j;
+            if (j > i) { while (j < n && is_nl(j)) ++j; end = j; }
+        }
+        // E, F, G
+        if (end < 0 && (fl(p) & uni::WS)) {
+            int q = p;
+            while (q < n && (fl(q) & uni::WS)) ++q;
+            int last_nl = -1;
+            for (int i = p; i < q; ++i) if (is_nl(i)) last_nl = i;
+            if (last_nl >= 0) end = last_nl + 1;
+            else if (q == n) end = q;
+            else if (q - p >= 2) end = q - 1;
+            else end = q;
+        }
+        if (end < 0) end = p + 1;
         const uint32_t b0 = c[p].off, b1 = end < n ? c[end].off : (uint32_t) text.size();
         out.emplace_back(text.substr(b0, b1 - b0));
         p = end;

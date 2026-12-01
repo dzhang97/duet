@@ -1,0 +1,121 @@
+// qw - test driver for the Qwen3.5/3.8 engine.
+//   qw acc   <model.gguf> <ids.txt> <ref.bin> [ctx]   decode logits vs reference logits (llref): KLD, top-1, PPL
+//   qw bench <model.gguf> [n_tokens] [prompt_len]     decode speed
+//   qw gen   <model.gguf> <ids.txt> [n]               greedy continuation of the ids (prints ids)
+#include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "qw_engine.h"
+
+using namespace duet;
+
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+static std::vector<int32_t> read_ids(const char* path) {
+    std::vector<int32_t> ids;
+    std::ifstream f(path);
+    for (int v; f >> v;) ids.push_back(v);
+    return ids;
+}
+
+static void log_softmax(const float* x, int n, std::vector<double>& out) {
+    out.resize(n);
+    double m = -1e300;
+    for (int i = 0; i < n; ++i) m = std::max(m, (double) x[i]);
+    double s = 0;
+    for (int i = 0; i < n; ++i) s += std::exp((double) x[i] - m);
+    const double ls = std::log(s) + m;
+    for (int i = 0; i < n; ++i) out[i] = (double) x[i] - ls;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) { std::fprintf(stderr, "usage: qw acc|bench|gen model.gguf ...\n"); return 2; }
+    const std::string mode = argv[1];
+    QwOpts o;
+    if (mode == "acc" && argc > 5) o.max_ctx = std::atoi(argv[5]);
+    if (const char* e = std::getenv("QW_GRAPHS")) o.graphs = std::atoi(e) != 0;
+    QwEngine eng;
+    std::string err;
+    if (!eng.load(argv[2], o, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    const int V = eng.config().vocab;
+    std::vector<float> logits(V);
+    if (mode == "acc") {
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        FILE* f = std::fopen(argv[4], "rb");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", argv[4]); return 1; }
+        int hdr[3];
+        if (std::fread(hdr, 4, 3, f) != 3 || hdr[1] != V) { std::fprintf(stderr, "bad reference header\n"); return 1; }
+        const int rows = hdr[0], first = hdr[2];
+        const double t0 = now_s();
+        for (int p = 0; p < first; ++p)
+            if (!eng.decode(ids[p], p, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+        const double t1 = now_s();
+        std::vector<float> ref(V);
+        std::vector<double> lr, lg;
+        double kld_sum = 0, kld_max = 0, nll_ref = 0, nll_got = 0;
+        std::vector<double> klds;
+        int top1 = 0, n = 0, nonfinite = 0;
+        for (int i = 0; i < rows && first + i + 1 < (int) ids.size(); ++i) {
+            const int p = first + i;
+            if (!eng.decode(ids[p], p, logits.data(), err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            if (std::fread(ref.data(), 4, V, f) != (size_t) V) break;
+            for (int k = 0; k < V; ++k) if (!std::isfinite(logits[k])) { ++nonfinite; break; }
+            log_softmax(ref.data(), V, lr);
+            log_softmax(logits.data(), V, lg);
+            double kl = 0;
+            int ar = 0, ag = 0;
+            for (int k = 0; k < V; ++k) {
+                kl += std::exp(lr[k]) * (lr[k] - lg[k]);
+                if (ref[k] > ref[ar]) ar = k;
+                if (logits[k] > logits[ag]) ag = k;
+            }
+            klds.push_back(kl);
+            kld_sum += kl; kld_max = std::max(kld_max, kl);
+            top1 += ar == ag;
+            nll_ref -= lr[ids[p + 1]]; nll_got -= lg[ids[p + 1]];
+            ++n;
+        }
+        std::sort(klds.begin(), klds.end());
+        const double p99 = klds.empty() ? 0 : klds[std::min(klds.size() - 1, (size_t) (0.99 * klds.size()))];
+        std::printf("[qw acc] P=%d n=%d | meanKLD=%.6f p99KLD=%.6f maxKLD=%.6f | top1=%.2f%% | PPL ref=%.4f got=%.4f | nonfinite=%d | "
+                    "prompt %.1f s (%.1f t/s), eval %.1f s\n",
+                    first, n, kld_sum / n, p99, kld_max, 100.0 * top1 / n, std::exp(nll_ref / n), std::exp(nll_got / n), nonfinite,
+                    t1 - t0, first / (t1 - t0), now_s() - t1);
+        return 0;
+    }
+    if (mode == "bench") {
+        const int n = argc > 3 ? std::atoi(argv[3]) : 128;
+        const int P = argc > 4 ? std::atoi(argv[4]) : 16;
+        for (int p = 0; p < P; ++p) if (!eng.decode(1000 + p, p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int32_t t = eng.last_argmax();
+        const double t0 = now_s();
+        for (int i = 0; i < n; ++i) {
+            if (!eng.decode(t, P + i, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            t = eng.last_argmax();
+        }
+        const double dt = now_s() - t0;
+        std::printf("[qw bench] P=%d decode=%.2f t/s (%d tokens, %.2f ms/token)\n", P, n / dt, n, 1000 * dt / n);
+        return 0;
+    }
+    if (mode == "gen") {
+        std::vector<int32_t> ids = read_ids(argv[3]);
+        const int n = argc > 4 ? std::atoi(argv[4]) : 32;
+        for (size_t p = 0; p < ids.size(); ++p) if (!eng.decode(ids[p], (int) p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int pos = (int) ids.size();
+        for (int i = 0; i < n; ++i) {
+            const int32_t t = eng.last_argmax();
+            std::printf("%d ", t);
+            if (!eng.decode(t, pos++, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        }
+        std::printf("\n");
+        return 0;
+    }
+    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
+    return 2;
+}

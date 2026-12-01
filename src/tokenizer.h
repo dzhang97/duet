@@ -1,4 +1,5 @@
-// tokenizer.h - byte-level BPE (GPT-4o / o200k pre-tokenization) loaded from a GGUF's tokenizer metadata.
+// tokenizer.h - byte-level BPE loaded from a GGUF's tokenizer metadata. Pre-tokenizers: GPT-4o / o200k (Inkling) and
+// Qwen3.5+ (tokenizer.ggml.pre = "qwen35").
 #pragma once
 #include <cstdint>
 #include <string>
@@ -20,6 +21,8 @@ public:
     std::string decode(const std::vector<int32_t>& ids) const;
     int32_t n_vocab() const { return (int32_t) tokens_.size(); }
     int32_t eos() const { return eos_; }
+    int32_t bos() const { return bos_; }
+    bool add_bos() const { return add_bos_; }
     const std::string& chat_template() const { return chat_template_; }
 
     // pre-tokenizer pieces (exposed for tests)
@@ -35,7 +38,11 @@ private:
     std::unordered_map<std::string, uint8_t> str_to_byte_;
     int32_t eos_ = -1;
     bool ignore_merges_ = true;
+    enum class Pre { O200K, QWEN35 } pre_ = Pre::O200K;
+    std::vector<std::string> pretokenize_qwen35(const std::string& text) const;
     std::string chat_template_;
+    int32_t bos_ = -1;
+    bool add_bos_ = false;
     mutable std::unordered_map<std::string, std::vector<int32_t>> cache_;
     void bpe(const std::string& mapped, std::vector<int32_t>& out) const;
 };
