@@ -204,10 +204,16 @@ disk-bound).
   (`--park-mb`, default 4096) and, when it is full, the least recently used ones move to `DIR/rec-N.bin` files
   (`--park-disk-gb`, default 100, then the oldest files are deleted). A record too large for the pool (a 128k-token
   Qwen conversation is ~4.7 GB) is streamed straight between the GPUs and its file through a 32 MB pinned buffer
-  (`park_io.h`). On SIGTERM / SIGINT (after the running request) or `POST /admin/save` every checkpoint is parked,
-  records not yet on disk are written and `DIR/index` lists them all; on start the index is read and records are
-  restored from disk only when a prompt uses one (bit-exact, `from disk` in the log). The index is tied to the model
-  file (path, size, mtime) and context size; files it does not list are deleted.
+  (`park_io.h`). Each record file gets a `rec-N.bin.meta` (identity, tokens, logits) as soon as its data is written,
+  so records already on disk survive a crash or `kill -9`; only records still in the pool alone are lost. On
+  SIGTERM / SIGINT / SIGHUP (Ctrl-C, `kill`, the tmux pane closing) or `POST /admin/save` every checkpoint is parked
+  and the pool records are written (fdatasync'd) too. Shutdown does not wait for the running request: generation
+  ends there, and a prefill stops at its next chunk (prefill runs in engine-chunk pieces, bit-identical to one call)
+  and parks what it computed, so the same prompt later continues from there (Inkling, 52.9k-token prompt stopped at
+  24.6k: resumed with identical output). On start the `.meta` files are read and records are restored from disk only
+  when a prompt uses one (bit-exact, `from disk` in the log); the data file's mtime keeps the least-recently-used
+  order across restarts. Records are tied to the model file (path, size, mtime) and context size; others, and data
+  files without a `.meta` (an interrupted write), are deleted.
 * Shared system prompts: the first prefill of a prompt with a long system block (system message + tool declarations,
   >= `--park-min` tokens) stops there once and parks that state, so a new conversation with the same system block
   (an agent's next session) restores it instead of prefilling it (Qwen, 5.8k-token Hermes-style prompt: 20.9 s ->
@@ -218,7 +224,8 @@ disk-bound).
   `load MODEL` in the daemon's terminal (`unload` frees the GPUs, `status`, `models`) or with
   `POST /v1/daemon/load {"model": ...}`; it happens after the running request, ahead of the queue.
   `GET /v1/daemon/status` shows the loaded model and the queue per model.
-* The worker gets SIGTERM if the daemon dies; stopping the daemon saves the loaded model's cache.
+* The worker gets SIGTERM if the daemon dies (even `kill -9`), so it still saves its cache; a daemon started meanwhile
+  waits for that worker to exit before loading. Stopping the daemon saves the loaded model's cache.
 
 ## Limitations / next
 

@@ -168,6 +168,16 @@ public:
         argv.push_back("--port"); argv.push_back(std::to_string(cfg.worker_port));
         argv.push_back("--name"); argv.push_back(M.name);
         argv.push_back("--cache-dir"); argv.push_back(cache_path(m));
+        // a worker left by an earlier daemon (killed: the worker saves its cache, then exits) still holds the GPUs
+        const double tw = now_s();
+        bool said = false;
+        for (int fd; (fd = connect_local(cfg.worker_port)) >= 0;) {
+            ::close(fd);
+            if (!said) { logf("waiting for the previous worker on port %d to exit (saving its cache)", cfg.worker_port); said = true; }
+            if (now_s() - tw > cfg.load_timeout) { err = "port " + std::to_string(cfg.worker_port) + " is still in use"; return false; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        if (said) std::this_thread::sleep_for(std::chrono::seconds(1));   // its GPU memory is released as it exits
         logf("starting %s", M.name.c_str());
         const double t0 = now_s();
         const pid_t pid = ::fork();
@@ -175,6 +185,7 @@ public:
         if (pid == 0) {
             ::prctl(PR_SET_PDEATHSIG, SIGTERM);   // the daemon dying stops (and saves) the worker
             sigset_t ss; sigemptyset(&ss); pthread_sigmask(SIG_SETMASK, &ss, nullptr);
+            ::close_range(3, ~0u, 0);   // the daemon's sockets: a worker outliving the daemon must not hold its port
             if (!M.cwd.empty() && ::chdir(M.cwd.c_str()) != 0) _exit(127);
             std::vector<char*> av;
             for (auto& s : argv) av.push_back(const_cast<char*>(s.c_str()));
@@ -420,8 +431,9 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: duet-daemon --config models.json [--host H] [--port P] [--default MODEL]\n"); return 1; }
     }
     if (cfg_path.empty()) { std::fprintf(stderr, "usage: duet-daemon --config models.json [--host H] [--port P]\n"); return 1; }
-    // signals: blocked everywhere, handled by one thread (stops the worker, which saves its cache)
-    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+    // signals (Ctrl-C, kill, the tmux pane closing): blocked everywhere, handled by one thread (stops the worker, which
+    // ends its request and saves its cache)
+    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT); sigaddset(&ss, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &ss, nullptr);
     signal(SIGPIPE, SIG_IGN);
 

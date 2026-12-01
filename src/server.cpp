@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -50,6 +51,9 @@
 using namespace duet;
 
 namespace {
+
+// set by the signal thread: generation stops and prefill stops between pieces (its progress is parked), then the cache is saved
+std::atomic<bool> g_stopping{false};
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 long long unix_time() { return (long long) std::time(nullptr); }
@@ -113,6 +117,7 @@ public:
             Parked* pbest = nullptr;
             for (Parked& q : pk_) {
                 if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !alive(q)) continue;
+                if (q.toks.size() == prompt.size() && q.logits.empty()) continue;
                 if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
             }
             if (pbest && (!best || pbest->toks.size() > best->toks.size())) {
@@ -154,7 +159,8 @@ public:
             for (const Parked& q : pk_) if (q.toks.size() == pe && lcp(q.toks, prompt) == pe && alive(q)) have = true;
             if (!have) {
                 const int slot = alloc_slot();
-                if (!engp->prefill(prompt.data() + start, (int) pe - start, start, nullptr, err)) { live_.clear(); return false; }
+                int reached = start;
+                if (!prefill_span(prompt, start, (int) pe, nullptr, -1, -1, reached, err)) { park_partial(prompt, reached); live_.clear(); return false; }
                 live_.assign(prompt.begin(), prompt.begin() + pe);
                 start = (int) pe;
                 std::vector<int32_t> pt(prompt.begin(), prompt.begin() + pe);
@@ -174,14 +180,50 @@ public:
             for (Ckpt& c : ck_) if (c.toks.size() == ts && lcp(c.toks, prompt) == ts) { have = true; c.used = ++tick_; }
             if (!have) tslot = alloc_slot();
         }
-        if (!engp->prefill_snap(prompt.data() + start, (int) prompt.size() - start, start, logits.data(), tslot >= 0 ? (int) ts : -1, tslot, err)) {
-            live_.clear(); return false;
+        int reached = start;
+        if (!prefill_span(prompt, start, (int) prompt.size(), logits.data(), tslot >= 0 ? (int) ts : -1, tslot, reached, err)) {
+            park_partial(prompt, reached); live_.clear(); return false;
         }
         if (tslot >= 0) register_ckpt(tslot, std::vector<int32_t>(prompt.begin(), prompt.begin() + ts), {});
         live_ = prompt;
         save_ckpt(prompt, logits);
         st.ms = (now_s() - t0) * 1e3;
         return true;
+    }
+    int batch_ = 2048;   // the engine's prefill chunk
+    // prefill prompt[a, b) at position a (logits of the last token into `logits`; checkpoint after `snap` tokens into
+    // `sslot`). Long spans run in pieces of one engine chunk so a shutdown can stop between them; the engine splits a
+    // single call at the same boundaries (the last call takes the final 1-2 chunks), so the results are identical.
+    // `reached`: position of the state when it returns.
+    bool prefill_span(const std::vector<int32_t>& prompt, int a, int b, float* logits, int snap, int sslot, int& reached, std::string& err) {
+        reached = a;
+        static const bool whole = std::getenv("DUET_NO_PIECES") != nullptr;   // A/B: one engine call
+        while (!whole && b - a > 2 * batch_) {
+            if (g_stopping) { err = "server shutting down"; return false; }
+            const int e = a + batch_;
+            const bool here = sslot >= 0 && snap > a && snap < e;
+            if (!engp->prefill_snap(prompt.data() + a, e - a, a, nullptr, here ? snap : -1, here ? sslot : -1, err)) return false;
+            reached = e;
+            if (sslot >= 0 && snap == e && !engp->save_checkpoint(sslot, snap, err)) return false;
+            a = e;
+        }
+        if (g_stopping) { err = "server shutting down"; return false; }
+        const bool here = sslot >= 0 && snap > a && snap < b;
+        if (!engp->prefill_snap(prompt.data() + a, b - a, a, logits, here ? snap : -1, here ? sslot : -1, err)) return false;
+        reached = b;
+        return true;
+    }
+    // a prefill stopped by shutdown: keep what it computed (the next request with this prompt continues from there)
+    void park_partial(const std::vector<int32_t>& prompt, int reached) {
+        if (!g_stopping || reached < park_min_) return;
+        std::vector<int32_t> pt(prompt.begin(), prompt.begin() + reached);
+        for (const Parked& q : pk_) if (q.toks == pt && alive(q)) return;
+        const int slot = alloc_slot();
+        std::string e;
+        if (!engp->save_checkpoint(slot, reached, e)) { std::fprintf(stderr, "[duet-server] partial prefill: %s\n", e.c_str()); return; }
+        register_ckpt(slot, pt, {});
+        if (park_slot(slot, pt, {}, false))
+            std::fprintf(stderr, "[duet-server] prefill stopped at %d of %zu tokens; kept for the next request\n", reached, prompt.size());
     }
     // decode `tok` at the next position; logits of the following position into `logits` (or null for greedy argmax)
     bool step(int32_t tok, std::vector<float>* logits, int32_t& argmax, std::string& err) {
@@ -335,10 +377,32 @@ private:
     }
     void drop(Parked& q) {
         if (q.id) engp->drop_parked(q.id);
-        if (!q.file.empty()) ::unlink(q.file.c_str());
+        rm_rec(q.file);
         q.id = 0; q.file.clear();
     }
     std::string new_file() { return cache_dir_ + "/rec-" + std::to_string(++file_seq_) + ".bin"; }
+    static void rm_rec(const std::string& f) { if (!f.empty()) { ::unlink((f + ".meta").c_str()); ::unlink(f.c_str()); } }
+    // a record file is described by FILE.meta ("DUETREC1", identity, pos, bytes, flags, toks, logits), written (atomically)
+    // once the data is complete, so the SSD tier survives a crash; the data file's mtime is the record's last use
+    bool write_meta(const Parked& q, bool sync) {
+        if (sync) { const int fd = ::open(q.file.c_str(), O_RDONLY); if (fd >= 0) { ::fdatasync(fd); ::close(fd); } }
+        const std::string m = q.file + ".meta", tmp = m + ".tmp";
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        bool ok = true;
+        auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
+        auto W32 = [&](uint32_t v) { W(&v, 4); };
+        W("DUETREC1", 8);
+        W32((uint32_t) cache_id.size()); W(cache_id.data(), cache_id.size());
+        W32((uint32_t) q.pos); const uint64_t b = q.bytes; W(&b, 8); W32(q.prefix ? 1u : 0u);
+        W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
+        W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
+        if (std::fclose(f) != 0) ok = false;
+        if (ok && sync) { const int fd = ::open(tmp.c_str(), O_RDONLY); if (fd >= 0) { ::fdatasync(fd); ::close(fd); } }
+        if (!ok || std::rename(tmp.c_str(), m.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+        return true;
+    }
+    bool sync_meta_ = false;   // fdatasync records before their .meta (shutdown saves; spills during requests skip it)
     // write a pool record to its file (kept in the pool too)
     bool persist(Parked& q) {
         if (!q.file.empty() || !q.id) return true;
@@ -348,8 +412,12 @@ private:
         FILE* fp = std::fopen(f.c_str(), "wb");
         bool ok = fp && std::fwrite(d, 1, n, fp) == n;
         if (fp && std::fclose(fp) != 0) ok = false;
-        if (!ok) { ::unlink(f.c_str()); std::fprintf(stderr, "[duet-server] cannot write %s (disk full?)\n", f.c_str()); return false; }
         q.file = f; q.pos = pos; q.bytes = n;
+        if (!ok || !write_meta(q, sync_meta_)) {
+            rm_rec(f); q.file.clear();
+            std::fprintf(stderr, "[duet-server] cannot write %s (disk full?)\n", f.c_str());
+            return false;
+        }
         return true;
     }
     void disk_budget() {   // drop least recently used files beyond the budget (records still in the pool keep their pool copy)
@@ -357,7 +425,7 @@ private:
             size_t tot = 0; Parked* lru = nullptr;
             for (Parked& q : pk_) if (!q.file.empty()) { tot += q.bytes; if (!lru || q.used < lru->used) lru = &q; }
             if (tot <= disk_budget_ || !lru) break;
-            ::unlink(lru->file.c_str()); lru->file.clear();
+            rm_rec(lru->file); lru->file.clear();
         }
         prune();
     }
@@ -377,8 +445,9 @@ private:
         }
         if (!r.id && !cache_dir_.empty()) {
             r.file = new_file();
-            if (!engp->park_checkpoint_file(slot, r.file, r.pos, r.bytes, err)) {
-                ::unlink(r.file.c_str());
+            if (!engp->park_checkpoint_file(slot, r.file, r.pos, r.bytes, err) || !write_meta(r, sync_meta_)) {
+                if (err.empty()) err = "cannot write " + r.file + ".meta";
+                rm_rec(r.file);
                 std::fprintf(stderr, "[duet-server] park to disk: %s\n", err.c_str());
                 return false;
             }
@@ -392,17 +461,17 @@ private:
         q.used = ++tick_;
         if (q.id && engp->parked_alive(q.id)) return engp->restore_parked(q.id, pos, err);
         if (q.file.empty()) { err = "parked sequence no longer available"; return false; }
+        ::utimensat(AT_FDCWD, q.file.c_str(), nullptr, 0);
         if (!engp->restore_file(q.file, q.pos, q.bytes, err)) return false;
         pos = q.pos;
         return true;
     }
 public:
     int park_min_ = 1024;
-    // ------------------------------------------------ prompt-cache persistence (model switches, restarts)
-    // --cache-dir DIR: parked records spill to DIR/rec-N.bin when the pinned pool is full, and DIR/index lists every
-    // record ("DUETIDX1", identity, file_seq, records {file, pos, bytes, flags, ntok, toks, nlogits, logits}). save_cache
-    // parks every checkpoint of >= park_min tokens, writes pool records that have no file yet, then the index; on load
-    // the records are registered as files (read back only when a prompt uses one).
+    // ------------------------------------------------ prompt-cache persistence (model switches, restarts, crashes)
+    // --cache-dir DIR: parked records spill to DIR/rec-N.bin (+ .meta) when the pinned pool is full. save_cache (shutdown)
+    // parks every checkpoint of >= park_min tokens and writes the pool records that have no file yet; on load the records
+    // are registered as files (read back only when a prompt uses one). A crash loses only the pool's unwritten records.
     std::string cache_id;
     void set_cache_dir(const std::string& d, size_t budget) {
         cache_dir_ = d; disk_budget_ = budget;
@@ -411,6 +480,7 @@ public:
     }
     bool save_cache(std::string& err) {
         if (cache_dir_.empty()) { err = "no --cache-dir"; return false; }
+        sync_meta_ = true;
         for (Ckpt& c : ck_) {
             if ((int) c.toks.size() < park_min_) continue;
             bool have = false;
@@ -419,88 +489,86 @@ public:
         }
         prune();
         size_t total = 0, written = 0;
+        uint32_t n = 0, failed = 0;
         for (Parked& q : pk_) {
             const bool had = !q.file.empty();
-            if (!persist(q)) continue;
-            if (!had) written += q.bytes;
+            if (!persist(q)) { ++failed; continue; }
+            if (!had) { written += q.bytes; ::utimensat(AT_FDCWD, q.file.c_str(), nullptr, 0); }
         }
         disk_budget();
-        const std::string idx = cache_dir_ + "/index", tmp = idx + ".tmp";
-        FILE* f = std::fopen(tmp.c_str(), "wb");
-        if (!f) { err = "cannot write " + tmp; return false; }
-        bool ok = true;
-        auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
-        auto W32 = [&](uint32_t v) { W(&v, 4); };
-        auto WS = [&](const std::string& t) { W32((uint32_t) t.size()); W(t.data(), t.size()); };
-        W("DUETIDX1", 8);
-        WS(cache_id);
-        W(&file_seq_, 8);
-        uint32_t n = 0;
-        for (const Parked& q : pk_) n += !q.file.empty();
-        W32(n);
-        for (const Parked& q : pk_) {
-            if (q.file.empty()) continue;
-            WS(q.file.substr(q.file.find_last_of('/') + 1));
-            W32((uint32_t) q.pos); const uint64_t b = q.bytes; W(&b, 8); W32(q.prefix ? 1u : 0u);
-            W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
-            W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
-            total += q.bytes;
-        }
-        if (std::fclose(f) != 0) ok = false;
-        if (!ok || std::rename(tmp.c_str(), idx.c_str()) != 0) { std::remove(tmp.c_str()); err = "write failed: " + idx; return false; }
+        for (const Parked& q : pk_) if (!q.file.empty()) { ++n; total += q.bytes; }
+        sync_meta_ = false;
         std::fprintf(stderr, "[duet-server] prompt cache saved: %u sequences, %.1f GiB on disk (%.1f GiB written) in %s\n", n,
                      total / 1073741824.0, written / 1073741824.0, cache_dir_.c_str());
+        if (failed) { err = std::to_string(failed) + " sequences could not be written"; return false; }
         return true;
     }
     bool load_cache() {
-        const std::string idx = cache_dir_ + "/index";
-        FILE* f = std::fopen(idx.c_str(), "rb");
-        bool ok = f != nullptr;
-        auto R = [&](void* p, size_t n) { if (ok && n && std::fread(p, 1, n, f) != n) ok = false; };
-        auto R32 = [&]() { uint32_t v = 0; R(&v, 4); return v; };
-        auto RS = [&]() { const uint32_t n = R32(); std::string t(n < 4096 ? n : 0, '\0'); if (n >= 4096) ok = false; R(t.data(), t.size()); return t; };
-        char magic[8] = {};
-        R(magic, 8);
-        const std::string id = RS();
-        bool match = ok && std::memcmp(magic, "DUETIDX1", 8) == 0 && id == cache_id;
-        int loaded = 0;
-        uint32_t nrec = 0;
-        if (match) {
-            R(&file_seq_, 8);
-            nrec = R32();
-            for (uint32_t i = 0; ok && i < nrec; ++i) {
-                Parked q;
-                q.file = cache_dir_ + "/" + RS();
+        struct Found { Parked q; timespec mt; };
+        std::vector<Found> got;
+        int other = 0, broken = 0;
+        DIR* dp = ::opendir(cache_dir_.c_str());
+        if (!dp) return false;
+        std::vector<std::string> names;
+        while (dirent* de = ::readdir(dp)) names.push_back(de->d_name);
+        ::closedir(dp);
+        auto ends = [](const std::string& a, const char* b) { const size_t n = std::strlen(b); return a.size() >= n && a.compare(a.size() - n, n, b) == 0; };
+        for (const std::string& nm : names) {
+            if (nm.compare(0, 4, "rec-") != 0 || !ends(nm, ".bin.meta")) continue;
+            const std::string meta = cache_dir_ + "/" + nm, bin = meta.substr(0, meta.size() - 5);
+            FILE* f = std::fopen(meta.c_str(), "rb");
+            bool ok = f != nullptr;
+            auto R = [&](void* p, size_t n) { if (ok && n && std::fread(p, 1, n, f) != n) ok = false; };
+            auto R32 = [&]() { uint32_t v = 0; R(&v, 4); return v; };
+            char magic[8] = {};
+            R(magic, 8);
+            const uint32_t il = R32();
+            std::string id(il < 4096 ? il : 0, '\0');
+            if (il >= 4096) ok = false;
+            R(id.data(), id.size());
+            ok = ok && std::memcmp(magic, "DUETREC1", 8) == 0;
+            const bool mine = ok && id == cache_id;
+            Found F;
+            Parked& q = F.q;
+            if (mine) {
+                q.file = bin;
                 q.pos = (int) R32(); uint64_t b = 0; R(&b, 8); q.bytes = b; q.prefix = (R32() & 1u) != 0;
-                const uint32_t nt = R32(); if (nt > (1u << 24)) { ok = false; break; }
-                q.toks.resize(nt); R(q.toks.data(), nt * 4);
-                const uint32_t nl = R32(); if (nl > (1u << 24)) { ok = false; break; }
-                q.logits.resize(nl); R(q.logits.data(), nl * 4);
-                if (!ok) break;
-                struct stat st{};
-                if (q.bytes != engp->park_record_bytes(q.pos) || ::stat(q.file.c_str(), &st) != 0 || (size_t) st.st_size != q.bytes) continue;
-                q.used = ++tick_;
-                pk_.push_back(std::move(q));
-                ++loaded;
+                const uint32_t nt = R32(); if (nt > (1u << 24)) ok = false;
+                if (ok) { q.toks.resize(nt); R(q.toks.data(), nt * 4); }
+                const uint32_t nl = R32(); if (nl > (1u << 24)) ok = false;
+                if (ok) { q.logits.resize(nl); R(q.logits.data(), nl * 4); }
+            }
+            if (f) std::fclose(f);
+            struct stat st{};
+            if (mine && ok && q.bytes == engp->park_record_bytes(q.pos) && ::stat(bin.c_str(), &st) == 0 && (size_t) st.st_size == q.bytes) {
+                F.mt = st.st_mtim;
+                got.push_back(std::move(F));
+            } else {
+                (mine || !ok ? broken : other)++;
+                rm_rec(bin);
             }
         }
-        if (f) std::fclose(f);
-        // record files not in the index (another model's or settings', an interrupted save) are deleted
-        if (DIR* dp = ::opendir(cache_dir_.c_str())) {
-            while (dirent* de = ::readdir(dp)) {
-                const std::string nm = de->d_name;
-                if (nm.compare(0, 4, "rec-") != 0) continue;
-                const std::string full = cache_dir_ + "/" + nm;
-                bool used = false;
-                for (const Parked& q : pk_) if (q.file == full) used = true;
-                if (!used) ::unlink(full.c_str());
+        // oldest use first, so the least recently used records are the first dropped
+        std::sort(got.begin(), got.end(), [](const Found& a, const Found& b) {
+            return a.mt.tv_sec != b.mt.tv_sec ? a.mt.tv_sec < b.mt.tv_sec : a.mt.tv_nsec < b.mt.tv_nsec;
+        });
+        size_t total = 0;
+        for (Found& F : got) { F.q.used = ++tick_; total += F.q.bytes; pk_.push_back(std::move(F.q)); }
+        // data files without a .meta (an interrupted write), leftovers, the old index format
+        for (const std::string& nm : names) {
+            const std::string full = cache_dir_ + "/" + nm;
+            if (nm.compare(0, 4, "rec-") == 0) {
                 const uint64_t seq = std::strtoull(nm.c_str() + 4, nullptr, 10);
                 if (seq > file_seq_) file_seq_ = seq;
-            }
-            ::closedir(dp);
+                bool used = false;
+                for (const Parked& q : pk_) if (q.file == full || q.file + ".meta" == full) used = true;
+                if (!used) ::unlink(full.c_str());
+            } else if (nm == "index" || nm == "index.tmp") ::unlink(full.c_str());
         }
-        if (f && !match) std::fprintf(stderr, "[duet-server] prompt cache in %s is for a different model or settings; cleared\n", cache_dir_.c_str());
-        else if (f) std::fprintf(stderr, "[duet-server] prompt cache: %d of %u sequences on disk in %s%s\n", loaded, nrec, cache_dir_.c_str(), ok ? "" : " (index truncated)");
+        if (other) std::fprintf(stderr, "[duet-server] %d cached sequences in %s were for a different model or settings; cleared\n", other, cache_dir_.c_str());
+        if (broken) std::fprintf(stderr, "[duet-server] %d damaged cached sequences in %s; cleared\n", broken, cache_dir_.c_str());
+        std::fprintf(stderr, "[duet-server] prompt cache: %zu sequences (%.1f GiB) on disk in %s\n", got.size(), total / 1073741824.0, cache_dir_.c_str());
+        disk_budget();
         return true;
     }
 private:
@@ -599,7 +667,7 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
     for (;;) {
         ++R.n;
         if (!on_token(tok)) break;
-        if (R.n >= max_tokens) { R.finish = "length"; break; }
+        if (R.n >= max_tokens || g_stopping) { R.finish = "length"; break; }
         if ((int) S.live_size() + 1 >= S.max_ctx) { R.finish = "length"; break; }
         // draft length: bounded by the remaining budget and context (the drafter block needs 8 free positions)
         const int room = std::min(max_tokens - R.n, S.max_ctx - (int) S.live_size() - 8);
@@ -757,7 +825,7 @@ void handle_chat(int fd, const JV& req) {
     }
     std::lock_guard<std::mutex> lock(S.mu);
     ChatOut out;
-    if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, 400, err); return; }
+    if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     if (stream) {
         JV d = JV::obj();
@@ -1057,7 +1125,7 @@ void handle_responses(int fd, const JV& req) {
     };
     std::lock_guard<std::mutex> lock(S.mu);
     ChatOut out;
-    if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, 400, err); return; }
+    if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
     close_open();
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     JV usage = JV::obj();
@@ -1193,15 +1261,17 @@ void handle_conn(int fd) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // SIGTERM / SIGINT: blocked in every thread (set before CUDA starts its own threads) and handled by one waiter: while
-    // loading, exit at once; once serving, finish the running request, save the prompt cache (--cache-file), exit
+    // SIGTERM / SIGINT / SIGHUP: blocked in every thread (set before CUDA starts its own threads) and handled by one
+    // waiter: while loading, exit at once; once serving, stop the running request (generation ends, a prefill stops at
+    // the next chunk and parks its progress), save the prompt cache (--cache-dir), exit
     {
-        sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+        sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT); sigaddset(&ss, SIGHUP);
         pthread_sigmask(SIG_BLOCK, &ss, nullptr);
         std::thread([ss] {
             int sig = 0;
             sigwait(&ss, &sig);
             std::fprintf(stderr, "[duet-server] signal %d: shutting down\n", sig);
+            g_stopping = true;
             if (g_ready) {
                 std::lock_guard<std::mutex> lock(g_svc->mu);
                 std::string e;
@@ -1296,7 +1366,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[duet-server] sampling defaults: temp %.2f top_p %.2f top_k %d min_p %.2f, chat format %s\n",
                  svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->fmt->name());
 
-    // prompt cache persistence: restore now, save on SIGTERM / SIGINT (after the running request) and on POST /admin/save
+    svc->batch_ = batch;
+    // prompt cache persistence: restore now, save on SIGTERM / SIGINT / SIGHUP and on POST /admin/save
     {
         struct stat st{};
         if (::stat(pack.c_str(), &st) == 0)
