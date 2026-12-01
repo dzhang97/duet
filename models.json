@@ -18,9 +18,9 @@
                "--ctx", "131072", "--batch", "2048", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
     { "name": "qwen3.8-27b", "aliases": ["qwen"],
       "args": ["--model", "../llama.cpp-p100/models/Qwen3.8-27B-Q6_K.gguf",
-               "--ctx", "49152", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
+               "--ctx", "131072", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] },
     { "name": "qwen3.8-27b-abliterated", "aliases": ["qwen-abliterated"],
       "args": ["--model", "../models/Qwen3.8-27B/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf",
-               "--ctx", "65536", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] }
+               "--ctx", "131072", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024"] }
   ]
 }

@@ -103,11 +103,12 @@ struct QwEngine::Impl {
         cudaStream_t st = nullptr;
         size_t bytes = 0;
         std::vector<Layer> L;
-        uint8_t* embed = nullptr;      // raw Q6_K rows
+        const uint8_t* embed = nullptr;   // raw Q6_K rows (device view of the pinned host table)
         float* out_norm = nullptr;
         DMat head;
         // caches / state
-        __half *kc = nullptr, *vc = nullptr;        // [n_attn][nkv_l][ctx][hd]
+        uint8_t *kc = nullptr, *vc = nullptr;       // 8-bit KV [n_attn][nkv_l][ctx][hd] (q + 128)
+        __half *ksc = nullptr, *vsc = nullptr;      // their scales [n_attn][nkv_l][ctx][hd / 32]
         float *conv_hist = nullptr, *ssm = nullptr; // [n_rec][3][C], [n_rec][nvh_l][128][128]
         // activations
         float *x = nullptr, *xn = nullptr, *part = nullptr, *part2 = nullptr;
@@ -135,7 +136,8 @@ struct QwEngine::Impl {
         // split by halves (GPU0: embedding half, GPU1: hidden half)
         Layer ML; DMat MUP, MEH;
         float *men = nullptr, *mhn = nullptr, *msh = nullptr;
-        __half *mkc = nullptr, *mvc = nullptr;     // MTP KV [nkv_l][ctx][hd]
+        uint8_t *mkc = nullptr, *mvc = nullptr;     // MTP KV [nkv_l][ctx][hd]
+        __half *mksc = nullptr, *mvsc = nullptr;
         float* hlast = nullptr;                    // target hidden (output-normed) at the last processed position
         float *mx = nullptr, *mxn = nullptr, *mtmp = nullptr, *min_ = nullptr, *mg = nullptr;
         float *CIN = nullptr, *CX = nullptr, *CXN = nullptr, *CR = nullptr;   // catch-up rows (max_batch)
@@ -163,6 +165,7 @@ struct QwEngine::Impl {
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, V_l = 0, C_l = 0, Z_l = 0;
     float* h_logits = nullptr;    // pinned [vocab]
     float* h_am = nullptr;        // pinned: val0, idx0, val1, idx1
+    uint8_t* h_embed = nullptr;   // pinned, mapped: token embedding rows
     float* h_tk = nullptr;        // pinned: draft candidates, per GPU [vals | ids]
     int tk_nch() const { return (V_l + qk::TKQ_CH - 1) / qk::TKQ_CH; }
     int32_t last_am = -1;
@@ -356,15 +359,15 @@ struct QwEngine::Impl {
             const double t0 = now_s();
             // weights
             const std::vector<float> on = read_f32(T("output_norm.weight"));
-            std::vector<uint8_t> embraw(emb.nbytes);
-            if (!gg.read(emb, 0, emb.nbytes, embraw.data(), err)) return false;
+            // token embedding (raw Q6_K, ~1 GB): pinned host memory read by both GPUs over PCIe (one 4 KB row per token)
+            QCK(cudaHostAlloc((void**) &h_embed, emb.nbytes, cudaHostAllocPortable | cudaHostAllocMapped));
+            if (!gg.read(emb, 0, emb.nbytes, h_embed, err)) return false;
             for (int g = 0; g < NG; ++g) {
                 Shard& s = sh[g];
                 QCK(cudaSetDevice(s.dev));
-                s.embed = upload(embraw, s.bytes);
+                QCK(cudaHostGetDevicePointer((void**) &s.embed, h_embed, 0));
                 s.out_norm = f32_dev(s, on);
             }
-            embraw.clear(); embraw.shrink_to_fit();
             for (int g = 0; g < NG; ++g) sh[g].L.resize(c.n_layer);
             int ia = 0, ir = 0;
             for (int l = 0; l < c.n_layer; ++l) {
@@ -475,8 +478,10 @@ struct QwEngine::Impl {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
             const size_t ctx = (size_t) o.max_ctx;
-            s.kc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
-            s.vc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
+            s.kc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
+            s.vc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
+            s.ksc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
+            s.vsc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
             s.conv_hist = dalloc<float>((size_t) c.n_rec * 3 * C_l, s.bytes);
             s.ssm = dalloc<float>((size_t) c.n_rec * nvh_l * c.dk * c.dk, s.bytes);
             s.x = dalloc<float>(c.D, s.bytes); s.xn = dalloc<float>(c.D, s.bytes); s.part = dalloc<float>(c.D, s.bytes); s.part2 = dalloc<float>(c.D, s.bytes);
@@ -525,7 +530,8 @@ struct QwEngine::Impl {
             s.hlast = dalloc<float>(c.D, s.bytes);
             if (!mtp) continue;
             const size_t ctx = (size_t) o.max_ctx, M = (size_t) o.max_batch;
-            s.mkc = dalloc<__half>((size_t) nkv_l * ctx * c.hd, s.bytes); s.mvc = dalloc<__half>((size_t) nkv_l * ctx * c.hd, s.bytes);
+            s.mkc = dalloc<uint8_t>((size_t) nkv_l * ctx * c.hd, s.bytes); s.mvc = dalloc<uint8_t>((size_t) nkv_l * ctx * c.hd, s.bytes);
+            s.mksc = dalloc<__half>((size_t) nkv_l * ctx * c.hd / 32, s.bytes); s.mvsc = dalloc<__half>((size_t) nkv_l * ctx * c.hd / 32, s.bytes);
             s.mx = dalloc<float>(c.D, s.bytes); s.mxn = dalloc<float>(c.D, s.bytes); s.mtmp = dalloc<float>(c.D, s.bytes);
             s.min_ = dalloc<float>(c.D, s.bytes); s.mg = dalloc<float>(c.D, s.bytes);
             s.CIN = dalloc<float>(M * c.D, s.bytes); s.CX = dalloc<float>(M * c.D, s.bytes); s.CXN = dalloc<float>(M * c.D, s.bytes);
@@ -615,10 +621,10 @@ struct QwEngine::Impl {
                     float* ys[3] = {s.qg, s.kk, s.vv};
                     gemv(s, L.in, ys, 3, s.xn);
                     const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
-                    qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.kc + lay, s.vc + lay, s.pos, nqh_l, nkv_l, c.hd,
+                    qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pos, nqh_l, nkv_l, c.hd,
                                        c.n_rot, theta_scale, c.eps, o.max_ctx};
                     qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
-                    qk::AttArgs aa{s.q, s.kc + lay, s.vc + lay, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+                    qk::AttArgs aa{s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
                     const int G = nqh_l / nkv_l;
                     if (G == 6) qk::k_att<6><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
                     else if (G == 4) qk::k_att<4><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
@@ -850,7 +856,7 @@ struct QwEngine::Impl {
             float* ys[2] = {s.KK, s.VV};
             if (exact) vgemv(s, &s.ML.in[1], ys, 2, s.CXN, c.D, M);
             else pgemm(s, &s.ML.in[1], ys, 2, s.CXN, c.D, M);
-            qk::AttPrepMArgs pa{nullptr, s.KK, s.VV, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, q0, 0, nkv_l, c.hd,
+            qk::AttPrepMArgs pa{nullptr, s.KK, s.VV, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, s.mksc, s.mvsc, q0, 0, nkv_l, c.hd,
                                 c.n_rot, theta_scale, c.eps, o.max_ctx};
             qk::k_att_prep_m<<<dim3(M, nkv_l), 256, 0, s.st>>>(pa);
         }
@@ -879,7 +885,7 @@ struct QwEngine::Impl {
             QCK(cudaSetDevice(s.dev));
             float* ys[2] = {s.kk, s.vv};
             gemv(s, &s.ML.in[1], ys, 2, s.mxn);
-            qk::AttPrepArgs pa{nullptr, s.kk, s.vv, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, s.pos, 0, nkv_l, c.hd,
+            qk::AttPrepArgs pa{nullptr, s.kk, s.vv, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, s.mksc, s.mvsc, s.pos, 0, nkv_l, c.hd,
                                c.n_rot, theta_scale, c.eps, o.max_ctx};
             qk::k_att_prep<<<nkv_l, 256, 0, s.st>>>(pa);
             QCK(cudaMemcpyAsync(s.hlast, s.xn, (size_t) c.D * 4, cudaMemcpyDeviceToDevice, s.st));
@@ -919,10 +925,10 @@ struct QwEngine::Impl {
             Layer& L = s.ML;
             float* ys[3] = {s.qg, s.kk, s.vv};
             gemv(s, L.in, ys, 3, s.mxn);
-            qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.mkc, s.mvc, s.pos, nqh_l, nkv_l, c.hd,
+            qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.mkc, s.mvc, s.mksc, s.mvsc, s.pos, nqh_l, nkv_l, c.hd,
                                c.n_rot, theta_scale, c.eps, o.max_ctx};
             qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
-            qk::AttArgs aa{s.q, s.mkc, s.mvc, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+            qk::AttArgs aa{s.q, s.mkc, s.mvc, s.mksc, s.mvsc, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
             const int G = nqh_l / nkv_l;
             if (G == 6) qk::k_att<6><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
             else if (G == 4) qk::k_att<4><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
@@ -1035,11 +1041,11 @@ struct QwEngine::Impl {
                     float* ys[3] = {s.QG, s.KK, s.VV};
                     vgemv(s, L.in, ys, 3, s.XN, c.D, M);
                     const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
-                    qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, pos, nqh_l, nkv_l, c.hd,
+                    qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos, nqh_l, nkv_l, c.hd,
                                         c.n_rot, theta_scale, c.eps, o.max_ctx};
                     qk::k_att_prep_m<<<dim3(M, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
                     // split-K attention per token (keys [0, pos + m]), partials in the prefill buffers
-                    qk::AttArgs aa{s.Q, s.kc + lay, s.vc + lay, s.VPM, s.VPL, s.VPO, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+                    qk::AttArgs aa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL, s.VPO, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
                     const int G = nqh_l / nkv_l;
                     const dim3 ag(nkv_l, qk::ATT_NSPLIT, M);
                     if (G == 6) qk::k_att<6><<<ag, 128, 0, s.st>>>(aa);
@@ -1212,10 +1218,10 @@ struct QwEngine::Impl {
             float* ys[3] = {s.QG, s.KK, s.VV};
             pgemm(s, L.in, ys, 3, xn, c.D, n);
             const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
-            qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, pos0 + r0, nqh_l, nkv_l, c.hd,
+            qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0 + r0, nqh_l, nkv_l, c.hd,
                                 c.n_rot, theta_scale, c.eps, o.max_ctx};
             qk::k_att_prep_m<<<dim3(n, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
-            qk::FAttnArgs fa{s.Q, s.kc + lay, s.vc + lay, s.QG, s.Y, pos0 + r0, n, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+            qk::FAttnArgs fa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.QG, s.Y, pos0 + r0, n, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
             qk::k_fattn<<<dim3((n + qk::FA_BQ - 1) / qk::FA_BQ, nqh_l), 128, 0, s.st>>>(fa);
             pgemm(s, &L.out, &P, 1, s.Y, nqh_l * c.hd, n);
         } else {
@@ -1345,7 +1351,7 @@ struct QwEngine::Impl {
         v_M = 0;
     }
     size_t park_gpu_bytes(int pos) const {   // per GPU: conv + ssm + hlast + K and V rows [0, pos) of every attention layer (+ MTP)
-        return (conv_elems() + ssm_elems() + c.D) * 4 + (size_t) (c.n_attn + (mtp ? 1 : 0)) * nkv_l * 2 * pos * c.hd * 2;
+        return (conv_elems() + ssm_elems() + c.D) * 4 + (size_t) (c.n_attn + (mtp ? 1 : 0)) * nkv_l * 2 * pos * (c.hd + c.hd / 32 * 2);   // 8-bit rows + scales
     }
     // copy between the device state (checkpoint slot + KV rows) and host memory at `host`; to_host: device -> host
     void park_copy(int slot, int pos, uint8_t* host, bool to_host) {
@@ -1364,14 +1370,18 @@ struct QwEngine::Impl {
             for (int la = 0; la < c.n_attn; ++la)
                 for (int hh = 0; hh < nkv_l; ++hh) {
                     const size_t base = ((size_t) la * nkv_l + hh) * o.max_ctx * c.hd;
-                    cp(s.kc + base, (size_t) pos * c.hd * 2);
-                    cp(s.vc + base, (size_t) pos * c.hd * 2);
+                    cp(s.kc + base, (size_t) pos * c.hd);
+                    cp(s.vc + base, (size_t) pos * c.hd);
+                    cp(s.ksc + base / 32, (size_t) pos * c.hd / 32 * 2);
+                    cp(s.vsc + base / 32, (size_t) pos * c.hd / 32 * 2);
                 }
             if (mtp)
                 for (int hh = 0; hh < nkv_l; ++hh) {
                     const size_t base = (size_t) hh * o.max_ctx * c.hd;
-                    cp(s.mkc + base, (size_t) pos * c.hd * 2);
-                    cp(s.mvc + base, (size_t) pos * c.hd * 2);
+                    cp(s.mkc + base, (size_t) pos * c.hd);
+                    cp(s.mvc + base, (size_t) pos * c.hd);
+                    cp(s.mksc + base / 32, (size_t) pos * c.hd / 32 * 2);
+                    cp(s.mvsc + base / 32, (size_t) pos * c.hd / 32 * 2);
                 }
         }
         sync_all();

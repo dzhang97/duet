@@ -365,14 +365,30 @@ __global__ void k_vsum(VSum a) {
     a.y[seg][(size_t) m * rows + (row - a.start[seg])] = s;
 }
 
+// embedding rows live in pinned host memory: copy the token's row (nb * 210 bytes) into shared memory with one coalesced
+// pass over PCIe before decoding it
+constexpr int QE_ROW_WORDS = 2048;   // D <= 9984
+__device__ __forceinline__ const uint8_t* emb_row(const uint8_t* emb, int tok, int nb, uint32_t* srow) {
+    const size_t nbytes = (size_t) nb * 210;
+    const uint8_t* src = emb + (size_t) tok * nbytes;
+    if ((nbytes & 3) == 0) {
+        const uint32_t* s4 = (const uint32_t*) src;
+        for (int i = threadIdx.x; i < (int) (nbytes >> 2); i += blockDim.x) srow[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < (int) nbytes; i += blockDim.x) ((uint8_t*) srow)[i] = src[i];
+    }
+    __syncthreads();
+    return (const uint8_t*) srow;
+}
 // ---------------------------------------------------------------- embedding (raw ggml Q6_K row) + rmsnorm
 // x = dequant(row tok), xn = rmsnorm(x) * w. One block of 256 threads; D % 256 == 0.
 __global__ void __launch_bounds__(256) k_embed_q6k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
                                                   float* __restrict__ x, float* __restrict__ xn, const float* __restrict__ w, float eps) {
     __shared__ float red[32];
+    __shared__ uint32_t srow[QE_ROW_WORDS];
     const int t = *tok;
     const int nb = D / 256;
-    const uint8_t* row = emb + (size_t) t * nb * 210;
+    const uint8_t* row = emb_row(emb, t, nb, srow);
     float ss = 0.f;
     for (int b = 0; b < nb; ++b) {
         const uint8_t* B = row + b * 210;
@@ -512,10 +528,32 @@ __global__ void __launch_bounds__(512) k_gdn_step(GdnArgs a) {
     }
 }
 
+// ---------------------------------------------------------------- 8-bit KV cache
+// K / V rows are stored as bytes q + 128 (q in [-127, 127]) with one fp16 scale per 32 dims: value = q * scale.
+// Writers: a warp owns one 32-dim block (thread t = dim t).
+__device__ __forceinline__ void kv8_store(uint8_t* __restrict__ q, __half* __restrict__ sc, size_t e, float x) {
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const __half sh = __float2half(amax / 127.f);
+    const float s = __half2float(sh);
+    const int qi = s > 0.f ? max(-127, min(127, __float2int_rn(x / s))) : 0;
+    q[e] = (uint8_t) (qi + 128);
+    if ((threadIdx.x & 31) == 0) sc[e >> 5] = sh;
+}
+// 4 cache bytes (one word) -> 4 floats q (unscaled)
+__device__ __forceinline__ void kv8_unpack(uint32_t w, float* f) {
+    f[0] = __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7650)) - (8388608.f + 128.f);
+    f[1] = __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7651)) - (8388608.f + 128.f);
+    f[2] = __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7652)) - (8388608.f + 128.f);
+    f[3] = __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7653)) - (8388608.f + 128.f);
+}
+
 // ---------------------------------------------------------------- gated attention (decode)
 // prep: qg = [nqh][2][hd] (query | gate per head), kk/vv = [nkv][hd]. q/k rmsnorm (weights [hd]), NeoX rope on the first
-// n_rot dims (theta = pos * theta_scale^i), K/V appended to the fp16 cache [nkv][ctx][hd]. grid nqh + nkv, 256 threads.
-struct AttPrepArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; __half* kc; __half* vc;
+// n_rot dims (theta = pos * theta_scale^i), K/V appended to the 8-bit cache [nkv][ctx][hd]. grid nqh + nkv, 256 threads.
+struct AttPrepArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; uint8_t* kc; uint8_t* vc;
+                     __half* ksc; __half* vsc;
                      const int* pos; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx; };
 __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
     __shared__ float red[32], buf[256];
@@ -541,8 +579,9 @@ __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
     }
     if (isq) a.q[(size_t) hh * a.hd + t] = out;
     else {
-        a.kc[((size_t) hh * a.ctx + p) * a.hd + t] = __float2half(out);
-        a.vc[((size_t) hh * a.ctx + p) * a.hd + t] = __float2half(a.vv[(size_t) hh * a.hd + t]);
+        const size_t e = ((size_t) hh * a.ctx + p) * a.hd + t;
+        kv8_store(a.kc, a.ksc, e, out);
+        kv8_store(a.vc, a.vsc, e, a.vv[(size_t) hh * a.hd + t]);
     }
 }
 // split-K attention: grid (nkv, NSPLIT), 128 threads = 4 warps. Each block: the G = nqh/nkv query heads of kv head kh over
@@ -550,7 +589,7 @@ __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
 constexpr int ATT_NSPLIT = 32;
 // blockIdx.z = token m of a verify (M tokens at *pos ...): query rows q + m * nqh * 256, keys [0, *pos + m], partials at
 // (m * nqh + head) * ATT_NSPLIT + split. Decode: gridDim.z = 1.
-struct AttArgs { const float* q; const __half* kc; const __half* vc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale; };
+struct AttArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale; };
 template <int G>
 __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     __shared__ __align__(16) float qs[G][256];
@@ -570,31 +609,30 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     for (int g = 0; g < G; ++g) { m[g] = -INFINITY; l[g] = 0.f;
 #pragma unroll
         for (int d = 0; d < 8; ++d) o[g][d] = 0.f; }
-    const __half* K = a.kc + (size_t) kh * a.ctx * 256;
-    const __half* V = a.vc + (size_t) kh * a.ctx * 256;
+    const uint8_t* K = a.kc + (size_t) kh * a.ctx * 256;
+    const uint8_t* V = a.vc + (size_t) kh * a.ctx * 256;
+    const __half* KS = a.ksc + (size_t) kh * a.ctx * 8;
+    const __half* VS = a.vsc + (size_t) kh * a.ctx * 8;
     for (int key = k0 + w; key < k1; key += 4) {
-        const uint4 kr = *(const uint4*) (K + (size_t) key * 256 + lane * 8);
-        const uint4 vr = *(const uint4*) (V + (size_t) key * 256 + lane * 8);
-        const __half2* k2 = (const __half2*) &kr;
-        const __half2* v2 = (const __half2*) &vr;
+        const uint2 kr = *(const uint2*) (K + (size_t) key * 256 + lane * 8);
+        const uint2 vr = *(const uint2*) (V + (size_t) key * 256 + lane * 8);
+        const float ks = __half2float(KS[(size_t) key * 8 + (lane >> 2)]), vs = __half2float(VS[(size_t) key * 8 + (lane >> 2)]);
         float kf[8], vf[8];
-#pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            const float2 f = __half22float2(k2[d]); kf[2 * d] = f.x; kf[2 * d + 1] = f.y;
-            const float2 u = __half22float2(v2[d]); vf[2 * d] = u.x; vf[2 * d + 1] = u.y;
-        }
+        kv8_unpack(kr.x, kf); kv8_unpack(kr.y, kf + 4);
+        kv8_unpack(vr.x, vf); kv8_unpack(vr.y, vf + 4);
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             const float4 qa = *(const float4*) &qs[g][lane * 8], qb = *(const float4*) &qs[g][lane * 8 + 4];
             float s = qa.x * kf[0];
             s = fmaf(qa.y, kf[1], s); s = fmaf(qa.z, kf[2], s); s = fmaf(qa.w, kf[3], s);
             s = fmaf(qb.x, kf[4], s); s = fmaf(qb.y, kf[5], s); s = fmaf(qb.z, kf[6], s); s = fmaf(qb.w, kf[7], s);
-            s = warp_sum(s) * a.scale;
+            s = warp_sum(s * ks) * a.scale;
             const float mn = fmaxf(m[g], s);
             const float c = expf(m[g] - mn), e = expf(s - mn);
             l[g] = l[g] * c + e;
+            const float ev = e * vs;
 #pragma unroll
-            for (int d = 0; d < 8; ++d) o[g][d] = o[g][d] * c + e * vf[d];
+            for (int d = 0; d < 8; ++d) o[g][d] = o[g][d] * c + ev * vf[d];
             m[g] = mn;
         }
     }

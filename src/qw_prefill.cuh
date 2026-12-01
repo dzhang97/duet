@@ -482,10 +482,11 @@ __global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, i
 __global__ void __launch_bounds__(256) k_embed_q6k_m(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
                                                     float* __restrict__ X, float* __restrict__ XN, const float* __restrict__ w, float eps) {
     __shared__ float red[32];
+    __shared__ uint32_t srow[QE_ROW_WORDS];
     const int m = blockIdx.x;
     const int t = tok[m];
     const int nb = D / 256;
-    const uint8_t* row = emb + (size_t) t * nb * 210;
+    const uint8_t* row = emb_row(emb, t, nb, srow);
     float* x = X + (size_t) m * D;
     float ss = 0.f;
     for (int b = 0; b < nb; ++b) {
@@ -748,7 +749,8 @@ __global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, 
 // ---------------------------------------------------------------- attention over a chunk
 // prep: grid (M, nqh + nkv), 256 threads. QG[m][nqh][2][hd], Kin/Vin[m][nkv][hd] -> Q[m][nqh][hd] (normed, roped),
 // cache rows pos0 + m.
-struct AttPrepMArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; __half* kc; __half* vc;
+struct AttPrepMArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; uint8_t* kc; uint8_t* vc;
+                      __half* ksc; __half* vsc;
                       int pos0; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx; };
 __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     __shared__ float red[32], buf[256];
@@ -774,14 +776,26 @@ __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     }
     if (isq) a.q[((size_t) m * a.nqh + hh) * a.hd + t] = out;
     else {
-        a.kc[((size_t) hh * a.ctx + p) * a.hd + t] = __float2half(out);
-        a.vc[((size_t) hh * a.ctx + p) * a.hd + t] = __float2half(a.vv[((size_t) m * a.nkv + hh) * a.hd + t]);
+        const size_t e = ((size_t) hh * a.ctx + p) * a.hd + t;
+        kv8_store(a.kc, a.ksc, e, out);
+        kv8_store(a.vc, a.vsc, e, a.vv[((size_t) m * a.nkv + hh) * a.hd + t]);
     }
 }
 // causal flash attention: grid (ceil(M / 16), nqh), 128 threads. Query m (position pos0 + m) attends keys [0, pos0 + m].
-// fp32 math; Q in shared memory as fp32, K/V tiles of 16 keys as fp16. Output O[m][h][hd] * sigmoid(gate).
+// fp32 math; Q in shared memory as fp32, K/V tiles of 16 keys dequantised to fp16. Output O[m][h][hd] * sigmoid(gate).
+// 8 cache bytes + their block scale -> 8 halves (q exact as 1024 + b - 1152, then * scale)
+__device__ __forceinline__ uint4 kv8_half8(uint2 b, __half scale) {
+    const __half2 s2 = __half2half2(scale);
+    const uint32_t off = 0x64806480u;   // 1152, 1152
+    auto cv = [&](uint32_t w, uint32_t sel) {
+        const uint32_t r = __byte_perm(w, 0x64646464u, sel);
+        const __half2 h = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&r), *reinterpret_cast<const __half2*>(&off)), s2);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+    return make_uint4(cv(b.x, 0x5140), cv(b.x, 0x7362), cv(b.y, 0x5140), cv(b.y, 0x7362));
+}
 constexpr int FA_BQ = 16, FA_BK = 16;
-struct FAttnArgs { const float* q; const __half* kc; const __half* vc; const float* qg; float* out; int pos0; int M; int nqh; int nkv; int ctx; float scale; };
+struct FAttnArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; const float* qg; float* out; int pos0; int M; int nqh; int nkv; int ctx; float scale; };
 __global__ void __launch_bounds__(128) k_fattn(FAttnArgs a) {
     __shared__ __align__(16) float Qs[FA_BQ][256];
     __shared__ __align__(16) __half Ks[FA_BK][256 + 8];
@@ -802,15 +816,21 @@ __global__ void __launch_bounds__(128) k_fattn(FAttnArgs a) {
 #pragma unroll
     for (int r = 0; r < FA_BQ; ++r) { o[r][0] = 0.f; o[r][1] = 0.f; }
     const int kend = a.pos0 + m0 + nq;   // keys [0, kend)
-    const __half* Kh = a.kc + (size_t) kvh * a.ctx * 256;
-    const __half* Vh = a.vc + (size_t) kvh * a.ctx * 256;
+    const uint8_t* Kh = a.kc + (size_t) kvh * a.ctx * 256;
+    const uint8_t* Vh = a.vc + (size_t) kvh * a.ctx * 256;
+    const __half* KSh = a.ksc + (size_t) kvh * a.ctx * 8;
+    const __half* VSh = a.vsc + (size_t) kvh * a.ctx * 8;
     __syncthreads();
     for (int k0 = 0; k0 < kend; k0 += FA_BK) {
         // load K/V tile: 16 keys x 256 = 4096 halves each; 128 threads x 4 uint4 (8 halves)
         for (int i = t; i < FA_BK * 32; i += 128) {
             const int r = i / 32, c8 = (i % 32) * 8;
             uint4 kv4 = make_uint4(0, 0, 0, 0), vv4 = make_uint4(0, 0, 0, 0);
-            if (k0 + r < kend) { kv4 = *(const uint4*) (Kh + (size_t) (k0 + r) * 256 + c8); vv4 = *(const uint4*) (Vh + (size_t) (k0 + r) * 256 + c8); }
+            if (k0 + r < kend) {
+                const size_t key = (size_t) (k0 + r);
+                kv4 = kv8_half8(*(const uint2*) (Kh + key * 256 + c8), KSh[key * 8 + c8 / 32]);
+                vv4 = kv8_half8(*(const uint2*) (Vh + key * 256 + c8), VSh[key * 8 + c8 / 32]);
+            }
             *(uint4*) &Ks[r][c8] = kv4; *(uint4*) &Vs[r][c8] = vv4;
         }
         __syncthreads();

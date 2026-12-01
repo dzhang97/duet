@@ -137,7 +137,7 @@ duet tokenize GGUF --text "..." | --roundtrip IDS N                     # tokeni
 sampling defaults (`general.sampling.*`) come from the same file:
 
 ```
-./build/duet-server --model /path/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf --port 8080 --ctx 65536
+./build/duet-server --model /path/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf --port 8080 --ctx 131072
 ```
 
 * Split: Gated DeltaNet layers by key head (value head h uses key head h % 16, so each GPU owns 8 key heads and the 24
@@ -149,6 +149,11 @@ sampling defaults (`general.sampling.*`) come from the same file:
   ~9.5 TFLOPS), DeltaNet scan with the 128x128 state per head in registers, flash attention, chunk halves pipelined
   so the all-reduce copies overlap compute. The conv / scan kernels can write a checkpoint at any position inside the
   forward: the server keeps one at the start of the final turn, so the next agent turn reuses everything before it.
+* KV cache: 8 bits (bytes q + 128 with an fp16 scale per 32 dims, quantised as K / V are written; decode attention
+  dequantises in registers, flash attention into its fp16 tiles), so 128k context fits both Qwen3.8-27B files (stock:
+  0.67 GiB free per GPU). The 1 GB token embedding stays in pinned host memory (each lookup copies the 4 KB row over
+  PCIe; no measurable cost). vs fp16 KV, mean KLD to llama.cpp (fp16 KV): 768 tokens 0.000022 -> 0.000048, 32k
+  0.000054 -> 0.000068 (PPL 1.4355 -> 1.4362, top-1 100 %).
 * Q8_0 / Q4_0: decode reads bytes / nibbles as float mantissas (`prmt` / `lop3`), prefill decodes them to fp16 scaled by a
   per-tensor power of two.
 * vs llama.cpp-p100 logits (same GGUF): abliterated Q6_K mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %;
