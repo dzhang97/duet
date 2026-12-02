@@ -28,10 +28,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -685,6 +687,21 @@ JV video_json(const Video& v) {
     if (!v.error.empty()) { JV e = JV::obj(); e.set("message", JV::str(v.error)); o.set("error", e); }
     return o;
 }
+// a fragmented MP4 (what sd-server writes into memory) -> a standard one with its index first (+faststart), which
+// every player and phone takes; stream copy with the system ffmpeg, the file kept as is when that fails
+void mp4_faststart(const std::string& f) {
+    const std::string tmp = f + ".tmp.mp4";
+    const char* argv[] = {"ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", f.c_str(), "-c", "copy", "-movflags", "+faststart", tmp.c_str(), nullptr};
+    pid_t pid = 0;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    const int rc = posix_spawnp(&pid, "ffmpeg", &fa, nullptr, const_cast<char* const*>(argv), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    int st = 0;
+    if (rc == 0 && ::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) std::rename(tmp.c_str(), f.c_str());
+    else { std::remove(tmp.c_str()); logf("video: ffmpeg remux of %s failed; kept the fragmented MP4", f.c_str()); }
+}
 void video_run(std::shared_ptr<Video> v, int m) {
     Daemon& D = *g_d;
     auto set = [&](const char* st, const std::string& err = "") { std::lock_guard<std::mutex> lk(g_vmu); v->status = st; v->error = err; };
@@ -722,6 +739,7 @@ void video_run(std::shared_ptr<Video> v, int m) {
             ::mkdir(dir.c_str(), 0755);
             const std::string f = dir + "/" + v->id + "." + ext;
             std::ofstream(f, std::ios::binary).write((const char*) bytes.data(), (std::streamsize) bytes.size());
+            if (ext == "mp4" && !bytes.empty()) mp4_faststart(f);
             std::lock_guard<std::mutex> lk(g_vmu);
             v->file = f; v->mime = res["mime_type"].str_or("video/" + ext); v->progress = 100;
             v->status = bytes.empty() ? "failed" : "completed";
@@ -975,7 +993,7 @@ void term_media(const std::string& cmd, const std::string& rest) {
         HttpResp c;
         if (!self_call("GET", "/v1/videos/" + id + "/content", "", "", c) || c.status != 200) { logf("video: download failed: %s", err_text(c).c_str()); return; }
         const std::string ct = c.headers.count("content-type") ? c.headers["content-type"] : "video/webm";
-        const std::string f = out_path("video", (ct.find("avi") != std::string::npos || ct.find("msvideo") != std::string::npos) ? "avi" : ct.find("webp") != std::string::npos ? "webp" : "webm");
+        const std::string f = out_path("video", ct.find("mp4") != std::string::npos ? "mp4" : (ct.find("avi") != std::string::npos || ct.find("msvideo") != std::string::npos) ? "avi" : ct.find("webp") != std::string::npos ? "webp" : "webm");
         if (save_file(f, c.body.data(), c.body.size())) logf("video: %s (%.0f s)", f.c_str(), now_s() - t0);
     } else if (cmd == "say") {
         TermArgs a = term_args(rest, "tts", {"voice", "format"});

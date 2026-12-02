@@ -282,7 +282,7 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
 
   ```
   image [MODEL] [size=WxH] PROMPT                        e.g.  image qwen-image size=1536x1024 a poster that says DUET
-  video [MODEL] [seconds=N] [size=WxH] PROMPT            e.g.  video seconds=2 waves on a beach at dusk
+  video [MODEL] [seconds=N] [size=WxH] PROMPT            e.g.  video seconds=2 waves on a beach at dusk   (-> .mp4)
   say [MODEL] [voice=NAME] [format=mp3|opus|wav] TEXT    e.g.  say qwen3-tts voice=ryan Hello there
   transcribe [MODEL] FILE                                e.g.  transcribe /path/voice.ogg
   ```
@@ -290,13 +290,14 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
   worker's WAV; `wav` / `pcm` (streamed) pass through. Uploads in Ogg Opus (voice notes) are decoded to 16 kHz WAV for
   the speech worker; `response_format` `text`, `verbose_json`, `srt` and `vtt` are made from its JSON.
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video) returns a
-  job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (WebM; MP4 needs FFmpeg).
+  job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (MP4: H.264 + AAC, remuxed by the
+  daemon to a standard `+faststart` file; needs the system `ffmpeg`, which sd-server also uses to encode).
 * Measured (2x P100): MiniMax-H3-Image (20B, UD-Q4_K_XL, 6 steps, Qwen3-VL-32B Q2 encoder on the second GPU)
   1024x1024 in 42 s; Krea-2 Turbo (Q8_0) 113 s. LTX-2.5 distilled (22B Q4_K_M split over both GPUs, 8 steps with
   Lightricks' fixed distilled sigmas, Gemma 4 12B encoder at Q8_0): 864x480 with a soundtrack, 49 frames (2 s) in
   175 s. Its encoder must stay Q8_0: a Q4_K conversion loses the prompt (every clip becomes a generic talking person);
   the encoder and VAEs come from Lightricks' gated repo (licence accepted on Hugging Face, read token). MiniMax-H3 HyperFlow H3 Flash (14B Q6_K, 6 steps): 864x480 with a
-  soundtrack, 56 frames (2.3 s) in 366-475 s, as AVI (MJPEG + PCM; WebM would be silent). It needs `--linear-scale` /
+  soundtrack, 56 frames (2.3 s) in 366-475 s. It needs `--linear-scale` /
   `--attn-scale` 0.0078125, without which fp16 overflows above ~512x288 (black frames); the undistilled pruned H3
   overflowed too and takes 20 steps (~19 min a clip), so it is not configured.
   Z-Image-Turbo 1024x1024 in 57 s (8 steps), Qwen-Image-2.1-Turbo 70 s;
