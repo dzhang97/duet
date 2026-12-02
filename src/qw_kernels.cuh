@@ -549,12 +549,22 @@ __device__ __forceinline__ void kv8_unpack(uint32_t w, float* f) {
     f[3] = __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7653)) - (8388608.f + 128.f);
 }
 
+// interleaved M-RoPE: rotary pair i turns with component (i % 3) of (temporal, row, column) while i < 3 * section
+// (sections packed s0 | s1 << 8 | s2 << 16); text tokens have all three equal
+__device__ __forceinline__ int mrope_pos(int i, int pt, int ph, int pw, int sec) {
+    const int c = i % 3;
+    if (c == 1 && i < 3 * ((sec >> 8) & 255)) return ph;
+    if (c == 2 && i < 3 * ((sec >> 16) & 255)) return pw;
+    return pt;
+}
+
 // ---------------------------------------------------------------- gated attention (decode)
 // prep: qg = [nqh][2][hd] (query | gate per head), kk/vv = [nkv][hd]. q/k rmsnorm (weights [hd]), NeoX rope on the first
 // n_rot dims (theta = pos * theta_scale^i), K/V appended to the 8-bit cache [nkv][ctx][hd]. grid nqh + nkv, 256 threads.
 struct AttPrepArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; uint8_t* kc; uint8_t* vc;
                      __half* ksc; __half* vsc;
-                     const int* pos; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx; };
+                     const int* pos; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx;
+                     const int* rdelta; };   // rope position = *pos + *rdelta (null: 0); the cache row stays *pos
 __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
     __shared__ float red[32], buf[256];
     const int h = blockIdx.x, t = threadIdx.x;
@@ -568,11 +578,12 @@ __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
     buf[t] = (v * scale) * w[t];
     __syncthreads();
     const int p = *a.pos;
+    const int pr = a.rdelta ? p + *a.rdelta : p;
     float out = buf[t];
     const int half = a.n_rot / 2;
     if (t < a.n_rot) {
         const int i = t < half ? t : t - half;
-        const float theta = (float) p * powf(a.theta_scale, (float) i);
+        const float theta = (float) pr * powf(a.theta_scale, (float) i);
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = buf[i], x1 = buf[i + half];
         out = t < half ? x0 * c - x1 * s : x0 * s + x1 * c;

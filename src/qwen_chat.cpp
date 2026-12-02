@@ -19,6 +19,9 @@ bool ends_with(const std::string& s, const std::string& p) { return s.size() >= 
 // Prompt built from pieces: template text (every special token recognised) and message text (only the model's added
 // non-control tokens such as <think> / <tool_call>, as HF tokenizers split them out of any text; control tokens such as
 // <|im_end|> inside message text stay plain text).
+// a picture inside message text (rendered as <|vision_start|><|image_pad|><|vision_end|>)
+constexpr char kImageMark = '\xff';
+
 struct Builder {
     const Tokenizer& tk;
     std::vector<int32_t>& out;
@@ -27,7 +30,16 @@ struct Builder {
     std::vector<uint8_t> ctl;        // per byte: control tokens may start here (template text)
     Builder(const Tokenizer& t, std::vector<int32_t>& o, std::string* tx) : tk(t), out(o), text(tx) {}
     void lit(const std::string& s) { buf += s; ctl.insert(ctl.end(), s.size(), 1); }
-    void txt(const std::string& s) { buf += s; ctl.insert(ctl.end(), s.size(), 0); }
+    // message text; kImageMark bytes (never in UTF-8 text) are the pictures' placeholders
+    void txt(const std::string& s) {
+        size_t a = 0;
+        for (size_t b; (b = s.find(kImageMark, a)) != std::string::npos; a = b + 1) {
+            plain(s.substr(a, b - a));
+            lit("<|vision_start|><|image_pad|><|vision_end|>");
+        }
+        plain(s.substr(a));
+    }
+    void plain(const std::string& s) { buf += s; ctl.insert(ctl.end(), s.size(), 0); }
     // tokenize like HF / llama.cpp: split out special tokens, encode each run of text between them as one piece
     void finish() {
         if (text) *text = buf;
@@ -59,8 +71,7 @@ bool content_pieces(const JV& c, bool is_system, std::vector<std::pair<std::stri
         const std::string type = item["type"].is_str() ? item["type"].s : "";
         if (type == "image" || type == "image_url" || type == "input_image" || item.get("image") || item.get("image_url")) {
             if (is_system) { err = "System message cannot contain images."; return false; }
-            err = "image input is not supported by this server yet";
-            return false;
+            pieces.push_back({std::string(1, kImageMark), true});
         } else if (type == "video" || item.get("video")) {
             err = "video input is not supported by this server yet";
             return false;

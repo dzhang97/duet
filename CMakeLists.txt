@@ -23,9 +23,10 @@ add_library(duet_core STATIC
   src/ink_engine.cu
   src/gguf.cpp
   src/qw_engine.cu
+  src/vision.cu
 )
 target_include_directories(duet_core PUBLIC src)
-target_link_libraries(duet_core PUBLIC CUDA::cudart :libzstd.so.1 pthread)
+target_link_libraries(duet_core PUBLIC CUDA::cudart CUDA::cublas :libzstd.so.1 pthread)
 set_target_properties(duet_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
 # kernel headers: make every .cu rebuild when any of them changes (nvcc depfiles are not always picked up)
 file(GLOB DUET_KERNEL_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h)
@@ -47,6 +48,9 @@ target_link_libraries(tok_test PRIVATE duet_core)
 
 add_executable(qw tools/qw_main.cpp)
 target_link_libraries(qw PRIVATE duet_core)
+
+add_executable(vision_test tools/vision_test.cpp)
+target_link_libraries(vision_test PRIVATE duet_core)
 
 add_executable(chat_test tools/chat_test.cpp)
 target_link_libraries(chat_test PRIVATE duet_core)

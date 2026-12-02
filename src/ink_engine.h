@@ -53,6 +53,9 @@ public:
     // Batched forward of n tokens at positions [pos, pos + n) (chunks of max_batch). Caches and conv histories advance
     // exactly as n decode() calls would; `logits` (optional) receives the last token's logits; last_argmax() is set.
     bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err);
+    // pictures: a prompt token t < 0 reads row (-t - 1) of `rows` ([n][D] fp32, pinned host memory mapped for the GPUs)
+    // in place of its normed embedding
+    void set_image_rows(const float* rows);
     void debug_prefill_check(const int32_t* tokens, int n);
     // Checkpoints capture the recurrent state at position `pos` (conv histories + sliding-window KV) on the GPUs.
     // Restoring one is valid while the live sequence still shares tokens [0, pos) with the one it was taken from

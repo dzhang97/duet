@@ -27,6 +27,16 @@ public:
     }
     virtual int32_t last_argmax() = 0;
     virtual void reset() = 0;
+    // pictures: prompt tokens < 0 read row (-t - 1) of `rows` (embedding width floats each, pinned mapped host memory)
+    virtual int embed_width() const = 0;
+    virtual void set_image_rows(const float* rows) = 0;
+    // M-RoPE models: prefill with per-token (temporal, row, column) positions, and the rope offset of later tokens
+    virtual bool uses_mrope() const { return false; }
+    virtual bool prefill_rope(const int32_t* t, int n, int pos, float* logits, int snap_pos, int snap_slot, const int32_t* rpos, std::string& err) {
+        (void) rpos;
+        return prefill_snap(t, n, pos, logits, snap_pos, snap_slot, err);
+    }
+    virtual void set_rope_delta(int) {}
     virtual bool save_checkpoint(int slot, int pos, std::string& err) = 0;
     virtual bool restore_checkpoint(int slot, int& pos, std::string& err) = 0;
     virtual int park_checkpoint(int slot, std::string& err) = 0;
@@ -56,6 +66,8 @@ class InkLlm : public LlmEngine {
 public:
     InkEngine e;
     int vocab() const override { return e.config().vocab; }
+    int embed_width() const override { return e.config().D; }
+    void set_image_rows(const float* rows) override { e.set_image_rows(rows); }
     bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
     bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
     int32_t last_argmax() override { return e.last_argmax(); }
@@ -86,6 +98,13 @@ class QwLlm : public LlmEngine {
 public:
     QwEngine e;
     int vocab() const override { return e.config().vocab; }
+    int embed_width() const override { return e.config().D; }
+    void set_image_rows(const float* rows) override { e.set_image_rows(rows); }
+    bool uses_mrope() const override { return e.config().rope_sec[0] > 0; }
+    bool prefill_rope(const int32_t* t, int n, int pos, float* l, int sp, int ss, const int32_t* rpos, std::string& err) override {
+        return e.prefill(t, n, pos, l, err, sp, ss, rpos);
+    }
+    void set_rope_delta(int d) override { e.set_rope_delta(d); }
     bool prefill_snap(const int32_t* t, int n, int pos, float* l, int sp, int ss, std::string& err) override {
         return e.prefill(t, n, pos, l, err, sp, ss);
     }

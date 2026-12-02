@@ -109,7 +109,8 @@ bool render_chat(const Tokenizer& tk, const JV& messages, const JV& tools, const
                 if (!part.get("type") || type == "text" || type == "input_text") {
                     header(); B.sp("<|content_text|>"); B.t(part["text"].str_or("")); B.sp("<|end_message|>");
                 } else if (type == "image" || type == "input_image" || type == "image_url") {
-                    err = "image input is not supported by this server"; return false;
+                    if (role != "user" && role != "tool") { err = "Image content is only supported for user and tool messages"; return false; }
+                    header(); B.sp("<|content_image|>"); B.sp("<|unused_200054|>"); B.sp("<|end_message|>");
                 } else if (type == "audio" || type == "input_audio" || type == "audio_url") {
                     err = "Inkling 2 does not accept audio input"; return false;
                 } else { err = "Unsupported content part type: " + type; return false; }

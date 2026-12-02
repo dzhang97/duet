@@ -795,10 +795,19 @@ __global__ void k_ctrl_out_m(const float* __restrict__ G, const float* __restric
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (1.f - tanhf(F[i])) * cur[i] + tanhf(G[i]) * msg[i];
 }
+// tok < 0: row (-tok - 1) of img (a picture's embedding row, [D] fp32 in mapped host memory), which replaces the normed
+// embedding (the vision tower's output is not normed again)
 __global__ void k_embed_norm_m(const uint16_t* __restrict__ emb, const int32_t* __restrict__ tok, const float* __restrict__ w,
-                               float* __restrict__ out, float eps) {
+                               float* __restrict__ out, float eps, const float* __restrict__ img = nullptr) {
     __shared__ float red[32];
-    const uint16_t* row = emb + (size_t) tok[blockIdx.x] * D;
+    const int t = tok[blockIdx.x];
+    if (t < 0) {
+        const float* r = img + (size_t) (-t - 1) * D;
+        float* o = out + (size_t) blockIdx.x * D;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) o[i] = r[i];
+        return;
+    }
+    const uint16_t* row = emb + (size_t) t * D;
     float x[D / 256], ss = 0.f;
 #pragma unroll
     for (int i = 0; i < D / 256; ++i) { x[i] = bf16f(row[threadIdx.x + i * 256]); ss += x[i] * x[i]; }

@@ -13,6 +13,7 @@
 // reuses the stored last-token logits and prefills nothing. Before a request replaces the live sequence, the latest
 // prompt-end checkpoint of it (>= --park-min tokens) is parked in host memory with its global-attention KV; a later
 // request that starts with a parked sequence restores it (bit-exact) instead of prefilling it again.
+#include <cuda_runtime.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -47,6 +48,7 @@
 #include "jsonv.h"
 #include "spec.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 using namespace duet;
 
@@ -71,7 +73,24 @@ struct Parked {
     bool prefix = false;
     uint64_t used = 0;
 };
-struct PrepStats { int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false; };
+struct PrepStats {
+    int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false;
+    int pics = 0, pic_tokens = 0, encoded = 0; double enc_ms = 0;
+};
+// a picture of the request: its image tokens are the prompt's [start, start + nx * ny), with keys derived from the
+// picture's hash (so the prompt cache matches the same picture in any conversation)
+struct Pic {
+    uint64_t hash = 0;                     // of the file bytes and the token grid
+    int nx = 0, ny = 0, start = 0;
+    std::vector<uint8_t> bytes;            // the picture file (prepared again only if it must be encoded)
+    std::shared_ptr<VisionInput> in;       // prepared pixels, when already at hand
+    int ntok() const { return nx * ny; }
+};
+struct PicSet {
+    std::vector<Pic> pics;
+    std::vector<int32_t> rpos;             // M-RoPE models: [prompt][3] positions
+    int delta = 0;                         // rope position - cache position after the prompt
+};
 
 class Service {
 public:
@@ -82,8 +101,26 @@ public:
     SampleParams defaults;
     int max_ctx = 0, vocab = 0;
     std::mutex mu;   // one request on the engine at a time
+    // pictures
+    std::unique_ptr<VisionTower> vision;
+    int32_t image_pad = -1;                // the template's one-per-picture placeholder token
+    const PicSet* pics = nullptr;          // the running request's pictures (set under mu)
 
     bool prepare(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err) {
+        // text prefills turn with their cache positions; the picture prompt's own positions come with each call
+        const bool mrope = engp->uses_mrope();
+        if (mrope) engp->set_rope_delta(0);
+        enc_n_ = 0; enc_ms_ = 0;
+        const bool ok = prepare_inner(prompt, logits, st, err);
+        if (pics) {
+            st.pics = (int) pics->pics.size();
+            for (const Pic& p : pics->pics) st.pic_tokens += p.ntok();
+            st.encoded = enc_n_; st.enc_ms = enc_ms_;
+        }
+        if (ok && mrope && pics) engp->set_rope_delta(pics->delta);
+        return ok;
+    }
+    bool prepare_inner(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err) {
         const double t0 = now_s();
         st = PrepStats{}; st.prompt = (int) prompt.size();
         if (prompt.empty()) { err = "empty prompt"; return false; }
@@ -202,16 +239,95 @@ public:
             if (g_stopping) { err = "server shutting down"; return false; }
             const int e = a + batch_;
             const bool here = sslot >= 0 && snap > a && snap < e;
-            if (!engp->prefill_snap(prompt.data() + a, e - a, a, nullptr, here ? snap : -1, here ? sslot : -1, err)) return false;
+            if (!prefill_call(prompt, a, e - a, nullptr, here ? snap : -1, here ? sslot : -1, err)) return false;
             reached = e;
             if (sslot >= 0 && snap == e && !engp->save_checkpoint(sslot, snap, err)) return false;
             a = e;
         }
         if (g_stopping) { err = "server shutting down"; return false; }
         const bool here = sslot >= 0 && snap > a && snap < b;
-        if (!engp->prefill_snap(prompt.data() + a, b - a, a, logits, here ? snap : -1, here ? sslot : -1, err)) return false;
+        if (!prefill_call(prompt, a, b - a, logits, here ? snap : -1, here ? sslot : -1, err)) return false;
         reached = b;
         return true;
+    }
+    // one engine prefill of prompt[a, a + n): picture keys become rows of the mapped row table (encoded on demand)
+    bool prefill_call(const std::vector<int32_t>& prompt, int a, int n, float* logits, int snap, int sslot, std::string& err) {
+        if (!pics || pics->pics.empty()) return engp->prefill_snap(prompt.data() + a, n, a, logits, snap, sslot, err);
+        std::vector<int32_t> et(prompt.begin() + a, prompt.begin() + a + n);
+        const int W = engp->embed_width();
+        int used = 0;
+        for (const Pic& p : pics->pics) {
+            const int s0 = std::max(a, p.start), s1 = std::min(a + n, p.start + p.ntok());
+            if (s0 >= s1) continue;
+            const float* rows = pic_rows(p, err);
+            if (!rows) return false;
+            if (!row_room(used + (s1 - s0), W, err)) return false;
+            std::memcpy(row_tab_ + (size_t) used * W, rows + (size_t) (s0 - p.start) * W, (size_t) (s1 - s0) * W * 4);
+            for (int i = s0; i < s1; ++i) et[i - a] = -(used + (i - s0) + 1);
+            used += s1 - s0;
+        }
+        for (int32_t t : et) if (t < 0 && -t > used) { err = "picture tokens out of place in the prompt"; return false; }
+        if (!pics->rpos.empty()) return engp->prefill_rope(et.data(), n, a, logits, snap, sslot, pics->rpos.data() + (size_t) 3 * a, err);
+        return engp->prefill_snap(et.data(), n, a, logits, snap, sslot, err);
+    }
+    // the mapped row table the engine reads picture rows from (grown as needed; the engine is idle between calls)
+    float* row_tab_ = nullptr;
+    size_t row_cap_ = 0;
+    bool row_room(int rows, int W, std::string& err) {
+        if ((size_t) rows <= row_cap_) return true;
+        const size_t cap = std::max<size_t>((size_t) rows, 2 * (size_t) batch_ + 64);
+        float* p = nullptr;
+        if (cudaHostAlloc((void**) &p, cap * W * 4, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "no pinned memory for picture rows";
+            return false;
+        }
+        if (row_tab_) {
+            std::memcpy(p, row_tab_, row_cap_ * W * 4);
+            cudaFreeHost(row_tab_);
+        }
+        row_tab_ = p; row_cap_ = cap;
+        engp->set_image_rows(row_tab_);
+        return true;
+    }
+    // encoded pictures (LRU, ~1 GiB): the rows of a picture, encoding it first if needed
+    struct Enc { uint64_t hash; std::vector<float> rows; uint64_t used; };
+    std::vector<Enc> enc_;
+    size_t enc_bytes_ = 0;
+    int enc_n_ = 0; double enc_ms_ = 0;
+    const float* pic_rows(const Pic& p, std::string& err) {
+        for (Enc& e : enc_) if (e.hash == p.hash) { e.used = ++tick_; return e.rows.data(); }
+        std::shared_ptr<VisionInput> in = p.in;
+        if (!in) {
+            in = std::make_shared<VisionInput>();
+            if (!vision->prepare(p.bytes.data(), p.bytes.size(), *in, err)) return nullptr;
+            if (in->nx != p.nx || in->ny != p.ny) { err = "picture prepared at a different size"; return nullptr; }
+        }
+        Enc e;
+        e.hash = p.hash;
+        e.rows.resize((size_t) p.ntok() * vision->out_dim());
+        // the GPU with more free memory
+        int dev = 0;
+        size_t best = 0;
+        for (int g = 0; g < 2; ++g) {
+            size_t fr = 0, tot = 0;
+            if (cudaSetDevice(g) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > best) { best = fr; dev = g; }
+        }
+        const double t0 = now_s();
+        const bool ok = vision->encode(*in, dev, e.rows.data(), err);
+        cudaSetDevice(0);
+        if (!ok) return nullptr;
+        enc_ms_ += (now_s() - t0) * 1e3; ++enc_n_;
+        const size_t b = e.rows.size() * 4;
+        while (!enc_.empty() && enc_bytes_ + b > ((size_t) 1 << 30)) {
+            auto lru = std::min_element(enc_.begin(), enc_.end(), [](const Enc& x, const Enc& y) { return x.used < y.used; });
+            enc_bytes_ -= lru->rows.size() * 4;
+            enc_.erase(lru);
+        }
+        e.used = ++tick_;
+        enc_bytes_ += b;
+        enc_.push_back(std::move(e));
+        return enc_.back().rows.data();
     }
     // a prefill stopped by shutdown: keep what it computed (the next request with this prompt continues from there)
     void park_partial(const std::vector<int32_t>& prompt, int reached) {
@@ -769,11 +885,110 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
     out.finish = stopped_by_string ? "stop" : out.R.finish;
     if (!out.tcs.empty() && out.finish == "stop") out.finish = "tool_calls";
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
-    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
+    char pic[160] = "";
+    if (ps.pics) std::snprintf(pic, sizeof pic, " [%d picture%s, %d tokens; %d encoded in %.0f ms]", ps.pics, ps.pics > 1 ? "s" : "", ps.pic_tokens, ps.encoded, ps.enc_ms);
+    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
                  label, ps.prompt, ps.cached, ps.unparked ? (ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
-                 R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
+                 pic, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
     return true;
 }
+// ---------------------------------------------------------------- pictures in requests
+// the picture parts of the messages, in prompt order (OpenAI image_url / Responses input_image / {"image": ...} /
+// Anthropic-style {"source": {"data": ...}}): their bytes. Only data: URLs (base64) are read.
+bool picture_bytes(const JV& part, std::vector<uint8_t>& out, std::string& err) {
+    std::string url;
+    const JV& iu = part["image_url"];
+    if (iu.is_str()) url = iu.s;
+    else if (iu.is_obj() && iu["url"].is_str()) url = iu["url"].s;
+    else if (part["image"].is_str()) url = part["image"].s;
+    else if (part["source"].is_obj() && part["source"]["data"].is_str()) url = "data:;base64," + part["source"]["data"].s;
+    if (url.empty()) { err = "a picture part has no image_url"; return false; }
+    if (url.compare(0, 5, "data:") != 0) { err = "pictures must be sent inline as data: URLs (base64); this server does not fetch " + url.substr(0, 60); return false; }
+    const size_t comma = url.find(',');
+    if (comma == std::string::npos || url.rfind(";base64", comma) == std::string::npos) { err = "a picture data: URL is not base64"; return false; }
+    if (!base64_decode(url.substr(comma + 1), out) || out.empty()) { err = "a picture's base64 data is invalid"; return false; }
+    return true;
+}
+void collect_picture_parts(const JV& messages, std::vector<const JV*>& parts) {
+    if (!messages.is_arr()) return;
+    for (const JV& m : messages.a) {
+        const JV& c = m["content"];
+        if (!c.is_arr()) continue;
+        for (const JV& part : c.a) {
+            if (!part.is_obj()) continue;
+            const std::string ty = part["type"].str_or("");
+            if (ty == "image" || ty == "image_url" || ty == "input_image" || (ty.empty() && (part.get("image") || part.get("image_url")))) parts.push_back(&part);
+        }
+    }
+}
+uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+uint64_t mix64(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33; return x; }
+std::mutex g_dims_mu;
+std::map<uint64_t, std::pair<int, int>> g_dims;   // picture bytes hash -> token grid (this tower and limit)
+// expand the rendered prompt's placeholders into the pictures' image tokens (keys), and the M-RoPE positions
+bool attach_pictures(Service& S, const JV& messages, std::vector<int32_t>& prompt, PicSet& ps, std::string& err) {
+    std::vector<const JV*> parts;
+    collect_picture_parts(messages, parts);
+    size_t pads = 0;
+    if (S.image_pad >= 0) for (int32_t t : prompt) pads += t == S.image_pad;
+    if (parts.empty() && pads == 0) return true;
+    if (!S.vision) { err = "this model was started without a vision tower (--vision); it cannot read pictures"; return false; }
+    if (parts.size() != pads) { err = std::to_string(parts.size()) + " pictures for " + std::to_string(pads) + " picture places in the prompt"; return false; }
+    for (const JV* part : parts) {
+        Pic p;
+        if (!picture_bytes(*part, p.bytes, err)) return false;
+        const uint64_t h = fnv1a(p.bytes.data(), p.bytes.size());
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> lk(g_dims_mu);
+            auto it = g_dims.find(h);
+            if (it != g_dims.end()) { p.nx = it->second.first; p.ny = it->second.second; known = true; }
+        }
+        if (!known) {
+            p.in = std::make_shared<VisionInput>();
+            if (!S.vision->prepare(p.bytes.data(), p.bytes.size(), *p.in, err)) return false;
+            p.nx = p.in->nx; p.ny = p.in->ny;
+            std::lock_guard<std::mutex> lk(g_dims_mu);
+            if (g_dims.size() > 100000) g_dims.clear();
+            g_dims[h] = {p.nx, p.ny};
+        }
+        p.hash = mix64(h ^ mix64(((uint64_t) p.nx << 32) | (uint64_t) p.ny));
+        ps.pics.push_back(std::move(p));
+    }
+    std::vector<int32_t> out;
+    size_t k = 0;
+    for (int32_t t : prompt) {
+        if (t != S.image_pad) { out.push_back(t); continue; }
+        Pic& p = ps.pics[k++];
+        p.start = (int) out.size();
+        for (int i = 0; i < p.ntok(); ++i) out.push_back(-1 - (int32_t) (mix64(p.hash + (uint64_t) i * 0x9E3779B97F4A7C15ull) & 0x3FFFFFFF));
+    }
+    prompt.swap(out);
+    if ((int) prompt.size() >= S.max_ctx) { err = "prompt with its pictures exceeds the context size (" + std::to_string(S.max_ctx) + ")"; return false; }
+    if (S.engp->uses_mrope()) {
+        // text: (p, p, p); a picture's token (row y, column x): (p0, p0 + y, p0 + x), then p = p0 + max(nx, ny)
+        ps.rpos.resize(prompt.size() * 3);
+        int p = 0;
+        size_t i = 0;
+        for (const Pic& pc : ps.pics) {
+            for (; i < (size_t) pc.start; ++i, ++p) { ps.rpos[3 * i] = ps.rpos[3 * i + 1] = ps.rpos[3 * i + 2] = p; }
+            for (int j = 0; j < pc.ntok(); ++j, ++i) { ps.rpos[3 * i] = p; ps.rpos[3 * i + 1] = p + j / pc.nx; ps.rpos[3 * i + 2] = p + j % pc.nx; }
+            p += std::max(pc.nx, pc.ny);
+        }
+        for (; i < prompt.size(); ++i, ++p) { ps.rpos[3 * i] = ps.rpos[3 * i + 1] = ps.rpos[3 * i + 2] = p; }
+        ps.delta = p - (int) prompt.size();
+    }
+    return true;
+}
+struct PicScope {   // the request's pictures for the engine while S.mu is held
+    Service& S;
+    PicScope(Service& s, const PicSet& p) : S(s) { S.pics = p.pics.empty() ? nullptr : &p; }
+    ~PicScope() { S.pics = nullptr; }
+};
+
 JV effort_of(const JV& req) {
     JV effort = req["reasoning_effort"];
     if (effort.is_null() && req["reasoning"].is_obj()) effort = req["reasoning"]["effort"];
@@ -786,6 +1001,8 @@ void handle_chat(int fd, const JV& req) {
     std::vector<int32_t> prompt;
     std::string err;
     if (!S.fmt->render(S.tk, req["messages"], req["tools"], effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    PicSet pics;
+    if (!attach_pictures(S, req["messages"], prompt, pics, err)) { respond_error(fd, 400, err); return; }
     const bool stream = req["stream"].truthy();
     const bool include_usage = req["stream_options"]["include_usage"].truthy();
     const int max_tokens = (int) (req["max_completion_tokens"].is_num() ? req["max_completion_tokens"].as_int()
@@ -824,6 +1041,7 @@ void handle_chat(int fd, const JV& req) {
         };
     }
     std::lock_guard<std::mutex> lock(S.mu);
+    PicScope pic_scope(S, pics);
     ChatOut out;
     if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
@@ -876,10 +1094,28 @@ std::string parts_text(const JV& c) {
         for (const JV& p : c.a) {
             if (p.is_str()) { t += p.s; continue; }
             const std::string ty = p["type"].str_or("");
-            if (ty == "input_image" || ty == "image_url" || ty == "input_file") throw std::runtime_error("image and file input is not supported by this server");
+            if (ty == "input_image" || ty == "image_url" || ty == "input_file") throw std::runtime_error("picture and file input is only supported in user and tool messages");
             if (p["text"].is_str()) t += p["text"].s;
         }
     return t;
+}
+// user / system / tool content: plain text, or the parts array when it holds pictures (rendered with them)
+JV parts_content(const JV& c) {
+    if (c.is_arr())
+        for (const JV& p : c.a) {
+            const std::string ty = p.is_obj() ? p["type"].str_or("") : "";
+            if (ty == "input_image" || ty == "image_url" || ty == "image") {
+                JV arr = JV::arr();
+                for (const JV& q : c.a) {
+                    const std::string t = q.is_obj() ? q["type"].str_or("") : "";
+                    if (t == "input_file") throw std::runtime_error("file input is not supported by this server");
+                    if (q.is_str()) { JV x = JV::obj(); x.set("type", JV::str("text")); x.set("text", q); arr.push(x); }
+                    else arr.push(q);
+                }
+                return arr;
+            }
+        }
+    return JV::str(parts_text(c));
 }
 struct RespStore {
     std::mutex mu;
@@ -927,14 +1163,14 @@ JV responses_to_messages(const JV& req, std::string& err) {
             if (type == "message") {
                 std::string role = it["role"].str_or("user");
                 if (role == "developer") role = "system";
-                const std::string text = parts_text(it["content"]);
+                const std::string text = role == "assistant" || role == "system" ? parts_text(it["content"]) : std::string();
                 if (role == "assistant") {
                     JV& a = asst();
                     a.set("content", JV::str(a["content"].str_or("") + text));
                     continue;
                 }
                 open_asst = nullptr;
-                JV m = JV::obj(); m.set("role", JV::str(role)); m.set("content", JV::str(text)); msgs.push(m);
+                JV m = JV::obj(); m.set("role", JV::str(role)); m.set("content", role == "system" ? JV::str(text) : parts_content(it["content"])); msgs.push(m);
             } else if (type == "function_call") {
                 JV& a = asst();
                 JV fn = JV::obj(); fn.set("name", JV::str(it["name"].str_or(""))); fn.set("arguments", JV::str(it["arguments"].str_or("{}")));
@@ -944,7 +1180,7 @@ JV responses_to_messages(const JV& req, std::string& err) {
             } else if (type == "function_call_output") {
                 open_asst = nullptr;
                 JV m = JV::obj(); m.set("role", JV::str("tool")); m.set("tool_call_id", JV::str(it["call_id"].str_or("")));
-                m.set("content", JV::str(parts_text(it["output"]))); msgs.push(m);
+                m.set("content", parts_content(it["output"])); msgs.push(m);
             } else if (type == "reasoning") {
                 std::string t;
                 if (it["content"].is_arr()) t = parts_text(it["content"]);
@@ -985,6 +1221,8 @@ void handle_responses(int fd, const JV& req) {
     for (const JV& m : msgs.a) { JV c = JV::obj(); for (const auto& kv : m.o) if (kv.first[0] != '_') c.set(kv.first, kv.second); clean.push(c); }
     std::vector<int32_t> prompt;
     if (!S.fmt->render(S.tk, clean, tools, effort_of(req), prompt, err)) { respond_error(fd, 400, err); return; }
+    PicSet pics;
+    if (!attach_pictures(S, clean, prompt, pics, err)) { respond_error(fd, 400, err); return; }
     const bool stream = req["stream"].truthy();
     const int max_tokens = (int) (req["max_output_tokens"].is_num() ? req["max_output_tokens"].as_int() : 1 << 30);
     const SampleParams sp = parse_sampling(req);
@@ -1124,6 +1362,7 @@ void handle_responses(int fd, const JV& req) {
         return ok;
     };
     std::lock_guard<std::mutex> lock(S.mu);
+    PicScope pic_scope(S, pics);
     ChatOut out;
     if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
     close_open();
@@ -1281,7 +1520,8 @@ int main(int argc, char** argv) {
             _exit(0);
         }).detach();
     }
-    std::string pack, tok_path, host = "127.0.0.1", name, cache_dir;
+    std::string pack, tok_path, host = "127.0.0.1", name, cache_dir, vision_path;
+    int vision_max = 0;
     double disk_gb = 100;
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
@@ -1294,6 +1534,8 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer") tok_path = next();
         else if (a == "--cache-dir") cache_dir = next();
         else if (a == "--park-disk-gb") disk_gb = std::atof(next().c_str());
+        else if (a == "--vision") vision_path = next();
+        else if (a == "--vision-max-tokens") vision_max = std::atoi(next().c_str());
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
@@ -1314,6 +1556,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
                              "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-dir DIR] [--park-disk-gb N]\n"
+                             "                   [--vision Inkling-2-Mini-Vision.strata | mmproj.gguf] [--vision-max-tokens N]\n"
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
         return 2;
     }
@@ -1367,6 +1610,25 @@ int main(int argc, char** argv) {
                  svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->fmt->name());
 
     svc->batch_ = batch;
+    // pictures: the vision tower (weights in pinned host memory, encoded on a GPU per picture)
+    if (!vision_path.empty()) {
+        const double tv = now_s();
+        auto vt = std::make_unique<VisionTower>();
+        if (!vt->load(vision_path, vision_max, err)) { std::fprintf(stderr, "[duet-server] vision: %s\n", err.c_str()); return 1; }
+        const bool ink_tower = std::string(vt->kind()) == "inkling";
+        if (ink_tower != is_strata || vt->out_dim() != svc->engp->embed_width()) {
+            std::fprintf(stderr, "[duet-server] vision: %s does not belong to this model (%s tower, %d wide; the model is %d wide)\n",
+                         vision_path.c_str(), vt->kind(), vt->out_dim(), svc->engp->embed_width());
+            return 1;
+        }
+        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : "<|image_pad|>");
+        if (svc->image_pad < 0) { std::fprintf(stderr, "[duet-server] vision: the tokenizer has no picture placeholder token\n"); return 1; }
+        std::fprintf(stderr, "[duet-server] vision: %s tower from %s (up to %d tokens a picture, loaded in %.1f s)\n", vt->kind(),
+                     vision_path.substr(vision_path.find_last_of('/') + 1).c_str(), vt->max_tokens(), now_s() - tv);
+        svc->vision = std::move(vt);
+    } else {
+        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : "<|image_pad|>");
+    }
     // prompt cache persistence: restore now, save on SIGTERM / SIGINT / SIGHUP and on POST /admin/save
     {
         struct stat st{};

@@ -122,6 +122,8 @@ struct QwEngine::Impl {
         // all-reduce
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr;
+        int* rdelta = nullptr;                      // rope position - cache position (text after a picture)
+        int* rpos = nullptr;                        // M-RoPE positions of the prefill chunk [M][3]
         // prefill (M = max_batch rows)
         int32_t* tok_m = nullptr;
         float *X = nullptr, *XN = nullptr, *P = nullptr, *R[2] = {nullptr, nullptr};
@@ -320,6 +322,8 @@ struct QwEngine::Impl {
         c.hd = (int) gg.get_int(A + "attention.key_length", 0);
         c.n_rot = (int) gg.get_int(A + "rope.dimension_count", c.hd);
         c.rope_base = (float) gg.get_float(A + "rope.freq_base", 1e7);
+        if (const GgufValue* rs = gg.get(A + "rope.dimension_sections"); rs && rs->ai.size() >= 3)
+            for (int k = 0; k < 3; ++k) c.rope_sec[k] = (int) rs->ai[k];
         c.eps = (float) gg.get_float(A + "attention.layer_norm_rms_epsilon", 1e-6);
         c.conv = (int) gg.get_int(A + "ssm.conv_kernel", 4);
         c.dk = (int) gg.get_int(A + "ssm.state_size", 128);
@@ -502,6 +506,7 @@ struct QwEngine::Impl {
             s.recv = dalloc<float>(2 * c.D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes);
             const size_t M = (size_t) o.max_batch;
+            s.rdelta = dalloc<int>(1, s.bytes); s.rpos = dalloc<int>((size_t) 3 * M, s.bytes);
             s.tok_m = dalloc<int32_t>(M, s.bytes);
             s.X = dalloc<float>(M * c.D, s.bytes); s.XN = dalloc<float>(M * c.D, s.bytes); s.P = dalloc<float>(M * c.D, s.bytes);
             s.R[0] = dalloc<float>(M * c.D, s.bytes); s.R[1] = dalloc<float>(M * c.D, s.bytes);
@@ -625,7 +630,7 @@ struct QwEngine::Impl {
                     gemv(s, L.in, ys, 3, s.xn);
                     const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
                     qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pos, nqh_l, nkv_l, c.hd,
-                                       c.n_rot, theta_scale, c.eps, o.max_ctx};
+                                       c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta;
                     qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
                     qk::AttArgs aa{s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
                     const int G = nqh_l / nkv_l;
@@ -829,7 +834,7 @@ struct QwEngine::Impl {
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
-            if (g == 0) qk::k_embed_q6k_m<<<M, 256, 0, s.st>>>(s.embed, tok[g], c.D, s.CX, s.CIN, s.men, c.eps);
+            if (g == 0) qk::k_embed_q6k_m<<<M, 256, 0, s.st>>>(s.embed, tok[g], c.D, s.CX, s.CIN, s.men, c.eps, img_rows);
             else qk::k_rows_norm<<<M, 256, 0, s.st>>>(h0[g], Hrows[g], M, c.D, s.CIN, s.mhn, c.eps);
             P[g] = s.P;
             if (exact) vgemv(s, &s.MEH, &P[g], 1, s.CIN, c.D, M);
@@ -860,7 +865,7 @@ struct QwEngine::Impl {
             if (exact) vgemv(s, &s.ML.in[1], ys, 2, s.CXN, c.D, M);
             else pgemm(s, &s.ML.in[1], ys, 2, s.CXN, c.D, M);
             qk::AttPrepMArgs pa{nullptr, s.KK, s.VV, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, s.mksc, s.mvsc, q0, 0, nkv_l, c.hd,
-                                c.n_rot, theta_scale, c.eps, o.max_ctx};
+                                c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta; if (rpos_on && !exact) { pa.rpos = s.rpos; pa.rsec = rsec_packed(); }
             qk::k_att_prep_m<<<dim3(M, nkv_l), 256, 0, s.st>>>(pa);
         }
     }
@@ -889,7 +894,7 @@ struct QwEngine::Impl {
             float* ys[2] = {s.kk, s.vv};
             gemv(s, &s.ML.in[1], ys, 2, s.mxn);
             qk::AttPrepArgs pa{nullptr, s.kk, s.vv, nullptr, s.ML.k_norm, nullptr, s.mkc, s.mvc, s.mksc, s.mvsc, s.pos, 0, nkv_l, c.hd,
-                               c.n_rot, theta_scale, c.eps, o.max_ctx};
+                               c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta;
             qk::k_att_prep<<<nkv_l, 256, 0, s.st>>>(pa);
             QCK(cudaMemcpyAsync(s.hlast, s.xn, (size_t) c.D * 4, cudaMemcpyDeviceToDevice, s.st));
         }
@@ -929,7 +934,7 @@ struct QwEngine::Impl {
             float* ys[3] = {s.qg, s.kk, s.vv};
             gemv(s, L.in, ys, 3, s.mxn);
             qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.mkc, s.mvc, s.mksc, s.mvsc, s.pos, nqh_l, nkv_l, c.hd,
-                               c.n_rot, theta_scale, c.eps, o.max_ctx};
+                               c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta;
             qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
             qk::AttArgs aa{s.q, s.mkc, s.mvc, s.mksc, s.mvsc, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
             const int G = nqh_l / nkv_l;
@@ -1045,7 +1050,7 @@ struct QwEngine::Impl {
                     vgemv(s, L.in, ys, 3, s.XN, c.D, M);
                     const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
                     qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos, nqh_l, nkv_l, c.hd,
-                                        c.n_rot, theta_scale, c.eps, o.max_ctx};
+                                        c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta;
                     qk::k_att_prep_m<<<dim3(M, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
                     // split-K attention per token (keys [0, pos + m]), partials in the prefill buffers
                     qk::AttArgs aa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL, s.VPO, s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
@@ -1222,7 +1227,7 @@ struct QwEngine::Impl {
             pgemm(s, L.in, ys, 3, xn, c.D, n);
             const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
             qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0 + r0, nqh_l, nkv_l, c.hd,
-                                c.n_rot, theta_scale, c.eps, o.max_ctx};
+                                c.n_rot, theta_scale, c.eps, o.max_ctx}; pa.rdelta = s.rdelta; if (rpos_on) { pa.rpos = s.rpos + (size_t) 3 * r0; pa.rsec = rsec_packed(); }
             qk::k_att_prep_m<<<dim3(n, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
             qk::FAttnArgs fa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.QG, s.Y, pos0 + r0, n, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
             qk::k_fattn<<<dim3((n + qk::FA_BQ - 1) / qk::FA_BQ, nqh_l), 128, 0, s.st>>>(fa);
@@ -1280,6 +1285,18 @@ struct QwEngine::Impl {
         finish_chunk(M);
     }
     int chunk_pos0 = 0;
+    // pictures: rows read by tokens < 0, and the current chunk's M-RoPE positions (host, [M][3]) when rpos_on
+    const float* img_rows = nullptr;
+    const int32_t* chunk_rpos = nullptr;
+    bool rpos_on = false;
+    int rsec_packed() const { return c.rope_sec[0] | (c.rope_sec[1] << 8) | (c.rope_sec[2] << 16); }
+    void set_rope_delta(int d) {
+        for (int g = 0; g < NG; ++g) {
+            QCK(cudaSetDevice(sh[g].dev));
+            QCK(cudaMemcpyAsync(sh[g].rdelta, &d, 4, cudaMemcpyHostToDevice, sh[g].st));
+            QCK(cudaStreamSynchronize(sh[g].st));
+        }
+    }
     void finish_chunk(int M) {
         if (mtp) {
             int32_t* tk[NG]; const float* h0[NG]; float* hr[NG];
@@ -1302,7 +1319,8 @@ struct QwEngine::Impl {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
             QCK(cudaMemcpyAsync(s.tok_m, tokens, (size_t) M * 4, cudaMemcpyHostToDevice, s.st));
-            qk::k_embed_q6k_m<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, c.D, s.X, s.XN, s.L[0].attn_norm, c.eps);
+            if (rpos_on) QCK(cudaMemcpyAsync(s.rpos, chunk_rpos, (size_t) M * 3 * 4, cudaMemcpyHostToDevice, s.st));
+            qk::k_embed_q6k_m<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, c.D, s.X, s.XN, s.L[0].attn_norm, c.eps, img_rows);
         }
         if (M <= SMALL_M) { prefill_small(M, pos0); return; }
         // halves
@@ -1461,12 +1479,17 @@ bool QwEngine::decode(int32_t token, int pos, float* logits, std::string& err) {
     try { p_->run_token(token, pos); p_->fetch(logits); } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
-bool QwEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, int snap_pos, int snap_slot) {
+bool QwEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, int snap_pos, int snap_slot,
+                       const int32_t* rpos) {
     if (n <= 0) return true;
     if (pos + n > p_->o.max_ctx) { err = "context full"; return false; }
     const bool snap = snap_slot >= 0 && snap_slot < (int) p_->ck_pos.size() && snap_pos > pos && snap_pos < pos + n;
-    // a few tokens: the decode path is faster than a batched forward
-    if (n <= 6 || std::getenv("QW_PREFILL_DECODE")) {
+    bool pict = rpos != nullptr;
+    for (int i = 0; i < n && !pict; ++i) pict = tokens[i] < 0;
+    if (pict && !p_->img_rows) { err = "picture tokens without picture rows"; return false; }
+    if (rpos && !p_->c.rope_sec[0]) { err = "this model has no M-RoPE sections"; return false; }
+    // a few tokens: the decode path is faster than a batched forward (text only)
+    if (!pict && (n <= 6 || std::getenv("QW_PREFILL_DECODE"))) {
         for (int i = 0; i < n; ++i) {
             if (snap && pos + i == snap_pos && !save_checkpoint(snap_slot, snap_pos, err)) return false;
             if (!decode(tokens[i], pos + i, i + 1 == n ? logits : nullptr, err)) return false;
@@ -1479,12 +1502,14 @@ bool QwEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std
             const bool here = snap && snap_pos > pos + i && snap_pos <= pos + i + m;
             p_->snap_rel = here ? snap_pos - (pos + i) : -1;
             p_->snap_slot = here ? snap_slot : -1;
+            p_->rpos_on = rpos != nullptr;
+            p_->chunk_rpos = rpos ? rpos + (size_t) 3 * i : nullptr;
             p_->prefill_chunk(tokens + i, m, pos + i);
         }
-        p_->snap_rel = -1; p_->snap_slot = -1;
+        p_->snap_rel = -1; p_->snap_slot = -1; p_->rpos_on = false; p_->chunk_rpos = nullptr;
         if (snap) p_->ck_pos[snap_slot] = snap_pos;
         p_->fetch(logits);
-    } catch (const std::exception& e) { err = e.what(); return false; }
+    } catch (const std::exception& e) { p_->rpos_on = false; p_->chunk_rpos = nullptr; err = e.what(); return false; }
     return true;
 }
 int32_t QwEngine::last_argmax() { return p_->last_am; }
@@ -1570,5 +1595,7 @@ void QwEngine::drop_parked(int id) {
     v.erase(std::remove_if(v.begin(), v.end(), [&](const Impl::ParkRec& r) { return r.id == id; }), v.end());
 }
 void QwEngine::reset() { p_->reset(); }
+void QwEngine::set_image_rows(const float* rows) { p_->img_rows = rows; }
+void QwEngine::set_rope_delta(int d) { p_->set_rope_delta(d); }
 
 }  // namespace duet

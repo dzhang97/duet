@@ -21,6 +21,7 @@ struct QwConfig {
     int conv = 4, dk = 128, nkh = 0, nvh = 0, d_inner = 0;
     int vocab = 0, nextn = 0;
     float eps = 1e-6f, rope_base = 1e7f;
+    int rope_sec[3] = {0, 0, 0};      // M-RoPE (interleaved) sections: rotary pair i turns with position (i % 3)
     std::vector<uint8_t> recurrent;   // [n_layer]
     int n_attn = 0, n_rec = 0;
     std::string arch, name;
@@ -46,7 +47,14 @@ public:
     bool decode(int32_t token, int pos, float* logits, std::string& err);
     // n tokens at [pos, pos + n); logits of the last one (optional). snap_pos in (pos, pos + n): the recurrent state
     // after tokens [0, snap_pos) is also stored in checkpoint slot snap_slot (taken inside the forward, no extra pass).
-    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, int snap_pos = -1, int snap_slot = -1);
+    // rpos (optional, 3 per token): M-RoPE positions (temporal, row, column) of each token, for prompts with pictures
+    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, int snap_pos = -1, int snap_slot = -1,
+                 const int32_t* rpos = nullptr);
+    // pictures: a prompt token t < 0 reads row (-t - 1) of `rows` ([n][D] fp32 in pinned host memory mapped for the GPUs)
+    // in place of its embedding. rope delta: tokens decoded / verified / drafted at cache position p turn with
+    // position p + delta (text after a picture continues from the picture's largest position + 1)
+    void set_image_rows(const float* rows);
+    void set_rope_delta(int delta);
     int32_t last_argmax();
     void reset();
     // Checkpoints: the recurrent state (GDN conv history + state) at `pos`; valid while the live sequence still shares

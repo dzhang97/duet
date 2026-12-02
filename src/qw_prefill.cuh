@@ -479,16 +479,27 @@ __global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, i
 }
 
 // ---------------------------------------------------------------- embedding of M tokens (grid M) + rmsnorm
+// tok < 0: row (-tok - 1) of img (a picture's embedding row, [D] fp32 in mapped host memory) instead of the table
 __global__ void __launch_bounds__(256) k_embed_q6k_m(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
-                                                    float* __restrict__ X, float* __restrict__ XN, const float* __restrict__ w, float eps) {
+                                                    float* __restrict__ X, float* __restrict__ XN, const float* __restrict__ w, float eps,
+                                                    const float* __restrict__ img = nullptr) {
     __shared__ float red[32];
     __shared__ uint32_t srow[QE_ROW_WORDS];
     const int m = blockIdx.x;
     const int t = tok[m];
     const int nb = D / 256;
-    const uint8_t* row = emb_row(emb, t, nb, srow);
     float* x = X + (size_t) m * D;
     float ss = 0.f;
+    if (t < 0) {
+        const float* r = img + (size_t) (-t - 1) * D;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) { const float v = r[i]; x[i] = v; ss += v * v; }
+        ss = block_sum(ss, red);
+        const float scale = 1.f / sqrtf(ss / (float) D + eps);
+        float* xn = XN + (size_t) m * D;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) xn[i] = (x[i] * scale) * w[i];
+        return;
+    }
+    const uint8_t* row = emb_row(emb, t, nb, srow);
     for (int b = 0; b < nb; ++b) {
         const uint8_t* B = row + b * 210;
         const uint8_t* ql = B; const uint8_t* qh = B + 128; const int8_t* sc = (const int8_t*) (B + 192);
@@ -751,7 +762,10 @@ __global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, 
 // cache rows pos0 + m.
 struct AttPrepMArgs { const float* qg; const float* kk; const float* vv; const float* qnw; const float* knw; float* q; uint8_t* kc; uint8_t* vc;
                       __half* ksc; __half* vsc;
-                      int pos0; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx; };
+                      int pos0; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx;
+                      const int* rdelta;   // rope position = pos0 + m + *rdelta (null: 0) ...
+                      const int* rpos;     // ... or, when set, the M-RoPE positions rpos[3 m ..] (cache rows stay pos0 + m)
+                      int rsec; };
 __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     __shared__ float red[32], buf[256];
     const int m = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
@@ -769,7 +783,9 @@ __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     const int half = a.n_rot / 2;
     if (t < a.n_rot) {
         const int i = t < half ? t : t - half;
-        const float theta = (float) p * powf(a.theta_scale, (float) i);
+        const int pr = a.rpos ? mrope_pos(i, a.rpos[3 * m], a.rpos[3 * m + 1], a.rpos[3 * m + 2], a.rsec)
+                              : (a.rdelta ? p + *a.rdelta : p);
+        const float theta = (float) pr * powf(a.theta_scale, (float) i);
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = buf[i], x1 = buf[i + half];
         out = t < half ? x0 * c - x1 * s : x0 * s + x1 * c;

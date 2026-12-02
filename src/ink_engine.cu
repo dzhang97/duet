@@ -1168,7 +1168,7 @@ struct InkEngine::Impl {
             Shard& s = sh[g]; PBuf& b = pb[g];
             CK(cudaSetDevice(s.dev));
             CK(cudaMemcpyAsync(b.tok, toks, (size_t) M * 4, cudaMemcpyHostToDevice, s.st));
-            k_embed_norm_m<<<M, 256, 0, s.st>>>(s.embed, b.tok, s.embed_norm, b.cur, c.eps);
+            k_embed_norm_m<<<M, 256, 0, s.st>>>(s.embed, b.tok, s.embed_norm, b.cur, c.eps, img_rows);
         }
         const size_t RD = (size_t) o.max_batch * D, nb = (size_t) M * D * 4;
         Plan pl;
@@ -1227,8 +1227,10 @@ struct InkEngine::Impl {
         }
         return true;
     }
+    const float* img_rows = nullptr;   // picture rows read by prompt tokens < 0
     bool prefill(const int32_t* toks, int n, int pos, float* logits, std::string& err) {
         if (n <= 0) { err = "empty prefill"; return false; }
+        if (!img_rows) for (int i = 0; i < n; ++i) if (toks[i] < 0) { err = "picture tokens without picture rows"; return false; }
         if (pos + n > o.max_ctx) { err = "prefill beyond max_ctx"; return false; }
         for (int i = 0; i < n; i += o.max_batch) {
             const int m = std::min(o.max_batch, n - i);
@@ -2140,6 +2142,7 @@ void InkEngine::drop_parked(int id) {
 bool InkEngine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
     return p_->prefill(tokens, n, pos, logits, err);
 }
+void InkEngine::set_image_rows(const float* rows) { p_->img_rows = rows; }
 
 bool InkEngine::load(const std::string& path, const EngineOpts& opts, std::string& err) {
     Impl& I = *p_;

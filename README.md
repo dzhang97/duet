@@ -227,6 +227,36 @@ disk-bound).
 * The worker gets SIGTERM if the daemon dies (even `kill -9`), so it still saves its cache; a daemon started meanwhile
   waits for that worker to exit before loading. Stopping the daemon saves the loaded model's cache.
 
+## Pictures
+
+Both models read pictures in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
+the server fetches no remote URLs) in user and tool messages:
+
+```sh
+./build/duet-server ... --vision ../models/Inkling-2-Mini/Inkling-2-Mini-Vision.strata          # Inkling
+./build/duet-server ... --vision ../models/Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf             # both Qwen files
+```
+
+* Towers (`vision.cu`): Inkling's (23 layers, 20 px patches, CLS, LayerScale, axial 2D rotary, 2x2 merge -> 2304) and
+  Qwen3-VL's (mmproj `qwen3vl_merger`: 27 layers, 16 px patches, 2D rotary, 2x2 merge -> 5120). Weights stay in pinned
+  host memory as fp16 and stream to one GPU a layer at a time behind the compute, so a tower holds no VRAM between
+  pictures (scratch ~0.4 GB for a 1024-token picture, allocated per picture on the GPU with more free memory). Linear
+  layers: cuBLAS fp16 x fp16 -> fp32; norms, rotary, softmax, residuals and the attention products fp32.
+  vs a CPU fp32 reference of the same tower: row cosine >= 0.9999 (`vision_test`).
+* Preparation: Qwen as the HF processor / llama.cpp mtmd (smart resize to multiples of 32 px, Pillow bicubic, no
+  padding); Inkling as its processor (RGBA on the 8x8 checkerboard, 40 px cells, -1 padding). `--vision-max-tokens`
+  (default 1024) scales larger pictures down.
+* Prompt: each placeholder becomes the picture's tokens; a picture's row replaces the token embedding (Inkling: the
+  normed embedding). Qwen gets the M-RoPE positions (temporal, row, column; interleaved sections 11 / 11 / 10) for the
+  picture and text after it continues from its largest position + 1 (decode, MTP drafts and verify use the offset).
+* Cache: picture tokens are keyed by a hash of the picture (and its token grid), so the prompt cache, parking, the SSD
+  tier and shared prefixes work as for text, across conversations; encoded rows are also kept (LRU, 1 GiB), and a
+  picture is only encoded when its tokens must be prefilled.
+* Measured: Qwen, 640x488 photo (300 tokens): encode 0.29 s; greedy answers identical to llama.cpp (same mmproj; a
+  transcription identical, a 160-token description identical for its first 413 characters). 1024 tokens: 1.48 s (Qwen),
+  1.14 s (Inkling). Inkling read the same page's headline, price and sub-headline correctly; follow-up turns reuse the
+  cache (1817 of 1843 tokens).
+
 ## Limitations / next
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as

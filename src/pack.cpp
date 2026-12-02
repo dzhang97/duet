@@ -43,6 +43,9 @@ WFmt fmt_of(const std::string& s) {
     if (s == "Q8_ROW") return WFmt::Q8ROW;
     if (s == "SF4") return WFmt::SF4;
     if (s == "MX8") return WFmt::MX8;
+    if (s == "float32") return WFmt::F32;     // vision shards name torch dtypes
+    if (s == "bfloat16") return WFmt::BF16;
+    if (s == "float16") return WFmt::F16;
     return WFmt::OTHER;
 }
 }  // namespace
@@ -101,12 +104,12 @@ bool Pack::open(const std::string& path, std::string& err) {
     js.resize(got);
     try {
         manifest_ = Json::parse(js);
-        for (const char* key : {"trunk_tensors", "dspark_tensors"}) {
+        for (const char* key : {"trunk_tensors", "dspark_tensors", "tensors"}) {   // "tensors": a vision shard
             if (!manifest_.has(key)) continue;
             for (const Json& t : manifest_[key].a) {
                 TensorInfo ti;
                 ti.name = t["name"].str();
-                ti.fmt = fmt_of(t["format"].str());
+                ti.fmt = fmt_of(t.has("format") ? t["format"].str() : t["dtype"].str());
                 for (const Json& d : t["shape"].a) ti.shape.push_back(d.i64());
                 ti.off = (uint64_t) t["offset"].i64();
                 ti.bytes = (uint64_t) t["bytes"].i64();
@@ -117,6 +120,7 @@ bool Pack::open(const std::string& path, std::string& err) {
         err = std::string("manifest: ") + ex.what();
         return false;
     }
+    if (!manifest_.has("num_experts_per_layer")) return true;   // no experts (a vision shard)
     // expert directory: entries in layer order, 128 per layer, expert_id = index within the layer
     std::vector<uint8_t> s3(sec_len_[3]);
     if (!read(sec_off_[3], s3.data(), s3.size(), err)) return false;
