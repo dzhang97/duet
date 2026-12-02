@@ -229,7 +229,7 @@ disk-bound).
 
 ## Pictures
 
-Both models read pictures in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
+Both models read pictures (PNG, JPEG, WebP via the system libwebp, BMP, GIF) in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
 the server fetches no remote URLs) in user and tool messages:
 
 ```sh
@@ -252,6 +252,10 @@ the server fetches no remote URLs) in user and tool messages:
 * Cache: picture tokens are keyed by a hash of the picture (and its token grid), so the prompt cache, parking, the SSD
   tier and shared prefixes work as for text, across conversations; encoded rows are also kept (LRU, 1 GiB), and a
   picture is only encoded when its tokens must be prefilled.
+* Hermes agent: set `model.supports_vision: true` in `~/.hermes/config.yaml` (a custom endpoint is otherwise "unknown"
+  and Hermes describes pictures through its auxiliary vision model instead). It then sends attachments and native
+  `vision_analyze` / screenshot results as `image_url` data URLs in user and tool messages, re-sent byte-identical on
+  later turns (`vision.replay_recent_images`), which the picture-keyed cache reuses.
 * Measured: Qwen, 640x488 photo (300 tokens): encode 0.29 s; greedy answers identical to llama.cpp (same mmproj; a
   transcription identical, a 160-token description identical for its first 413 characters). 1024 tokens: 1.48 s (Qwen),
   1.14 s (Inkling). Inkling read the same page's headline, price and sub-headline correctly; follow-up turns reuse the

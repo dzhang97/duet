@@ -12,6 +12,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -232,11 +234,42 @@ int ew_grid(size_t n) { return (int) std::min<size_t>((n + 255) / 256, 4096); }
 // ---------------------------------------------------------------- picture preparation (CPU)
 struct Img { int w = 0, h = 0, c = 3; std::vector<uint8_t> px; };
 
+// WebP through the system's libwebp (runtime library only: loaded on first use, C ABI WebPDecodeRGBA / WebPFree)
+bool decode_webp(const uint8_t* data, size_t n, int ch, Img& out, std::string& err) {
+    using DecFn = uint8_t* (*)(const uint8_t*, size_t, int*, int*);
+    using FreeFn = void (*)(void*);
+    static DecFn dec = nullptr;
+    static FreeFn fre = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void* h = dlopen("libwebp.so.7", RTLD_NOW | RTLD_LOCAL);
+        if (!h) h = dlopen("libwebp.so", RTLD_NOW | RTLD_LOCAL);
+        if (h) { dec = (DecFn) dlsym(h, "WebPDecodeRGBA"); fre = (FreeFn) dlsym(h, "WebPFree"); }
+    }
+    if (!dec || !fre) { err = "cannot decode a WebP picture: libwebp is not installed"; return false; }
+    int w = 0, h = 0;
+    uint8_t* p = dec(data, n, &w, &h);
+    if (!p || w < 1 || h < 1) { if (p) fre(p); err = "cannot decode the WebP picture"; return false; }
+    out.w = w; out.h = h; out.c = ch;
+    out.px.resize((size_t) w * h * ch);
+    for (size_t i = 0; i < (size_t) w * h; ++i)
+        for (int c = 0; c < ch; ++c) out.px[i * ch + c] = p[i * 4 + c];
+    fre(p);
+    return true;
+}
+
 bool decode(const uint8_t* data, size_t n, int ch, Img& out, std::string& err) {
     if (n == 0 || n > 0x7fffffffu) { err = "the picture is empty or too large"; return false; }
+    if (n > 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) return decode_webp(data, n, ch, out, err);
     int w = 0, h = 0, c = 0;
     unsigned char* p = stbi_load_from_memory(data, (int) n, &w, &h, &c, ch);
-    if (!p) { err = std::string("cannot decode the picture (PNG, JPEG, BMP, GIF): ") + stbi_failure_reason(); return false; }
+    if (!p) {
+        const bool heif = n > 12 && std::memcmp(data + 4, "ftyp", 4) == 0;
+        err = heif ? std::string("HEIC / AVIF pictures are not supported (send PNG, JPEG, WebP, BMP or GIF)")
+                   : std::string("cannot decode the picture (PNG, JPEG, WebP, BMP, GIF): ") + stbi_failure_reason();
+        return false;
+    }
     if (w < 1 || h < 1) { stbi_image_free(p); err = "the picture has no pixels"; return false; }
     out.w = w; out.h = h; out.c = ch;
     out.px.assign(p, p + (size_t) w * h * ch);

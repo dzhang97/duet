@@ -26,7 +26,7 @@ add_library(duet_core STATIC
   src/vision.cu
 )
 target_include_directories(duet_core PUBLIC src)
-target_link_libraries(duet_core PUBLIC CUDA::cudart CUDA::cublas :libzstd.so.1 pthread)
+target_link_libraries(duet_core PUBLIC CUDA::cudart CUDA::cublas :libzstd.so.1 pthread ${CMAKE_DL_LIBS})
 set_target_properties(duet_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
 # kernel headers: make every .cu rebuild when any of them changes (nvcc depfiles are not always picked up)
 file(GLOB DUET_KERNEL_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h)
