@@ -438,9 +438,12 @@ public:
         o.set("resident", rs);
         return o;
     }
-    JV models_json() const {
+    // /v1/models: chat models, plus image / video ones typed so chat clients (Hermes' model picker) leave them out;
+    // speech models are chosen by name in the clients' TTS / STT settings and listed only with all = true
+    JV models_json(bool all = false) const {
         JV d = JV::arr();
         for (const Model& m : cfg.models) {
+            if (!all && (m.kind == "stt" || m.kind == "tts")) continue;
             JV e = JV::obj();
             e.set("id", JV::str(m.name)); e.set("object", JV::str("model")); e.set("owned_by", JV::str("duet"));
             e.set("type", JV::str(m.kind));
@@ -821,6 +824,8 @@ void handle_conn(int fd) {
         respond(fd, 200, "{\"status\":\"ok\"}");
     } else if (r.method == "GET" && r.path == "/v1/models") {
         respond(fd, 200, D.models_json().dump());
+    } else if (r.method == "GET" && r.path == "/v1/daemon/models") {
+        respond(fd, 200, D.models_json(true).dump());
     } else if (r.method == "GET" && r.path == "/v1/daemon/status") {
         respond(fd, 200, D.status().dump());
     } else if (r.method == "POST" && (r.path == "/v1/chat/completions" || r.path == "/v1/completions" || r.path == "/v1/responses" ||

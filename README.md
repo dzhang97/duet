@@ -291,23 +291,39 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
 
 ### Hermes agent
 
+Declare duet once as a named provider (its models with their context and vision), then point the media tools at it.
+Model names are duet's; any other name gets the kind's default. `/v1/models` lists the chat models plus the image /
+video ones typed `image` / `video`, which Hermes keeps out of its chat model picker; the speech models are picked by
+name below (all models: `GET /v1/daemon/models`).
+
 ```yaml
-model:                         # chat + pictures
-  provider: custom
-  base_url: http://<duet-host>:8080/v1
+providers:
+  duet:
+    api: http://<duet-host>:8080/v1          # a LAN / local address needs no key
+    default_model: qwen3.8-27b
+    models:
+      qwen3.8-27b:                { context_length: 131072, supports_vision: true }
+      qwen3.8-27b-abliterated:    { context_length: 131072, supports_vision: true }
+      inkling-2-mini:             { context_length: 131072, supports_vision: true }
+      inkling-2-mini-abliterated: { context_length: 131072, supports_vision: true }
+model:
+  provider: duet
   default: qwen3.8-27b
-  supports_vision: true        # send pictures natively (otherwise Hermes describes them with another model)
 image_gen:
   provider: openai
-  openai: { base_url: "http://<duet-host>:8080/v1", model: z-image-turbo, key_env: DUET_KEY }   # DUET_KEY=anything in ~/.hermes/.env
+  openai: { provider: duet, model: z-image-turbo }          # or qwen-image-2.1-turbo (slower, better text)
 tts:
   provider: openai
   openai: { base_url: "http://<duet-host>:8080/v1", api_key: duet, model: pocket-tts, voice: alba }
+  # GPU, higher quality (swaps the LLM out): model: qwen3-tts, voice: ryan / serena / vivian / aiden / eric / dylan / ...
 stt:
   provider: openai
-  openai: { base_url: "http://<duet-host>:8080/v1" }   # a LAN / local address needs no key
+  openai: { base_url: "http://<duet-host>:8080/v1", model: qwen3-asr-0.6b }   # GPU: qwen3-asr-1.7b
 ```
 
+Hermes sends pictures as `image_url` data URLs (attachments, screenshots, `vision_analyze`), voice notes as Ogg Opus,
+asks speech as Opus (voice notes) or MP3, transcripts as `json` / `text`: all served as above. Image generation waits
+for its turn on the GPUs (an LLM swap costs ~1 min each way); Hermes' image client has no read timeout.
 Hermes has no setting for a custom video endpoint (its video providers are fal, OpenRouter, xAI and DeepInfra); the
 OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 
