@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(duet LANGUAGES CXX CUDA)
+project(duet LANGUAGES C CXX CUDA)
 
 # duet: a bespoke inference engine for 2x Tesla P100 (sm_60), tensor-parallel across both cards.
 set(CMAKE_CXX_STANDARD 17)
@@ -40,8 +40,26 @@ target_link_libraries(duet-server PRIVATE duet_core)
 
 # supervisor: one API port, model workers (duet-server) started on demand, prompt caches kept across switches
 find_package(Threads REQUIRED)
+# audio codecs for the media daemon: libopus (BSD) and the shine MP3 encoder (LGPL), vendored
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+add_subdirectory(src/third_party/opus EXCLUDE_FROM_ALL)
+file(GLOB SHINE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/shine/src/lib/*.c)
+add_library(shine STATIC ${SHINE_SOURCES})
+target_include_directories(shine PUBLIC src/third_party/shine/src/lib)
+set_target_properties(shine PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 99)
+target_link_libraries(shine PUBLIC m)
+add_library(duet_audio STATIC src/audio.cpp)
+target_include_directories(duet_audio PUBLIC src)
+target_link_libraries(duet_audio PUBLIC opus shine)
+add_executable(audio_test tools/audio_test.cpp)
+target_link_libraries(audio_test PRIVATE duet_audio)
+
 add_executable(duet-daemon src/daemon.cpp)
-target_link_libraries(duet-daemon PRIVATE Threads::Threads)
+target_link_libraries(duet-daemon PRIVATE Threads::Threads duet_audio)
 
 add_executable(tok_test tools/tok_test.cpp)
 target_link_libraries(tok_test PRIVATE duet_core)

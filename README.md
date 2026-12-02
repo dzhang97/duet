@@ -261,6 +261,56 @@ the server fetches no remote URLs) in user and tool messages:
   1.14 s (Inkling). Inkling read the same page's headline, price and sub-headline correctly; follow-up turns reuse the
   cache (1817 of 1843 tokens).
 
+## Media (images, video, speech)
+
+The daemon also serves OpenAI's media endpoints, each backed by a worker of its own (built from source next to duet):
+
+| Endpoint | Models (`models.json`) | Worker | Where |
+| --- | --- | --- | --- |
+| `POST /v1/images/generations`, `/edits` | `z-image-turbo` (default), `qwen-image-2.1-turbo` | stable-diffusion.cpp `sd-server` | GPUs |
+| `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
+| `POST /v1/audio/transcriptions` | `qwen3-asr-0.6b` (default), `qwen3-asr-1.7b` | llama.cpp `llama-server` | CPU (resident) / GPUs |
+| `POST /v1/audio/speech`, `/v1/audio/voices` | `pocket-tts` (default, 27 voices), `qwen3-tts` (9 named speakers), `qwen3-tts-clone` (registered voices) | pockettts.cpp / qwentts.cpp `tts-server` | CPU (resident) / GPUs |
+
+* A request naming a model of the endpoint's kind gets it; any other name (`whisper-1`, `tts-1`, `gpt-image-1`, ...)
+  gets the kind's default (`"defaults"` in `models.json`). GPU models take turns with the LLMs exactly like LLMs do
+  (the loaded model's queue first, `switch_idle`, `load MODEL` in the terminal): the LLM worker stops (saving its
+  cache) and the media worker gets both GPUs. Resident models (`"resident": true`, the CPU speech models) run all the
+  time next to whatever holds the GPUs, so voice turns never swap models.
+* Audio formats: speech comes back as `mp3` (shine encoder) or `opus` (Ogg, libopus), encoded by the daemon from the
+  worker's WAV; `wav` / `pcm` (streamed) pass through. Uploads in Ogg Opus (voice notes) are decoded to 16 kHz WAV for
+  the speech worker; `response_format` `text`, `verbose_json`, `srt` and `vtt` are made from its JSON.
+* Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video) returns a
+  job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (WebM; MP4 needs FFmpeg).
+* Measured (2x P100, GPUs <= 65 C): Z-Image-Turbo 1024x1024 in 57 s (8 steps), Qwen-Image-2.1-Turbo 70 s;
+  Wan2.2-TI2V-5B 832x480 2 s (33 frames, 20 steps) in 290 s, 640x352 2 s in 180 s through the API; Pocket TTS ~4x
+  real time on the CPU, Qwen3-TTS ~2x on a GPU; Qwen3-ASR-0.6B on the CPU: a 4 s voice note in under 1 s.
+* Workers to build once: `~/lcpp/sd.cpp` (`cmake -B build -DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60`),
+  `~/lcpp/pockettts.cpp` (`cmake -B build`, CPU), `~/lcpp/qwentts.cpp` (`cmake -B build -DGGML_CUDA=ON
+  -DCMAKE_CUDA_ARCHITECTURES=60`); weights under `~/lcpp/models/media/`.
+
+### Hermes agent
+
+```yaml
+model:                         # chat + pictures
+  provider: custom
+  base_url: http://<duet-host>:8080/v1
+  default: qwen3.8-27b
+  supports_vision: true        # send pictures natively (otherwise Hermes describes them with another model)
+image_gen:
+  provider: openai
+  openai: { base_url: "http://<duet-host>:8080/v1", model: z-image-turbo, key_env: DUET_KEY }   # DUET_KEY=anything in ~/.hermes/.env
+tts:
+  provider: openai
+  openai: { base_url: "http://<duet-host>:8080/v1", api_key: duet, model: pocket-tts, voice: alba }
+stt:
+  provider: openai
+  openai: { base_url: "http://<duet-host>:8080/v1" }   # a LAN / local address needs no key
+```
+
+Hermes has no setting for a custom video endpoint (its video providers are fal, OpenRouter, xAI and DeepInfra); the
+OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
+
 ## Limitations / next
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as

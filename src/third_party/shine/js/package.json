@@ -1,0 +1,38 @@
+{
+  "name": "@toots/shine.js",
+  "version": "2.0.0",
+  "description": "Shine fixed-point mp3 encoder, compiled to WebAssembly",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./libshine.d.ts",
+      "default": "./dist/shine.mjs"
+    }
+  },
+  "types": "libshine.d.ts",
+  "files": [
+    "dist/shine.mjs",
+    "dist/shine_wasm.mjs",
+    "dist/shine.wasm",
+    "libshine.d.ts"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/toots/shine.git"
+  },
+  "keywords": [
+    "mp3",
+    "encoder",
+    "wasm",
+    "fixed-point"
+  ],
+  "author": "Romain Beauxis <toots@rastageeks.org>",
+  "license": "LGPL-2.0-only",
+  "bugs": {
+    "url": "https://github.com/toots/shine/issues"
+  },
+  "homepage": "https://github.com/toots/shine#readme"
+}

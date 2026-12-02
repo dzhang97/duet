@@ -20,6 +20,11 @@
 //
 // Endpoints: the worker endpoints (/v1/chat/completions, /v1/completions, /v1/responses) routed by the body's "model";
 // GET /v1/models (every configured model), GET /health, GET /v1/daemon/status, POST /v1/daemon/load {"model": ...}.
+//
+// Media: models of kind image / video / stt / tts ("kind", "exec" = the worker program, "args" with {port} and {cache},
+// optional "env", "health", "resident") serve /v1/images/*, /v1/videos (OpenAI's async video API over sd-server jobs),
+// /v1/audio/transcriptions and /v1/audio/speech. GPU media models take turns with the LLMs; resident ones (CPU speech)
+// run beside them on their own ports. The daemon converts audio: Ogg Opus uploads -> WAV, WAV speech -> MP3 / Opus.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -39,13 +44,16 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <random>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "audio.h"
 #include "http.h"
 #include "jsonv.h"
 
@@ -63,10 +71,16 @@ void logf(const char* fmt, ...) {
     va_end(ap);
 }
 
+// kinds: llm (duet-server), image / video (sd-server), stt (llama-server), tts (tts-server). A resident model runs all
+// the time on its own port (CPU workers next to the GPU one); the others take turns on the GPUs (worker_port).
 struct Model {
-    std::string name, cwd;
+    std::string name, cwd, kind = "llm", exec, health = "/health";
     std::vector<std::string> aliases, args;
-    int ctx = 0;
+    std::vector<std::string> formats = {"wav", "pcm"};       // tts: response formats the worker writes itself
+    std::vector<std::pair<std::string, std::string>> env;
+    bool resident = false;
+    int ctx = 0, port = 0;
+    JV defaults;                                             // video: request defaults (size, fps, steps, cfg, ...)
 };
 
 struct Config {
@@ -74,12 +88,14 @@ struct Config {
     int port = 8080, worker_port = 18080;
     double switch_idle = 20, load_timeout = 900;
     std::vector<Model> models;
+    std::map<std::string, std::string> defaults;            // kind -> model used when a request names none of its kind
 };
 
 // ---------------------------------------------------------------- worker process
 struct Worker {
     int model = -1;
     pid_t pid = 0;
+    int port = 0;          // the port it listens on (GPU workers rotate through kGpuPorts ports from worker_port)
     bool alive() {
         if (pid <= 0) return false;
         int st = 0;
@@ -88,6 +104,18 @@ struct Worker {
     }
 };
 
+constexpr int kGpuPorts = 16;   // a new GPU worker takes a port the last one did not use: closed connections keep a
+                                 // port in TIME_WAIT for a minute, and not every worker binds with SO_REUSEADDR
+bool port_bindable(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t) port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    const bool ok = ::bind(fd, (sockaddr*) &a, sizeof a) == 0;
+    ::close(fd);
+    return ok;
+}
 int connect_local(int port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -99,16 +127,54 @@ int connect_local(int port) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return fd;
 }
-bool worker_healthy(int port) {
+bool worker_healthy(int port, const std::string& path = "/health") {
     const int fd = connect_local(port);
     if (fd < 0) return false;
-    send_all(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    send_all(fd, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     timeval tv{2, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     std::string r; char b[1024];
     for (;;) { const ssize_t n = ::recv(fd, b, sizeof b, 0); if (n <= 0) break; r.append(b, (size_t) n); }
     ::close(fd);
     return r.size() > 12 && r.compare(0, 7, "HTTP/1.") == 0 && r.compare(8, 4, " 200") == 0;
+}
+
+// start a model's worker process on `port` (llm: duet-server with its cache directory)
+pid_t spawn_worker(const Config& cfg, const Model& M, int port, const std::string& cache_dir, std::string& err) {
+    std::vector<std::string> argv;
+    if (M.kind == "llm") {
+        argv = {cfg.server};
+        argv.insert(argv.end(), M.args.begin(), M.args.end());
+        for (const char* x : {"--host", "127.0.0.1"}) argv.push_back(x);
+        argv.push_back("--port"); argv.push_back(std::to_string(port));
+        argv.push_back("--name"); argv.push_back(M.name);
+        argv.push_back("--cache-dir"); argv.push_back(cache_dir);
+    } else {
+        ::mkdir(cfg.cache_dir.c_str(), 0755);
+        ::mkdir(cache_dir.c_str(), 0755);
+        argv = {M.exec};
+        for (std::string a : M.args) {
+            for (size_t q; (q = a.find("{port}")) != std::string::npos;) a.replace(q, 6, std::to_string(port));
+            for (size_t q; (q = a.find("{cache}")) != std::string::npos;) a.replace(q, 7, cache_dir);
+            argv.push_back(a);
+        }
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) { err = "fork failed"; return -1; }
+    if (pid == 0) {
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);   // the daemon dying stops (and saves) the worker
+        sigset_t ss; sigemptyset(&ss); pthread_sigmask(SIG_SETMASK, &ss, nullptr);
+        ::close_range(3, ~0u, 0);   // the daemon's sockets: a worker outliving the daemon must not hold its port
+        if (!M.cwd.empty() && ::chdir(M.cwd.c_str()) != 0) _exit(127);
+        for (const auto& kv : M.env) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        std::vector<char*> av;
+        for (auto& a : argv) av.push_back(const_cast<char*>(a.c_str()));
+        av.push_back(nullptr);
+        ::execv(av[0], av.data());
+        std::perror("execv");
+        _exit(127);
+    }
+    return pid;
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -128,7 +194,7 @@ public:
     std::shared_ptr<Job> active;
     Worker w;
     int loading = -1;
-    bool stopping = false;
+    std::atomic<bool> stopping{false};
 
     int resolve(const std::string& name) const {
         for (size_t i = 0; i < cfg.models.size(); ++i) {
@@ -137,17 +203,70 @@ public:
         }
         return -1;
     }
-    int default_model() const {
-        if (w.model >= 0) return w.model;
+    int default_model() const {   // for chat requests naming no known model: the loaded LLM, else the default one
+        if (w.model >= 0 && cfg.models[w.model].kind == "llm") return w.model;
         const int d = resolve(cfg.def);
-        return d >= 0 ? d : 0;
+        if (d >= 0 && cfg.models[d].kind == "llm") return d;
+        for (size_t i = 0; i < cfg.models.size(); ++i) if (cfg.models[i].kind == "llm") return (int) i;
+        return 0;
+    }
+    // the model of `kind` a request means: the one it names, else the configured default of the kind, else the first
+    int resolve_kind(const std::string& name, const std::string& kind) const {
+        const int m = name.empty() ? -1 : resolve(name);
+        if (m >= 0 && cfg.models[m].kind == kind) return m;
+        auto it = cfg.defaults.find(kind);
+        if (it != cfg.defaults.end()) { const int d = resolve(it->second); if (d >= 0 && cfg.models[d].kind == kind) return d; }
+        for (size_t i = 0; i < cfg.models.size(); ++i) if (cfg.models[i].kind == kind) return (int) i;
+        return -1;
+    }
+
+    // ------------------------------------------------ resident workers (CPU models running next to the GPU worker)
+    struct Resident { int model; pid_t pid = 0; bool ready = false; double next_try = 0; };
+    std::mutex res_mu;
+    std::vector<Resident> res;
+    void residents_start() {
+        for (size_t i = 0; i < cfg.models.size(); ++i) if (cfg.models[i].resident) res.push_back(Resident{(int) i});
+        if (!res.empty()) std::thread([this] { residents_loop(); }).detach();
+    }
+    void residents_loop() {   // start, check, restart
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(res_mu);
+                if (stopping) return;
+                for (Resident& r : res) {
+                    const Model& M = cfg.models[r.model];
+                    if (r.pid > 0) {
+                        int st = 0;
+                        if (::waitpid(r.pid, &st, WNOHANG) == r.pid) { logf("%s (resident) exited; restarting", M.name.c_str()); r.pid = 0; r.ready = false; r.next_try = now_s() + 5; }
+                        else if (!r.ready && worker_healthy(M.port, M.health)) { r.ready = true; logf("%s ready on port %d (resident)", M.name.c_str(), M.port); }
+                    }
+                    if (r.pid <= 0 && now_s() >= r.next_try) {
+                        std::string err;
+                        logf("starting %s (resident, port %d)", M.name.c_str(), M.port);
+                        r.pid = spawn_worker(cfg, M, M.port, cache_path(r.model), err);
+                        if (r.pid < 0) { logf("%s: %s", M.name.c_str(), err.c_str()); r.pid = 0; r.next_try = now_s() + 30; }
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+    bool resident_ready(int m) {
+        std::lock_guard<std::mutex> lk(res_mu);
+        for (const Resident& r : res) if (r.model == m) return r.ready;
+        return false;
+    }
+    void residents_stop() {
+        std::lock_guard<std::mutex> lk(res_mu);
+        for (Resident& r : res) if (r.pid > 0) ::kill(r.pid, SIGTERM);
+        for (Resident& r : res) if (r.pid > 0) { int st = 0; ::waitpid(r.pid, &st, 0); r.pid = 0; }
     }
     std::string cache_path(int m) const { return cfg.cache_dir + "/" + cfg.models[m].name; }
 
     // ------------------------------------------------ worker lifecycle (dispatcher thread, mu not held)
     void stop_worker() {
         if (!w.alive()) { w = Worker{}; return; }
-        logf("stopping %s (saving its prompt cache)", cfg.models[w.model].name.c_str());
+        logf("stopping %s%s", cfg.models[w.model].name.c_str(), cfg.models[w.model].kind == "llm" ? " (saving its prompt cache)" : "");
         const double t0 = now_s();
         ::kill(w.pid, SIGTERM);
         int st = 0;
@@ -162,42 +281,35 @@ public:
     }
     bool start_worker(int m, std::string& err) {
         const Model& M = cfg.models[m];
-        std::vector<std::string> argv = {cfg.server};
-        argv.insert(argv.end(), M.args.begin(), M.args.end());
-        for (const char* x : {"--host", "127.0.0.1"}) argv.push_back(x);
-        argv.push_back("--port"); argv.push_back(std::to_string(cfg.worker_port));
-        argv.push_back("--name"); argv.push_back(M.name);
-        argv.push_back("--cache-dir"); argv.push_back(cache_path(m));
         // a worker left by an earlier daemon (killed: the worker saves its cache, then exits) still holds the GPUs
         const double tw = now_s();
         bool said = false;
-        for (int fd; (fd = connect_local(cfg.worker_port)) >= 0;) {
-            ::close(fd);
-            if (!said) { logf("waiting for the previous worker on port %d to exit (saving its cache)", cfg.worker_port); said = true; }
-            if (now_s() - tw > cfg.load_timeout) { err = "port " + std::to_string(cfg.worker_port) + " is still in use"; return false; }
+        for (;;) {
+            int busy = -1;
+            for (int k = 0; k < kGpuPorts && busy < 0; ++k) {
+                const int fd = connect_local(cfg.worker_port + k);
+                if (fd >= 0) { ::close(fd); busy = cfg.worker_port + k; }
+            }
+            if (busy < 0) break;
+            if (!said) { logf("waiting for the previous worker on port %d to exit (saving its cache)", busy); said = true; }
+            if (now_s() - tw > cfg.load_timeout) { err = "port " + std::to_string(busy) + " is still in use"; return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
         if (said) std::this_thread::sleep_for(std::chrono::seconds(1));   // its GPU memory is released as it exits
         logf("starting %s", M.name.c_str());
         const double t0 = now_s();
-        const pid_t pid = ::fork();
-        if (pid < 0) { err = "fork failed"; return false; }
-        if (pid == 0) {
-            ::prctl(PR_SET_PDEATHSIG, SIGTERM);   // the daemon dying stops (and saves) the worker
-            sigset_t ss; sigemptyset(&ss); pthread_sigmask(SIG_SETMASK, &ss, nullptr);
-            ::close_range(3, ~0u, 0);   // the daemon's sockets: a worker outliving the daemon must not hold its port
-            if (!M.cwd.empty() && ::chdir(M.cwd.c_str()) != 0) _exit(127);
-            std::vector<char*> av;
-            for (auto& s : argv) av.push_back(const_cast<char*>(s.c_str()));
-            av.push_back(nullptr);
-            ::execv(av[0], av.data());
-            std::perror("execv");
-            _exit(127);
+        int port = -1;
+        for (int k = 1; k <= kGpuPorts && port < 0; ++k) {
+            const int cand = cfg.worker_port + (last_port_k + k) % kGpuPorts;
+            if (port_bindable(cand)) { port = cand; last_port_k = cand - cfg.worker_port; }
         }
-        w.pid = pid; w.model = m;
+        if (port < 0) { err = "no free worker port"; return false; }
+        const pid_t pid = spawn_worker(cfg, M, port, cache_path(m), err);
+        if (pid < 0) return false;
+        w.pid = pid; w.model = m; w.port = port;
         while (now_s() - t0 < cfg.load_timeout) {
             if (!w.alive()) { err = M.name + ": worker exited during load"; w = Worker{}; return false; }
-            if (worker_healthy(cfg.worker_port)) { logf("%s ready (%.1f s)", M.name.c_str(), now_s() - t0); return true; }
+            if (worker_healthy(port, M.health)) { logf("%s ready (%.1f s, port %d)", M.name.c_str(), now_s() - t0, port); return true; }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
         err = M.name + ": load timed out";
@@ -206,6 +318,7 @@ public:
     }
 
     // ------------------------------------------------ dispatcher
+    int last_port_k = kGpuPorts - 1;   // rotation of the GPU worker ports
     int force = -1;              // forced switch: model index, FORCE_UNLOAD, or -1
     static constexpr int FORCE_UNLOAD = -2;
     double last_active = 0;      // end of the loaded model's last request (or its load)
@@ -294,6 +407,8 @@ public:
     }
     void shutdown() {
         { std::lock_guard<std::mutex> lk(mu); stopping = true; cv.notify_all(); }
+        { std::lock_guard<std::mutex> lk(res_mu); }
+        residents_stop();
         stop_worker();
     }
 
@@ -311,6 +426,16 @@ public:
             q.set(n, JV::num(c ? c->i + 1 : 1));
         }
         o.set("queue", q);
+        JV rs = JV::arr();
+        {
+            std::lock_guard<std::mutex> lk2(res_mu);
+            for (const Resident& r : res) {
+                JV e = JV::obj();
+                e.set("model", JV::str(cfg.models[r.model].name)); e.set("ready", JV::boolean(r.ready)); e.set("port", JV::num(cfg.models[r.model].port));
+                rs.push(e);
+            }
+        }
+        o.set("resident", rs);
         return o;
     }
     JV models_json() const {
@@ -318,6 +443,8 @@ public:
         for (const Model& m : cfg.models) {
             JV e = JV::obj();
             e.set("id", JV::str(m.name)); e.set("object", JV::str("model")); e.set("owned_by", JV::str("duet"));
+            e.set("type", JV::str(m.kind));
+            if (m.resident) e.set("resident", JV::boolean(true));
             if (m.ctx > 0) { e.set("context_length", JV::num(m.ctx)); e.set("max_model_len", JV::num(m.ctx)); }
             d.push(e);
         }
@@ -328,12 +455,44 @@ public:
 };
 Daemon* g_d = nullptr;
 
-// forward one request to the worker and stream its response back
-void proxy(int cfd, const HttpReq& r) {
-    const int wfd = connect_local(g_d->cfg.worker_port);
+std::string base64_encode(const std::string& in) {
+    static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    o.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const uint32_t v = ((uint8_t) in[i] << 16) | ((uint8_t) in[i + 1] << 8) | (uint8_t) in[i + 2];
+        o += A[v >> 18]; o += A[(v >> 12) & 63]; o += A[(v >> 6) & 63]; o += A[v & 63];
+    }
+    if (i < in.size()) {
+        uint32_t v = (uint8_t) in[i] << 16;
+        if (i + 1 < in.size()) v |= (uint8_t) in[i + 1] << 8;
+        o += A[v >> 18]; o += A[(v >> 12) & 63];
+        o += i + 1 < in.size() ? A[(v >> 6) & 63] : '=';
+        o += '=';
+    }
+    return o;
+}
+void base64_decode_into(const std::string& s, std::vector<uint8_t>& out) {
+    out.clear();
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : s) {
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A'; else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52; else if (c == '+' || c == '-') v = 62; else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break; else continue;
+        acc = (acc << 6) | (uint32_t) v; bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((uint8_t) (acc >> bits)); }
+    }
+}
+
+// forward one request to a worker and stream its response back
+void forward(int cfd, int port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body) {
+    const int wfd = connect_local(port);
     if (wfd < 0) { respond_error(cfd, 503, "model worker unavailable", "server_error"); return; }
-    std::string req = r.method + " " + r.path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
-                      std::to_string(r.body.size()) + "\r\nConnection: close\r\n\r\n" + r.body;
+    std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     if (!send_all(wfd, req)) { ::close(wfd); respond_error(cfd, 503, "model worker unavailable", "server_error"); return; }
     char buf[65536];
     for (;;) {
@@ -342,6 +501,314 @@ void proxy(int cfd, const HttpReq& r) {
         if (!send_all(cfd, std::string(buf, (size_t) n))) break;   // client gone: closing the worker socket stops generation
     }
     ::close(wfd);
+}
+void proxy(int cfd, const HttpReq& r) { forward(cfd, g_d->w.port, r.method, r.path, "application/json", r.body); }
+bool call_worker(int port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body, HttpResp& out) {
+    const int fd = connect_local(port);
+    if (fd < 0) return false;
+    const bool ok = http_exchange(fd, method, path, ctype, body, out);
+    ::close(fd);
+    return ok;
+}
+
+// run fn(port) on model m: a resident worker directly, a GPU model in its turn (the GPU worker switched to it)
+template <class F>
+bool with_model(int fd, int m, F fn) {
+    Daemon& D = *g_d;
+    const Model& M = D.cfg.models[m];
+    if (M.resident) {
+        if (!D.resident_ready(m)) { respond_error(fd, 503, M.name + " is starting", "server_error"); return false; }
+        fn(M.port);
+        return true;
+    }
+    auto j = std::make_shared<Job>();
+    j->model = m; j->t = now_s();
+    if (!D.acquire(j)) { respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error"); return false; }
+    fn(D.w.port);
+    D.release(j);
+    return true;
+}
+const std::string& hdr(const HttpReq& r, const char* k) {
+    static const std::string none;
+    auto it = r.headers.find(k);
+    return it == r.headers.end() ? none : it->second;
+}
+std::string rand_hex(int n) {
+    static std::mt19937_64 rng(std::random_device{}());
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    std::string s;
+    for (int i = 0; i < n; ++i) s += "0123456789abcdef"[rng() & 15];
+    return s;
+}
+
+// ---------------------------------------------------------------- images: OpenAI images API (sd-server)
+void handle_images(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    const std::string& ct = hdr(r, "content-type");
+    std::string name;
+    if (ct.find("multipart/") != std::string::npos) {
+        std::vector<FormPart> parts;
+        if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "bad multipart body"); return; }
+        for (const FormPart& fp : parts) if (fp.name == "model") name = fp.data;
+    } else {
+        try { name = JV::parse(r.body)["model"].str_or(""); } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
+    }
+    const int m = D.resolve_kind(name, "image");
+    if (m < 0) { respond_error(fd, 404, "no image model is configured"); return; }
+    with_model(fd, m, [&](int port) { forward(fd, port, "POST", r.path, ct.empty() ? "application/json" : ct, r.body); });
+}
+
+// ---------------------------------------------------------------- speech to text: OpenAI transcriptions (llama-server)
+// voice notes arrive as Ogg Opus, which the workers do not read: decoded here to 16 kHz mono WAV
+void handle_stt(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    const std::string& ct = hdr(r, "content-type");
+    std::vector<FormPart> parts;
+    if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "expected a multipart/form-data upload with a \"file\""); return; }
+    std::string name;
+    FormPart* file = nullptr;
+    for (FormPart& fp : parts) { if (fp.name == "model") name = fp.data; if (fp.name == "file") file = &fp; }
+    if (!file) { respond_error(fd, 400, "no \"file\" in the upload"); return; }
+    const int m = D.resolve_kind(name, "stt");
+    if (m < 0) { respond_error(fd, 404, "no speech-to-text model is configured"); return; }
+    const uint8_t* d = (const uint8_t*) file->data.data();
+    if (audio::is_ogg(d, file->data.size())) {
+        audio::Pcm pcm;
+        std::string err;
+        if (!audio::decode_ogg_opus(d, file->data.size(), pcm, err)) { respond_error(fd, 400, err); return; }
+        file->data = audio::encode_wav(audio::resample(audio::to_mono(pcm), 16000));
+        file->filename = "audio.wav";
+        file->ctype = "audio/wav";
+    }
+    // the worker answers JSON only: text / verbose_json / srt / vtt are made from its text here
+    std::string want = "json";
+    for (FormPart& fp : parts) if (fp.name == "response_format") { want = fp.data; fp.data = "json"; }
+    const std::string bnd = "duet" + rand_hex(24);
+    const std::string body = build_form(bnd, parts);
+    const std::string ctype = "multipart/form-data; boundary=" + bnd;
+    if (want == "json" || want.empty()) {
+        with_model(fd, m, [&](int port) { forward(fd, port, "POST", r.path, ctype, body); });
+        return;
+    }
+    if (want != "text" && want != "verbose_json" && want != "srt" && want != "vtt") { respond_error(fd, 400, "response_format must be json, text, verbose_json, srt or vtt"); return; }
+    HttpResp resp;
+    bool called = false;
+    if (!with_model(fd, m, [&](int port) { called = call_worker(port, "POST", r.path, ctype, body, resp); })) return;
+    if (!called) { respond_error(fd, 503, "speech worker unavailable", "server_error"); return; }
+    if (resp.status != 200) { respond(fd, resp.status, resp.body, "application/json"); return; }
+    std::string text;
+    try { text = JV::parse(resp.body)["text"].str_or(""); } catch (...) { respond_error(fd, 500, "speech worker: bad response", "server_error"); return; }
+    // duration of the audio (for verbose_json / subtitles): from the WAV we may have made, else unknown
+    double dur = 0;
+    for (const FormPart& fp : parts)
+        if (fp.name == "file" && audio::is_wav((const uint8_t*) fp.data.data(), fp.data.size())) {
+            audio::Pcm p; std::string e;
+            if (audio::decode_wav((const uint8_t*) fp.data.data(), fp.data.size(), p, e) && p.rate > 0) dur = (double) p.frames() / p.rate;
+        }
+    auto ts = [](double t, char sep) {
+        char b[32];
+        const int ms = (int) std::lround(t * 1000);
+        std::snprintf(b, sizeof b, "%02d:%02d:%02d%c%03d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, sep, ms % 1000);
+        return std::string(b);
+    };
+    if (want == "text") { respond(fd, 200, text + "\n", "text/plain; charset=utf-8"); return; }
+    if (want == "srt") { respond(fd, 200, "1\n" + ts(0, ',') + " --> " + ts(dur, ',') + "\n" + text + "\n", "text/plain; charset=utf-8"); return; }
+    if (want == "vtt") { respond(fd, 200, "WEBVTT\n\n" + ts(0, '.') + " --> " + ts(dur, '.') + "\n" + text + "\n", "text/vtt; charset=utf-8"); return; }
+    JV o = JV::obj(), segs = JV::arr(), sg = JV::obj();
+    o.set("task", JV::str("transcribe")); o.set("duration", JV::real(dur)); o.set("text", JV::str(text));
+    sg.set("id", JV::num(0)); sg.set("start", JV::real(0)); sg.set("end", JV::real(dur)); sg.set("text", JV::str(text));
+    segs.push(sg);
+    o.set("segments", segs);
+    respond(fd, 200, o.dump());
+}
+
+// ---------------------------------------------------------------- text to speech: OpenAI speech (tts-server)
+// the workers write PCM / WAV; Opus (Ogg) and MP3 are encoded here
+void handle_tts(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    JV j;
+    try { j = JV::parse(r.body); } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
+    const int m = D.resolve_kind(j["model"].str_or(""), "tts");
+    if (m < 0) { respond_error(fd, 404, "no text-to-speech model is configured"); return; }
+    const Model& M = D.cfg.models[m];
+    const std::string fmt = j["response_format"].str_or("mp3");
+    if (std::find(M.formats.begin(), M.formats.end(), fmt) != M.formats.end()) {
+        with_model(fd, m, [&](int port) { forward(fd, port, "POST", r.path, "application/json", r.body); });
+        return;
+    }
+    if (fmt != "opus" && fmt != "mp3") { respond_error(fd, 400, "response_format must be mp3, opus, wav or pcm"); return; }
+    j.set("response_format", JV::str("wav"));
+    j.set("stream", JV::boolean(false));
+    HttpResp resp;
+    bool called = false;
+    if (!with_model(fd, m, [&](int port) { called = call_worker(port, "POST", r.path, "application/json", j.dump(), resp); })) return;
+    if (!called) { respond_error(fd, 503, "speech worker unavailable", "server_error"); return; }
+    if (resp.status != 200) { respond(fd, resp.status, resp.body, "application/json"); return; }
+    audio::Pcm pcm;
+    std::string err, out;
+    if (!audio::decode_wav((const uint8_t*) resp.body.data(), resp.body.size(), pcm, err)) { respond_error(fd, 500, "speech worker: " + err, "server_error"); return; }
+    const bool ok = fmt == "opus" ? audio::encode_ogg_opus(pcm, out, err) : audio::encode_mp3(pcm, out, err);
+    if (!ok) { respond_error(fd, 500, err, "server_error"); return; }
+    respond(fd, 200, out, fmt == "opus" ? "audio/ogg" : "audio/mpeg");
+}
+// voice registry of a TTS worker (list / add / delete), for the model named in the body or the default one
+void handle_voices(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    std::string name;
+    if (r.method == "POST") { try { name = JV::parse(r.body)["model"].str_or(""); } catch (...) {} }
+    const int m = D.resolve_kind(name, "tts");
+    if (m < 0) { respond_error(fd, 404, "no text-to-speech model is configured"); return; }
+    with_model(fd, m, [&](int port) { forward(fd, port, r.method, r.path, "application/json", r.body); });
+}
+
+// ---------------------------------------------------------------- video: OpenAI videos API over sd-server's async jobs
+struct Video {
+    std::string id, model, prompt, size, status = "queued", error, file, mime;
+    int seconds = 4, progress = 0;
+    long long created = 0, completed = 0;
+    JV req;                     // the sd-server vid_gen request
+};
+std::mutex g_vmu;
+std::map<std::string, std::shared_ptr<Video>> g_videos;
+JV video_json(const Video& v) {
+    JV o = JV::obj();
+    o.set("id", JV::str(v.id)); o.set("object", JV::str("video")); o.set("model", JV::str(v.model));
+    o.set("status", JV::str(v.status)); o.set("progress", JV::num(v.progress));
+    o.set("created_at", JV::num(v.created)); o.set("size", JV::str(v.size)); o.set("seconds", JV::str(std::to_string(v.seconds)));
+    o.set("prompt", JV::str(v.prompt));
+    if (v.completed) o.set("completed_at", JV::num(v.completed));
+    if (!v.error.empty()) { JV e = JV::obj(); e.set("message", JV::str(v.error)); o.set("error", e); }
+    return o;
+}
+void video_run(std::shared_ptr<Video> v, int m) {
+    Daemon& D = *g_d;
+    auto set = [&](const char* st, const std::string& err = "") { std::lock_guard<std::mutex> lk(g_vmu); v->status = st; v->error = err; };
+    auto j = std::make_shared<Job>();
+    j->model = m; j->t = now_s();
+    if (!D.acquire(j)) { set("failed", j->error.empty() ? "daemon stopping" : j->error); return; }
+    set("in_progress");
+    const int port = D.w.port;
+    HttpResp resp;
+    std::string job;
+    if (!call_worker(port, "POST", "/sdcpp/v1/vid_gen", "application/json", v->req.dump(), resp) || resp.status / 100 != 2) {
+        set("failed", "video worker: " + (resp.body.empty() ? std::string("unavailable") : resp.body.substr(0, 400)));
+        D.release(j);
+        return;
+    }
+    try { job = JV::parse(resp.body)["id"].str_or(""); } catch (...) {}
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        HttpResp st;
+        if (!call_worker(port, "GET", "/sdcpp/v1/jobs/" + job, "", "", st)) { set("failed", "video worker exited"); break; }
+        JV js;
+        try { js = JV::parse(st.body); } catch (...) { continue; }
+        const std::string s = js["status"].str_or("");
+        const JV& pr = js["progress"];
+        if (pr["total"].kind == JV::Int && pr["total"].i > 0 && pr["completed"].kind == JV::Int) {
+            std::lock_guard<std::mutex> lk(g_vmu);
+            v->progress = (int) std::min<long long>(99, pr["completed"].i * 100 / pr["total"].i);
+        }
+        if (s == "completed") {
+            std::vector<uint8_t> bytes;
+            const JV& res = js["result"];
+            base64_decode_into(res["b64_json"].str_or(""), bytes);
+            const std::string ext = res["output_format"].str_or("webm");
+            const std::string dir = D.cfg.cache_dir + "/videos";
+            ::mkdir(dir.c_str(), 0755);
+            const std::string f = dir + "/" + v->id + "." + ext;
+            std::ofstream(f, std::ios::binary).write((const char*) bytes.data(), (std::streamsize) bytes.size());
+            std::lock_guard<std::mutex> lk(g_vmu);
+            v->file = f; v->mime = res["mime_type"].str_or("video/" + ext); v->progress = 100;
+            v->status = bytes.empty() ? "failed" : "completed";
+            if (bytes.empty()) v->error = "the worker returned no video";
+            v->completed = (long long) std::time(nullptr);
+            break;
+        }
+        if (s == "failed" || s == "cancelled") { set("failed", js["error"]["message"].str_or(s)); break; }
+    }
+    D.release(j);
+}
+void handle_video_create(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    const std::string& ct = hdr(r, "content-type");
+    std::map<std::string, std::string> f;   // prompt, model, seconds, size, input_reference (data URL / base64)
+    if (ct.find("multipart/") != std::string::npos) {
+        std::vector<FormPart> parts;
+        if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "bad multipart body"); return; }
+        for (const FormPart& fp : parts) {
+            if (fp.name == "input_reference") f[fp.name] = "data:" + (fp.ctype.empty() ? std::string("image/png") : fp.ctype) + ";base64," + base64_encode(fp.data);
+            else f[fp.name] = fp.data;
+        }
+    } else {
+        try {
+            JV j = JV::parse(r.body);
+            for (const char* k : {"prompt", "model", "size", "input_reference", "negative_prompt"}) if (j[k].is_str()) f[k] = j[k].s;
+            if (j["seconds"].is_str()) f["seconds"] = j["seconds"].s;
+            else if (j["seconds"].kind == JV::Int) f["seconds"] = std::to_string(j["seconds"].i);
+            if (j["input_reference"].is_obj() && j["input_reference"]["image_url"].is_str()) f["input_reference"] = j["input_reference"]["image_url"].s;
+        } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
+    }
+    if (f["prompt"].empty()) { respond_error(fd, 400, "\"prompt\" is required"); return; }
+    const int m = D.resolve_kind(f["model"], "video");
+    if (m < 0) { respond_error(fd, 404, "no video model is configured"); return; }
+    const Model& M = D.cfg.models[m];
+    const JV& df = M.defaults;
+    auto dint = [&](const char* k, long long d) { return df[k].kind == JV::Int ? df[k].i : d; };
+    auto dnum = [&](const char* k, double d) { return df[k].kind == JV::Int ? (double) df[k].i : df[k].kind == JV::Float ? df[k].f : d; };
+    auto v = std::make_shared<Video>();
+    v->id = "video_" + rand_hex(24);
+    v->model = M.name; v->prompt = f["prompt"]; v->created = (long long) std::time(nullptr);
+    v->size = f["size"].empty() ? df["size"].str_or("832x480") : f["size"];
+    int w = 0, h = 0;
+    if (std::sscanf(v->size.c_str(), "%dx%d", &w, &h) != 2 || w < 64 || h < 64 || w > 1920 || h > 1920) { respond_error(fd, 400, "size must be WIDTHxHEIGHT"); return; }
+    w = w / 32 * 32; h = h / 32 * 32;
+    v->size = std::to_string(w) + "x" + std::to_string(h);
+    v->seconds = f["seconds"].empty() ? (int) dint("seconds", 4) : std::max(1, std::min(20, std::atoi(f["seconds"].c_str())));
+    const int fps = (int) dint("fps", 16);
+    const int frames = (v->seconds * fps) / 4 * 4 + 1;   // the Wan VAE takes 4k + 1 frames
+    JV q = JV::obj();
+    q.set("prompt", JV::str(v->prompt));
+    q.set("negative_prompt", JV::str(f.count("negative_prompt") ? f["negative_prompt"] : df["negative_prompt"].str_or("")));
+    q.set("width", JV::num(w)); q.set("height", JV::num(h));
+    q.set("video_frames", JV::num(frames)); q.set("fps", JV::num(fps));
+    q.set("seed", JV::num(-1));
+    JV sp = JV::obj(), g = JV::obj();
+    sp.set("sample_steps", JV::num(dint("steps", 20)));
+    sp.set("flow_shift", JV::real(dnum("flow_shift", 3.0)));
+    g.set("txt_cfg", JV::real(dnum("cfg", 6.0)));
+    sp.set("guidance", g);
+    q.set("sample_params", sp);
+    if (!f["input_reference"].empty()) q.set("init_image", JV::str(f["input_reference"]));
+    q.set("output_format", JV::str(df["output_format"].str_or("webm")));
+    v->req = q;
+    {
+        std::lock_guard<std::mutex> lk(g_vmu);
+        g_videos[v->id] = v;
+    }
+    std::thread(video_run, v, m).detach();
+    std::lock_guard<std::mutex> lk(g_vmu);
+    respond(fd, 200, video_json(*v).dump());
+}
+void handle_video_get(int fd, const HttpReq& r) {
+    // /v1/videos/{id}[/content]
+    std::string rest = r.path.substr(std::strlen("/v1/videos/"));
+    const bool content = rest.size() > 8 && rest.compare(rest.size() - 8, 8, "/content") == 0;
+    if (content) rest.resize(rest.size() - 8);
+    std::shared_ptr<Video> v;
+    {
+        std::lock_guard<std::mutex> lk(g_vmu);
+        auto it = g_videos.find(rest);
+        if (it != g_videos.end()) v = it->second;
+    }
+    if (!v) { respond_error(fd, 404, "no such video: " + rest); return; }
+    if (!content) { std::lock_guard<std::mutex> lk(g_vmu); respond(fd, 200, video_json(*v).dump()); return; }
+    std::string file, mime, status;
+    { std::lock_guard<std::mutex> lk(g_vmu); file = v->file; mime = v->mime; status = v->status; }
+    if (status != "completed") { respond_error(fd, 400, "the video is " + status); return; }
+    std::ifstream in(file, std::ios::binary);
+    std::stringstream ss; ss << in.rdbuf();
+    respond(fd, 200, ss.str(), mime.c_str());
 }
 
 void handle_conn(int fd) {
@@ -361,10 +828,12 @@ void handle_conn(int fd) {
         std::string name;
         try { name = JV::parse(r.body)["model"].str_or(""); } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); ::close(fd); return; }
         int m = name.empty() ? -1 : D.resolve(name);
+        if (r.path == "/v1/daemon/load" && m >= 0 && D.cfg.models[m].resident) { respond_error(fd, 400, name + " is resident (always loaded)"); ::close(fd); return; }
+        if (r.path != "/v1/daemon/load" && m >= 0 && D.cfg.models[m].kind != "llm") { respond_error(fd, 400, name + " is not a chat model"); ::close(fd); return; }
         if (m < 0) {
             if (r.path == "/v1/daemon/load") { respond_error(fd, 404, "unknown model: " + name); ::close(fd); return; }
             std::lock_guard<std::mutex> lk(D.mu);
-            m = D.default_model();   // unknown names go to the loaded (or default) model
+            m = D.default_model();   // unknown names go to the loaded (or default) chat model
         }
         if (r.path == "/v1/daemon/load") {
             D.request_switch(m);
@@ -375,6 +844,18 @@ void handle_conn(int fd) {
             if (!D.acquire(j)) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error");
             else { proxy(fd, r); D.release(j); }
         }
+    } else if (r.method == "POST" && (r.path == "/v1/images/generations" || r.path == "/v1/images/edits")) {
+        handle_images(fd, r);
+    } else if (r.method == "POST" && (r.path == "/v1/audio/transcriptions" || r.path == "/v1/audio/translations")) {
+        handle_stt(fd, r);
+    } else if (r.method == "POST" && r.path == "/v1/audio/speech") {
+        handle_tts(fd, r);
+    } else if (r.path == "/v1/audio/voices" || r.path.compare(0, 17, "/v1/audio/voices/") == 0) {
+        handle_voices(fd, r);
+    } else if (r.method == "POST" && r.path == "/v1/videos") {
+        handle_video_create(fd, r);
+    } else if (r.method == "GET" && r.path.compare(0, 11, "/v1/videos/") == 0) {
+        handle_video_get(fd, r);
     } else {
         respond_error(fd, 404, "not found: " + r.method + " " + r.path);
     }
@@ -398,22 +879,36 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         double x = v.kind == JV::Int ? (double) v.i : v.kind == JV::Float ? v.f : -1;
         if (x >= 0) (std::string(k) == "switch_idle" ? c.switch_idle : c.load_timeout) = x;
     }
+    if (j["defaults"].is_obj()) for (const auto& kv : j["defaults"].o) c.defaults[kv.first] = kv.second.str_or("");
+    int next_port = c.worker_port + kGpuPorts;   // resident workers after the GPU worker's ports
     for (const JV& m : j["models"].a) {
         Model M;
         M.name = m["name"].str_or("");
         M.cwd = m["cwd"].str_or("");
+        M.kind = m["kind"].str_or("llm");
+        M.exec = m["exec"].str_or("");
+        M.health = m["health"].str_or(M.health);
+        M.resident = m["resident"].truthy();
         for (const JV& a : m["aliases"].a) M.aliases.push_back(a.str_or(""));
         for (const JV& a : m["args"].a) M.args.push_back(a.kind == JV::Int ? std::to_string(a.i) : a.str_or(""));
+        if (m["formats"].is_arr()) { M.formats.clear(); for (const JV& a : m["formats"].a) M.formats.push_back(a.str_or("")); }
+        if (m["env"].is_obj()) for (const auto& kv : m["env"].o) M.env.push_back({kv.first, kv.second.str_or("")});
+        M.defaults = m["defaults"];
         for (size_t i = 0; i + 1 < M.args.size(); ++i) if (M.args[i] == "--ctx") M.ctx = std::atoi(M.args[i + 1].c_str());
         if (M.name.empty() || M.args.empty()) { err = "model entries need \"name\" and \"args\""; return false; }
+        if (M.kind != "llm" && M.exec.empty()) { err = M.name + ": a " + M.kind + " model needs \"exec\" (its worker program)"; return false; }
+        if (M.kind != "llm" && M.kind != "image" && M.kind != "video" && M.kind != "stt" && M.kind != "tts") { err = M.name + ": unknown kind " + M.kind; return false; }
+        if (M.resident && M.kind == "llm") { err = M.name + ": LLM workers cannot be resident"; return false; }
+        if (M.resident) M.port = next_port++;
         c.models.push_back(M);
     }
     if (c.models.empty()) { err = "no models configured"; return false; }
     // the server path and cache dir are relative to the config file's directory
-    const std::string dir = path.find('/') == std::string::npos ? "." : path.substr(0, path.find_last_of('/'));
+    std::string dir = path.find('/') == std::string::npos ? "." : path.substr(0, path.find_last_of('/'));
+    if (char* rp = ::realpath(dir.c_str(), nullptr)) { dir = rp; std::free(rp); }   // workers chdir before exec: absolute paths
     auto abs = [&](std::string& p) { if (!p.empty() && p[0] != '/') p = dir + "/" + p; };
     abs(c.server); abs(c.cache_dir);
-    for (Model& M : c.models) { if (M.cwd.empty()) M.cwd = dir; else abs(M.cwd); }
+    for (Model& M : c.models) { if (M.cwd.empty()) M.cwd = dir; else abs(M.cwd); abs(M.exec); }
     return true;
 }
 
@@ -459,6 +954,7 @@ int main(int argc, char** argv) {
         _exit(0);
     }).detach();
     std::thread([] { g_d->dispatch_loop(); }).detach();
+    g_d->residents_start();   // CPU workers (speech) run next to the GPU worker from the start
 
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
@@ -498,7 +994,7 @@ int main(int argc, char** argv) {
                 for (const Model& M : D.cfg.models) {
                     std::string al;
                     for (const auto& a : M.aliases) al += " " + a;
-                    logf("  %s%s%s (ctx %d)", M.name.c_str(), al.empty() ? "" : " | aliases:", al.c_str(), M.ctx);
+                    logf("  %s [%s%s]%s%s", M.name.c_str(), M.kind.c_str(), M.resident ? ", resident" : "", al.empty() ? "" : " | aliases:", al.c_str());
                 }
             } else {
                 logf("commands: load MODEL | unload | status | models");
