@@ -770,18 +770,22 @@ void handle_video_create(int fd, const HttpReq& r) {
     v->size = std::to_string(w) + "x" + std::to_string(h);
     v->seconds = f["seconds"].empty() ? (int) dint("seconds", 4) : std::max(1, std::min(20, std::atoi(f["seconds"].c_str())));
     const int fps = (int) dint("fps", 16);
-    const int frames = (v->seconds * fps) / 4 * 4 + 1;   // the Wan VAE takes 4k + 1 frames
+    // frame counts the video VAE takes: offset + k * step (Wan: 1 + 4k, MiniMax-H3: 5 + 17k), rounded up
+    const int fstep = (int) std::max<long long>(1, dint("frame_step", 4)), foff = (int) dint("frame_offset", 1);
+    const int want = v->seconds * fps;
+    const int frames = foff + (std::max(0, want - foff) + fstep - 1) / fstep * fstep;
     JV q = JV::obj();
     q.set("prompt", JV::str(v->prompt));
     q.set("negative_prompt", JV::str(f.count("negative_prompt") ? f["negative_prompt"] : df["negative_prompt"].str_or("")));
     q.set("width", JV::num(w)); q.set("height", JV::num(h));
     q.set("video_frames", JV::num(frames)); q.set("fps", JV::num(fps));
     q.set("seed", JV::num(-1));
+    // sampling: what the model's defaults set; the rest is the worker's own default
     JV sp = JV::obj(), g = JV::obj();
-    sp.set("sample_steps", JV::num(dint("steps", 20)));
-    sp.set("flow_shift", JV::real(dnum("flow_shift", 3.0)));
-    g.set("txt_cfg", JV::real(dnum("cfg", 6.0)));
-    sp.set("guidance", g);
+    if (df["steps"].kind == JV::Int) sp.set("sample_steps", JV::num(df["steps"].i));
+    if (df["flow_shift"].kind != JV::Null) sp.set("flow_shift", JV::real(dnum("flow_shift", 0)));
+    if (df["sample_method"].is_str()) sp.set("sample_method", JV::str(df["sample_method"].s));
+    if (df["cfg"].kind != JV::Null) { g.set("txt_cfg", JV::real(dnum("cfg", 1.0))); sp.set("guidance", g); }
     q.set("sample_params", sp);
     if (!f["input_reference"].empty()) q.set("init_image", JV::str(f["input_reference"]));
     q.set("output_format", JV::str(df["output_format"].str_or("webm")));
@@ -971,7 +975,7 @@ void term_media(const std::string& cmd, const std::string& rest) {
         HttpResp c;
         if (!self_call("GET", "/v1/videos/" + id + "/content", "", "", c) || c.status != 200) { logf("video: download failed: %s", err_text(c).c_str()); return; }
         const std::string ct = c.headers.count("content-type") ? c.headers["content-type"] : "video/webm";
-        const std::string f = out_path("video", ct.find("avi") != std::string::npos ? "avi" : ct.find("webp") != std::string::npos ? "webp" : "webm");
+        const std::string f = out_path("video", (ct.find("avi") != std::string::npos || ct.find("msvideo") != std::string::npos) ? "avi" : ct.find("webp") != std::string::npos ? "webp" : "webm");
         if (save_file(f, c.body.data(), c.body.size())) logf("video: %s (%.0f s)", f.c_str(), now_s() - t0);
     } else if (cmd == "say") {
         TermArgs a = term_args(rest, "tts", {"voice", "format"});

@@ -267,8 +267,8 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
 
 | Endpoint | Models (`models.json`) | Worker | Where |
 | --- | --- | --- | --- |
-| `POST /v1/images/generations`, `/edits` | `z-image-turbo` (default), `qwen-image-2.1-turbo` | stable-diffusion.cpp `sd-server` | GPUs |
-| `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
+| `POST /v1/images/generations`, `/edits` | `minimax-h3-image` (default), `krea-2-turbo`, `z-image-turbo`, `qwen-image-2.1-turbo` | stable-diffusion.cpp `sd-server` | GPUs |
+| `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `minimax-h3` (default: HyperFlow H3 Flash, video + audio), `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
 | `POST /v1/audio/transcriptions` | `qwen3-asr-0.6b` (default), `qwen3-asr-1.7b` | llama.cpp `llama-server` | CPU (resident) / GPUs |
 | `POST /v1/audio/speech`, `/v1/audio/voices` | `pocket-tts` (default, 27 voices), `qwen3-tts` (9 named speakers), `qwen3-tts-clone` (registered voices) | pockettts.cpp / qwentts.cpp `tts-server` | CPU (resident) / GPUs |
 
@@ -291,7 +291,12 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
   the speech worker; `response_format` `text`, `verbose_json`, `srt` and `vtt` are made from its JSON.
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video) returns a
   job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (WebM; MP4 needs FFmpeg).
-* Measured (2x P100, GPUs <= 65 C): Z-Image-Turbo 1024x1024 in 57 s (8 steps), Qwen-Image-2.1-Turbo 70 s;
+* Measured (2x P100): MiniMax-H3-Image (20B, UD-Q4_K_XL, 6 steps, Qwen3-VL-32B Q2 encoder on the second GPU)
+  1024x1024 in 42 s; Krea-2 Turbo (Q8_0) 113 s. MiniMax-H3 HyperFlow H3 Flash (14B Q6_K, 6 steps): 864x480 with a
+  soundtrack, 56 frames (2.3 s) in 366-475 s, as AVI (MJPEG + PCM; WebM would be silent). It needs `--linear-scale` /
+  `--attn-scale` 0.0078125, without which fp16 overflows above ~512x288 (black frames); the undistilled pruned H3
+  overflowed too and takes 20 steps (~19 min a clip), so it is not configured.
+  Z-Image-Turbo 1024x1024 in 57 s (8 steps), Qwen-Image-2.1-Turbo 70 s;
   Wan2.2-TI2V-5B 832x480 2 s (33 frames, 20 steps) in 290 s, 640x352 2 s in 180 s through the API; Pocket TTS ~4x
   real time on the CPU, Qwen3-TTS ~2x on a GPU; Qwen3-ASR-0.6B on the CPU: a 4 s voice note in under 1 s.
 * Workers to build once: `~/lcpp/sd.cpp` (`cmake -B build -DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60`),
@@ -320,7 +325,7 @@ model:
   default: qwen3.8-27b
 image_gen:
   provider: openai
-  openai: { provider: duet, model: z-image-turbo }          # or qwen-image-2.1-turbo (slower, better text)
+  openai: { provider: duet, model: minimax-h3-image }       # or krea-2-turbo / z-image-turbo / qwen-image-2.1-turbo
 tts:
   provider: openai
   openai: { base_url: "http://<duet-host>:8080/v1", api_key: duet, model: pocket-tts, voice: alba }
