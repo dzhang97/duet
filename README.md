@@ -268,7 +268,7 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
 | Endpoint | Models (`models.json`) | Worker | Where |
 | --- | --- | --- | --- |
 | `POST /v1/images/generations`, `/edits` | `minimax-h3-image` (default), `krea-2-turbo`, `z-image-turbo`, `qwen-image-2.1-turbo` | stable-diffusion.cpp `sd-server` | GPUs |
-| `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `minimax-h3` (default: HyperFlow H3 Flash, video + audio), `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
+| `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `ltx-2.5` (default: LTX-2.5 distilled, video + audio), `minimax-h3` (HyperFlow H3 Flash, video + audio), `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
 | `POST /v1/audio/transcriptions` | `qwen3-asr-0.6b` (default), `qwen3-asr-1.7b` | llama.cpp `llama-server` | CPU (resident) / GPUs |
 | `POST /v1/audio/speech`, `/v1/audio/voices` | `pocket-tts` (default, 27 voices), `qwen3-tts` (9 named speakers), `qwen3-tts-clone` (registered voices) | pockettts.cpp / qwentts.cpp `tts-server` | CPU (resident) / GPUs |
 
@@ -292,7 +292,10 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video) returns a
   job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (WebM; MP4 needs FFmpeg).
 * Measured (2x P100): MiniMax-H3-Image (20B, UD-Q4_K_XL, 6 steps, Qwen3-VL-32B Q2 encoder on the second GPU)
-  1024x1024 in 42 s; Krea-2 Turbo (Q8_0) 113 s. MiniMax-H3 HyperFlow H3 Flash (14B Q6_K, 6 steps): 864x480 with a
+  1024x1024 in 42 s; Krea-2 Turbo (Q8_0) 113 s. LTX-2.5 distilled (22B Q4_K_M split over both GPUs, 8 steps with
+  Lightricks' fixed distilled sigmas, Gemma 4 12B encoder at Q8_0): 864x480 with a soundtrack, 49 frames (2 s) in
+  175 s. Its encoder must stay Q8_0: a Q4_K conversion loses the prompt (every clip becomes a generic talking person);
+  the encoder and VAEs come from Lightricks' gated repo (licence accepted on Hugging Face, read token). MiniMax-H3 HyperFlow H3 Flash (14B Q6_K, 6 steps): 864x480 with a
   soundtrack, 56 frames (2.3 s) in 366-475 s, as AVI (MJPEG + PCM; WebM would be silent). It needs `--linear-scale` /
   `--attn-scale` 0.0078125, without which fp16 overflows above ~512x288 (black frames); the undistilled pruned H3
   overflowed too and takes 20 steps (~19 min a clip), so it is not configured.

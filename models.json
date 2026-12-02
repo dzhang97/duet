@@ -7,7 +7,7 @@
   "default": "inkling-2-mini",
   "switch_idle": 20,
   "load_timeout": 900,
-  "defaults": {"image": "minimax-h3-image", "video": "minimax-h3", "stt": "qwen3-asr-0.6b", "tts": "pocket-tts"},
+  "defaults": {"image": "minimax-h3-image", "video": "ltx-2.5", "stt": "qwen3-asr-0.6b", "tts": "pocket-tts"},
   "models": [
     { "name": "inkling-2-mini", "aliases": ["inkling"],
       "args": ["--model", "../models/Inkling-2-Mini/Inkling-2-Mini-SQ-20.strata", "--tokenizer", "../models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf", "--ctx", "131072", "--batch", "2048", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024", "--vision", "../models/Inkling-2-Mini/Inkling-2-Mini-Vision.strata"] },
@@ -25,6 +25,9 @@
       "args": ["--listen-port", "{port}", "--diffusion-model", "z_image_turbo-Q8_0.gguf", "--llm", "Qwen3-4B-Instruct-2507-Q8_0.gguf", "--vae", "ae.safetensors", "--cfg-scale", "1.0", "--steps", "8", "--backend", "te=cuda1,diffusion=cuda0,vae=cuda0", "--output-dir", "{cache}"] },
     { "name": "qwen-image-2.1-turbo", "aliases": ["qwen-image"], "kind": "image", "cwd": "../models/media/qwen-image", "exec": "../sd.cpp/build/bin/sd-server", "health": "/v1/models",
       "args": ["--listen-port", "{port}", "--diffusion-model", "qwen-image-2.1-turbo-Q8_0.gguf", "--llm", "Qwen3VL-8B-Instruct-Q8_0.gguf", "--vae", "qwen_image_2.1_vae_bf16.safetensors", "--cfg-scale", "1.0", "--steps", "8", "--backend", "te=cuda1,diffusion=cuda0,vae=cuda0", "--output-dir", "{cache}"] },
+    { "name": "ltx-2.5", "aliases": ["ltx"], "kind": "video", "cwd": "../models/media/ltx25", "exec": "../sd.cpp/build/bin/sd-server", "health": "/v1/models",
+      "defaults": {"size": "864x480", "seconds": 3, "fps": 24, "frame_step": 8, "frame_offset": 1, "output_format": "avi"},
+      "args": ["--listen-port", "{port}", "--diffusion-model", "ltx-2.5-22b-distilled-transformer-Q4_K_M.gguf", "--llm", "gemma4-12b-with-proj-ltx-2.5-Q8_0.gguf", "--vae", "ltx-2.5-video-vae-conv-bf16.safetensors", "--audio-vae", "ltx-2.5-audio-vae-bf16.safetensors", "--cfg-scale", "1.0", "--sampling-method", "euler", "--steps", "8", "--sigmas", "1.0,0.99375,0.9875,0.98125,0.975,0.909375,0.725,0.421875,0.0", "--backend", "te=cuda1,diffusion=cuda0&cuda1,vae=cuda0", "--output-dir", "{cache}"] },
     { "name": "minimax-h3", "aliases": ["h3", "hyperflow"], "kind": "video", "cwd": "../models/media/minimax-h3", "exec": "../sd.cpp/build/bin/sd-server", "health": "/v1/models",
       "defaults": {"size": "864x480", "seconds": 3, "fps": 24, "frame_step": 17, "frame_offset": 5, "output_format": "avi"},
       "args": ["--listen-port", "{port}", "--diffusion-model", "minimax_h3_fl2va_hyperflow_flash_14b-Q6_K.gguf", "--llm", "qwen3vl_32b_minimax_h3-Q2_K_M.gguf", "--vae", "minimax_h3_video_vae_fp16.safetensors", "--audio-vae", "minimax_h3_audio_vae_fp32.safetensors", "--cfg-scale", "1.0", "--sampling-method", "euler", "--steps", "6", "--sigmas", "hyperflow-h3-flash-6", "--linear-scale", "0.0078125", "--attn-scale", "0.0078125", "--backend", "te=cuda1,diffusion=cuda0,vae=cuda1", "--output-dir", "{cache}"] },
