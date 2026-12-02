@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -867,6 +868,138 @@ void handle_conn(int fd) {
     ::close(fd);
 }
 
+// ---------------------------------------------------------------- terminal media commands
+// image / video / say / transcribe typed in the daemon's terminal: requests to the daemon's own API (so they queue and
+// switch models like any client's), results saved under <cache_dir>/out/
+bool self_call(const std::string& method, const std::string& path, const std::string& ctype, const std::string& body, HttpResp& out) {
+    const Config& c = g_d->cfg;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t) c.port);
+    if (c.host == "0.0.0.0" || inet_pton(AF_INET, c.host.c_str(), &a.sin_addr) != 1) inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (::connect(fd, (sockaddr*) &a, sizeof a) != 0) { ::close(fd); return false; }
+    const bool ok = http_exchange(fd, method, path, ctype, body, out);
+    ::close(fd);
+    return ok;
+}
+std::string out_path(const char* stem, const char* ext) {
+    const std::string dir = g_d->cfg.cache_dir + "/out";
+    ::mkdir(g_d->cfg.cache_dir.c_str(), 0755);
+    ::mkdir(dir.c_str(), 0755);
+    char ts[32];
+    const std::time_t t = std::time(nullptr);
+    std::strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", std::localtime(&t));
+    return dir + "/" + stem + "-" + ts + "-" + rand_hex(4) + "." + ext;
+}
+bool save_file(const std::string& f, const void* d, size_t n) {
+    std::ofstream o(f, std::ios::binary);
+    o.write((const char*) d, (std::streamsize) n);
+    return (bool) o;
+}
+std::string err_text(const HttpResp& r) {
+    try { const JV j = JV::parse(r.body); if (j["error"]["message"].is_str()) return j["error"]["message"].s; if (j["error"].is_str()) return j["error"].s; } catch (...) {}
+    return "HTTP " + std::to_string(r.status) + " " + r.body.substr(0, 200);
+}
+// split "words key=value ...": leading model name of `kind`, key=value options, the rest is the text
+struct TermArgs { std::string model, text; std::map<std::string, std::string> opt; };
+TermArgs term_args(const std::string& rest, const char* kind, const std::vector<std::string>& keys) {
+    TermArgs t;
+    std::istringstream is(rest);
+    std::string w;
+    bool first = true;
+    while (is >> w) {
+        const size_t eq = w.find('=');
+        if (eq != std::string::npos && std::find(keys.begin(), keys.end(), w.substr(0, eq)) != keys.end()) { t.opt[w.substr(0, eq)] = w.substr(eq + 1); continue; }
+        if (first && t.text.empty()) {
+            first = false;
+            const int m = g_d->resolve(w);
+            if (m >= 0 && g_d->cfg.models[m].kind == kind) { t.model = g_d->cfg.models[m].name; continue; }
+        }
+        t.text += (t.text.empty() ? "" : " ") + w;
+    }
+    return t;
+}
+void term_media(const std::string& cmd, const std::string& rest) {
+    const double t0 = now_s();
+    if (cmd == "image") {
+        TermArgs a = term_args(rest, "image", {"size", "n"});
+        if (a.text.empty()) { logf("usage: image [MODEL] [size=WxH] PROMPT"); return; }
+        JV j = JV::obj();
+        j.set("model", JV::str(a.model)); j.set("prompt", JV::str(a.text));
+        j.set("size", JV::str(a.opt.count("size") ? a.opt["size"] : "1024x1024"));
+        j.set("n", JV::num(a.opt.count("n") ? std::atoi(a.opt["n"].c_str()) : 1));
+        logf("image: queued (%s)", a.model.empty() ? "default model" : a.model.c_str());
+        HttpResp r;
+        if (!self_call("POST", "/v1/images/generations", "application/json", j.dump(), r) || r.status != 200) { logf("image: failed: %s", err_text(r).c_str()); return; }
+        try {
+            const JV o = JV::parse(r.body);
+            const std::string ext = o["output_format"].str_or("png");
+            for (const JV& d : o["data"].a) {
+                std::vector<uint8_t> b;
+                base64_decode_into(d["b64_json"].str_or(""), b);
+                const std::string f = out_path("image", ext.c_str());
+                if (save_file(f, b.data(), b.size())) logf("image: %s (%.0f s)", f.c_str(), now_s() - t0);
+            }
+        } catch (const std::exception& e) { logf("image: bad response: %s", e.what()); }
+    } else if (cmd == "video") {
+        TermArgs a = term_args(rest, "video", {"size", "seconds"});
+        if (a.text.empty()) { logf("usage: video [MODEL] [seconds=N] [size=WxH] PROMPT"); return; }
+        JV j = JV::obj();
+        j.set("model", JV::str(a.model)); j.set("prompt", JV::str(a.text));
+        if (a.opt.count("size")) j.set("size", JV::str(a.opt["size"]));
+        if (a.opt.count("seconds")) j.set("seconds", JV::str(a.opt["seconds"]));
+        HttpResp r;
+        if (!self_call("POST", "/v1/videos", "application/json", j.dump(), r) || r.status != 200) { logf("video: failed: %s", err_text(r).c_str()); return; }
+        std::string id;
+        try { const JV o = JV::parse(r.body); id = o["id"].str_or(""); logf("video: %s queued (%s, %s s)", id.c_str(), o["size"].str_or("").c_str(), o["seconds"].str_or("").c_str()); } catch (...) {}
+        if (id.empty()) { logf("video: bad response"); return; }
+        int last = -1;
+        std::string st;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            HttpResp q;
+            if (!self_call("GET", "/v1/videos/" + id, "", "", q) || q.status != 200) { logf("video: %s lost", id.c_str()); return; }
+            JV o;
+            try { o = JV::parse(q.body); } catch (...) { continue; }
+            st = o["status"].str_or("");
+            const int pr = (int) o["progress"].i;
+            if (st == "in_progress" && pr / 25 != last / 25) { logf("video: %s %d%%", id.c_str(), pr); last = pr; }
+            if (st == "failed") { logf("video: %s failed: %s", id.c_str(), o["error"]["message"].str_or("").c_str()); return; }
+            if (st == "completed") break;
+        }
+        HttpResp c;
+        if (!self_call("GET", "/v1/videos/" + id + "/content", "", "", c) || c.status != 200) { logf("video: download failed: %s", err_text(c).c_str()); return; }
+        const std::string ct = c.headers.count("content-type") ? c.headers["content-type"] : "video/webm";
+        const std::string f = out_path("video", ct.find("avi") != std::string::npos ? "avi" : ct.find("webp") != std::string::npos ? "webp" : "webm");
+        if (save_file(f, c.body.data(), c.body.size())) logf("video: %s (%.0f s)", f.c_str(), now_s() - t0);
+    } else if (cmd == "say") {
+        TermArgs a = term_args(rest, "tts", {"voice", "format"});
+        if (a.text.empty()) { logf("usage: say [MODEL] [voice=NAME] [format=mp3|opus|wav] TEXT"); return; }
+        const std::string fmt = a.opt.count("format") ? a.opt["format"] : "mp3";
+        JV j = JV::obj();
+        j.set("model", JV::str(a.model)); j.set("input", JV::str(a.text)); j.set("response_format", JV::str(fmt));
+        if (a.opt.count("voice")) j.set("voice", JV::str(a.opt["voice"]));
+        HttpResp r;
+        if (!self_call("POST", "/v1/audio/speech", "application/json", j.dump(), r) || r.status != 200) { logf("say: failed: %s", err_text(r).c_str()); return; }
+        const std::string f = out_path("speech", fmt == "opus" ? "ogg" : fmt.c_str());
+        if (save_file(f, r.body.data(), r.body.size())) logf("say: %s (%.1f s)", f.c_str(), now_s() - t0);
+    } else if (cmd == "transcribe") {
+        TermArgs a = term_args(rest, "stt", {});
+        if (a.text.empty()) { logf("usage: transcribe [MODEL] FILE"); return; }
+        std::ifstream in(a.text, std::ios::binary);
+        if (!in) { logf("transcribe: cannot read %s", a.text.c_str()); return; }
+        std::stringstream ss; ss << in.rdbuf();
+        std::vector<FormPart> parts;
+        parts.push_back({"model", "", "", a.model});
+        parts.push_back({"file", a.text.substr(a.text.find_last_of('/') + 1), "application/octet-stream", ss.str()});
+        const std::string bnd = "duet" + rand_hex(24);
+        HttpResp r;
+        if (!self_call("POST", "/v1/audio/transcriptions", "multipart/form-data; boundary=" + bnd, build_form(bnd, parts), r) || r.status != 200) { logf("transcribe: failed: %s", err_text(r).c_str()); return; }
+        try { logf("transcribe (%.1f s): %s", now_s() - t0, JV::parse(r.body)["text"].str_or("").c_str()); } catch (...) { logf("transcribe: %s", r.body.c_str()); }
+    }
+}
+
 bool load_config(const std::string& path, Config& c, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot read " + path; return false; }
@@ -1001,8 +1134,17 @@ int main(int argc, char** argv) {
                     for (const auto& a : M.aliases) al += " " + a;
                     logf("  %s [%s%s]%s%s", M.name.c_str(), M.kind.c_str(), M.resident ? ", resident" : "", al.empty() ? "" : " | aliases:", al.c_str());
                 }
+            } else if (cmd == "image" || cmd == "video" || cmd == "say" || cmd == "transcribe") {
+                std::string line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                const size_t sp = line.find(cmd);
+                std::thread(term_media, cmd, line.substr(sp + cmd.size())).detach();
             } else {
                 logf("commands: load MODEL | unload | status | models");
+                logf("  image [MODEL] [size=WxH] PROMPT          -> cache/out/image-*.png");
+                logf("  video [MODEL] [seconds=N] [size=WxH] PROMPT -> cache/out/video-*.webm");
+                logf("  say [MODEL] [voice=NAME] [format=mp3|opus|wav] TEXT -> cache/out/speech-*");
+                logf("  transcribe [MODEL] FILE                  (wav, mp3, flac, ogg opus)");
             }
         }
     }).detach();

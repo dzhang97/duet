@@ -277,6 +277,15 @@ The daemon also serves OpenAI's media endpoints, each backed by a worker of its 
   (the loaded model's queue first, `switch_idle`, `load MODEL` in the terminal): the LLM worker stops (saving its
   cache) and the media worker gets both GPUs. Resident models (`"resident": true`, the CPU speech models) run all the
   time next to whatever holds the GPUs, so voice turns never swap models.
+* Testing from the daemon's terminal (each runs in the background, through the same queue as API clients; files
+  land in `cache/out/`, the path is printed):
+
+  ```
+  image [MODEL] [size=WxH] PROMPT                        e.g.  image qwen-image size=1536x1024 a poster that says DUET
+  video [MODEL] [seconds=N] [size=WxH] PROMPT            e.g.  video seconds=2 waves on a beach at dusk
+  say [MODEL] [voice=NAME] [format=mp3|opus|wav] TEXT    e.g.  say qwen3-tts voice=ryan Hello there
+  transcribe [MODEL] FILE                                e.g.  transcribe /path/voice.ogg
+  ```
 * Audio formats: speech comes back as `mp3` (shine encoder) or `opus` (Ogg, libopus), encoded by the daemon from the
   worker's WAV; `wav` / `pcm` (streamed) pass through. Uploads in Ogg Opus (voice notes) are decoded to 16 kHz WAV for
   the speech worker; `response_format` `text`, `verbose_json`, `srt` and `vtt` are made from its JSON.
