@@ -312,10 +312,10 @@ static __global__ void k_add_m(const float* __restrict__ a, const float* __restr
 // ---------------------------------------------------------------- indexer over a chunk
 // q heads (normed, rotated) per token: grid M, 512 threads. IQ [M][nh][128] -> QN
 static __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, const float* __restrict__ qnw, float* __restrict__ qn, int nh, int pos0,
-                                                const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps) {
+                                                const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps, const int* pos_dev = nullptr) {
     __shared__ float qb[4][128], red[4][4];
     const int m = blockIdx.x, t = threadIdx.x, h = t >> 7, d = t & 127, w = d >> 5, lane = t & 31;
-    const int pr = pos0 + m + (rdelta ? *rdelta : 0);
+    const int pr = pos0 + (pos_dev ? *pos_dev : 0) + m + (rdelta ? *rdelta : 0);
     const float v = h < nh ? iq[((size_t) m * nh + h) * 128 + d] : 0.f;
     float ss = warp_sum(v * v);
     if (lane == 0) red[h][w] = ss;
@@ -329,10 +329,12 @@ static __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict_
 // pos0 come from the ring (raw keys of the previous incomplete block, slot p % 4), the others from IK [M][128].
 static __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik, const float* __restrict__ ring, const float* __restrict__ knw,
                                                    __half* __restrict__ pooled, int pos0, int M, const int* __restrict__ rdelta, int n_rot,
-                                                   float theta_scale, float eps) {
+                                                   float theta_scale, float eps, const int* pos_dev = nullptr) {
     __shared__ float kb[128], red[4];
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    if (pos_dev) pos0 += *pos_dev;
     const int b = (pos0 >> 2) + blockIdx.x;   // pools with 4 b + 3 >= pos0
+    if (4 * b + 3 >= pos0 + M) return;        // (a grid sized for the largest count)
     float m = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -350,7 +352,8 @@ static __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restri
     pooled[(size_t) b * 128 + t] = __float2half(rope_dim(kb, t, n_rot, theta_scale, pr));
 }
 // ring <- raw keys of the chunk's trailing incomplete block (one block, 128 threads)
-static __global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M) {
+static __global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M, const int* pos_dev = nullptr) {
+    if (pos_dev) pos0 += *pos_dev;
     const int end = pos0 + M, t = threadIdx.x;
     for (int p = (end >> 2) << 2; p < end; ++p) if (p >= pos0) ring[(p & 3) * 128 + t] = ik[(size_t) (p - pos0) * 128 + t];
 }

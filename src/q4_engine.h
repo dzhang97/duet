@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duet {
@@ -41,6 +42,7 @@ struct Q4Opts {
     int max_batch = 2048;     // prefill chunk (tokens)
     int max_checkpoints = 4;
     size_t park_bytes = 0;    // pinned host memory for parked sequences (0: none)
+    std::string mtp_path;     // MTP GGUF (blk.<n_layer>, e.g. mtp-Qwen4-35B-A3B-Q8_0.gguf); empty: no speculative decoding
     bool graphs = true;
     bool verbose = true;
 };
@@ -77,6 +79,14 @@ public:
     size_t park_record_bytes(int pos) const;
     bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err);
     bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err);
+    // ---- speculative decoding with the MTP layer (as QwEngine): drafts from the MTP block, verify through the model
+    bool has_mtp() const;
+    bool prepare_speculative(std::string& err);   // capture the draft / verify graphs (warm-up)
+    int max_verify() const;
+    bool verify(const int32_t* tokens, int m, int pos, float* logits, int32_t* argmax, std::string& err);
+    bool commit(int n, std::string& err);
+    bool spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err);
+    bool draft_topk(int32_t tok, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err);
 
 private:
     struct Impl;

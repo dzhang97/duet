@@ -1525,6 +1525,7 @@ int main(int argc, char** argv) {
     double disk_gb = 100;
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
+    std::string mtp_path;   // Qwen4: the MTP GGUF (default: the one mtp-*.gguf next to the model)
     Service* svc = new Service();
     bool user_temp = false, user_topp = false, user_topk = false, user_minp = false;
     for (int i = 1; i < argc; ++i) {
@@ -1535,6 +1536,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache-dir") cache_dir = next();
         else if (a == "--park-disk-gb") disk_gb = std::atof(next().c_str());
         else if (a == "--vision") vision_path = next();
+        else if (a == "--mtp") mtp_path = next();
         else if (a == "--vision-max-tokens") vision_max = std::atoi(next().c_str());
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
@@ -1594,6 +1596,21 @@ int main(int argc, char** argv) {
             svc->engp.reset(q4);
             Q4Opts o;
             o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+            if (spec && mtp_path.empty()) {   // the MTP file ships separately (mtp-<name>.gguf): take the one in the model's folder
+                const size_t sl = pack.find_last_of('/');
+                const std::string dir = sl == std::string::npos ? "." : pack.substr(0, sl);
+                std::vector<std::string> found;
+                if (DIR* dd = opendir(dir.c_str())) {
+                    while (dirent* de = readdir(dd)) {
+                        const std::string f = de->d_name;
+                        if (f.size() > 9 && f.compare(0, 4, "mtp-") == 0 && f.compare(f.size() - 5, 5, ".gguf") == 0) found.push_back(dir + "/" + f);
+                    }
+                    closedir(dd);
+                }
+                if (found.size() == 1) mtp_path = found[0];
+                else if (found.size() > 1) std::fprintf(stderr, "[duet-server] several mtp-*.gguf next to the model: pass --mtp FILE\n");
+            }
+            if (spec) o.mtp_path = mtp_path;
             if (!q4->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
             svc->fmt = make_qwen4_format();
         } else {

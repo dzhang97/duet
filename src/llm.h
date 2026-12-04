@@ -163,6 +163,19 @@ public:
     size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
     bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
     bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
+    bool has_drafter() const override { return e.has_mtp(); }
+    bool can_verify() const override { return e.has_mtp(); }
+    int max_verify() const override { return e.max_verify(); }
+    bool prepare_speculative(std::string& err) override { return e.prepare_speculative(err); }
+    bool verify(const int32_t* t, int m, int pos, float* l, int32_t* am, std::string& err) override { return e.verify(t, m, pos, l, am, err); }
+    bool commit(int n, std::string& err) override { return e.commit(n, err); }
+    bool spec_round(int32_t a, int pos, int nd, int32_t* d, int32_t* am, float* l, std::string& err) override {
+        return e.spec_round(a, pos, nd, d, am, l, err);
+    }
+    bool can_draft_topk() const override { return e.has_mtp(); }
+    bool draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) override {
+        return e.draft_topk(t, pos, i, k, out, err);
+    }
 };
 
 }  // namespace duet

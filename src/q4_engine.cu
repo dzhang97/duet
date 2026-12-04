@@ -162,6 +162,14 @@ struct Q4Engine::Impl {
         float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
         float* SPL = nullptr;   // split-K partials
         float* stbuf = nullptr; std::vector<float*> ck; int32_t* tail_dev = nullptr;
+        // MTP
+        Layer ML; Mixer mhh; WMat meh_e, meh_h; float *men = nullptr, *mhn = nullptr;
+        float* hlast4 = nullptr;                        // target residual (all streams) after the last committed token (in stbuf)
+        float* mh_in = nullptr; int32_t* mtok = nullptr; // draft step input: h (streams) and token
+        float* st0 = nullptr;                           // recurrent state before a draft / verify round
+        float *RQKV = nullptr, *RCONV = nullptr, *RQN = nullptr, *RKN = nullptr, *RDB = nullptr, *RIK = nullptr;   // verify rows per layer
+        float* VL = nullptr; float* vam_val = nullptr; int* vam_idx = nullptr;
+        float* tkv = nullptr; int* tki = nullptr;
         cudaStream_t cst = nullptr; cudaEvent_t ev_comp = nullptr, ev_copy = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
@@ -171,6 +179,16 @@ struct Q4Engine::Impl {
     static constexpr int GBM = 32;   // grouped expert GEMM: rows per tile
     int ar_k = 0;                    // prefill all-reduce counter (receive buffer parity)
     int32_t last_am = -1;
+    // speculative decoding
+    bool mtp = false;
+    static constexpr int VMAX = 8;     // verify: anchor + up to 7 drafts
+    int n_attn_all() const { return c.n_attn + (mtp ? 1 : 0); }
+    bool snap_valid = false;           // st0 holds the state before the current draft / verify round
+    bool vmode = false;                // the forward running is a verify (keeps per-layer rows for the commit replay)
+    int v_pos = -1, v_M = 0;
+    cudaGraphExec_t mexec[2][NG] = {{nullptr, nullptr}, {nullptr, nullptr}};   // draft step graphs: argmax, top-k candidates
+    float* h_tk = nullptr;
+    int tk_nch() const { return (V_l + qk::TKQ_CH - 1) / qk::TKQ_CH; }
     cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
     bool graph_ready = false;
     int ar_idx = 0;
@@ -181,7 +199,8 @@ struct Q4Engine::Impl {
     size_t st_elems() const {
         size_t n = (size_t) c.n_rec * 3 * C_l + (size_t) c.n_rec * nvh_l * c.dk * c.dk;
         if (c.ple_layer >= 0) n += (size_t) (c.ple_kernel - 1) * c.ple_ngram * c.hc * c.D;
-        if (c.idx_nh > 0) n += (size_t) c.n_attn * 4 * 128;
+        n += (size_t) c.hc * c.D;   // hlast4
+        if (c.idx_nh > 0) n += (size_t) n_attn_all() * 4 * 128;
         return n;
     }
     // checkpoints: recurrent state copies + the two tokens before the position (n-gram hash); parked records in a pinned pool
@@ -230,8 +249,10 @@ struct Q4Engine::Impl {
     }
 
     // ---------------------------------------------------------------- loading
+    Gguf gm;                 // the MTP file (separate GGUF: blk.<n_layer>.*)
+    Gguf* cur = &gg;         // the file the loading helpers read
     const GgufTensor& T(const std::string& name) {
-        const GgufTensor* t = gg.tensor(name);
+        const GgufTensor* t = cur->tensor(name);
         if (!t) throw std::runtime_error("missing tensor " + name);
         return *t;
     }
@@ -239,9 +260,9 @@ struct Q4Engine::Impl {
     std::vector<uint8_t> read_all(const GgufTensor& t) {
         std::vector<uint8_t> b(t.nbytes);
         std::string err;
-        if (!gg.read(t, 0, t.nbytes, b.data(), err)) throw std::runtime_error(err);
+        if (!cur->read(t, 0, t.nbytes, b.data(), err)) throw std::runtime_error(err);
         // the weights live in VRAM: drop them from the page cache so it keeps the n-gram table rows instead
-        if (map_fd >= 0) posix_fadvise(map_fd, (off_t) t.offset, (off_t) t.nbytes, POSIX_FADV_DONTNEED);
+        if (map_fd >= 0 && cur == &gg) posix_fadvise(map_fd, (off_t) t.offset, (off_t) t.nbytes, POSIX_FADV_DONTNEED);
         return b;
     }
     std::vector<float> read_f32(const GgufTensor& t) {
@@ -414,8 +435,66 @@ struct Q4Engine::Impl {
             const std::vector<Run> all_d = {{0, c.D}};
             int ia = 0, ir = 0;
             for (int l = 0; l < c.n_layer; ++l) {
+                Layer* Ls[NG] = {&sh[0].L[l], &sh[1].L[l]};
+                load_layer(l, Ls, c.recurrent[l], ia, ir);
+                if (c.recurrent[l]) ++ir; else ++ia;
+                if (o.verbose) std::fprintf(stderr, "\r[q4] layer %d/%d (%.1f s)   ", l + 1, c.n_layer, now_s() - t0);
+            }
+            if (o.verbose) std::fprintf(stderr, "\n");
+            {
+                const GgufTensor& ow = T("output.weight");
+                const std::vector<uint8_t> raw = read_all(ow);
+                for (int g = 0; g < NG; ++g) {
+                    Shard& s = sh[g];
+                    QCK(cudaSetDevice(s.dev));
+                    s.head = load_mat(s, ow, {{(int64_t) g * V_l, V_l}}, all_d, &raw);
+                    s.mh = load_mixer(s, "output_hc", false);
+                }
+            }
+            // MTP block (blk.<n_layer> of the separate MTP file): an attention + MoE layer with its own hyper-connection
+            // mixers, eh_proj [e ; h] -> D per stream (column halves kept apart: e part, h part), and a head mixer
+            if (!o.mtp_path.empty()) {
+                if (!gm.open(o.mtp_path, err)) return false;
+                if (gm.get_str("general.architecture") != c.arch || gm.get_int(A + "nextn_predict_layers", 0) < 1 ||
+                    gm.get_int(A + "block_count", 0) != c.n_layer + 1 || !gm.tensor(bn(c.n_layer, "nextn.eh_proj.weight"))) {
+                    err = "the MTP file does not belong to this model: " + o.mtp_path; return false;
+                }
+                cur = &gm;
+                const int l = c.n_layer;
+                Layer* Ls[NG] = {&sh[0].ML, &sh[1].ML};
+                load_layer(l, Ls, false, c.n_attn, -1);
+                const std::vector<float> en = read_f32(T(bn(l, "nextn.enorm.weight"))), hn = read_f32(T(bn(l, "nextn.hnorm.weight")));
+                const GgufTensor& te = T(bn(l, "nextn.eh_proj.weight"));
+                const std::vector<uint8_t> re = read_all(te);
+                for (int g = 0; g < NG; ++g) {
+                    Shard& s = sh[g];
+                    QCK(cudaSetDevice(s.dev));
+                    s.meh_e = load_mat(s, te, all_d, {{0, c.D}}, &re);
+                    s.meh_h = load_mat(s, te, all_d, {{c.D, c.D}}, &re);
+                    s.men = f32_dev(s, en); s.mhn = f32_dev(s, hn);
+                    s.mhh = load_mixer(s, bn(l, "nextn.hc_head"), false);
+                }
+                cur = &gg;
+                mtp = true;
+                if (o.verbose) std::fprintf(stderr, "[q4] MTP layer from %s\n", o.mtp_path.c_str());
+            }
+            alloc_state();
+            if (o.verbose) {
+                for (int g = 0; g < NG; ++g) {
+                    size_t fr, tot; QCK(cudaSetDevice(g)); QCK(cudaMemGetInfo(&fr, &tot));
+                    std::fprintf(stderr, "[q4] GPU%d: %.2f GiB allocated, %.2f GiB free\n", g, sh[g].bytes / 1073741824.0, fr / 1073741824.0);
+                }
+                std::fprintf(stderr, "[q4] loaded in %.1f s\n", now_s() - t0);
+            }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+        return true;
+    }
+
+    // one block (layer l of the current file) into Ls[g]: attention (attn slot ia) or Gated DeltaNet (state slot ir), MoE
+    void load_layer(int l, Layer* const* Ls, bool recurrent, int ia, int ir) {
+                const std::vector<Run> all_d = {{0, c.D}};
                 std::vector<float> qn, kn, convw, dt, Aw, sn;
-                if (!c.recurrent[l]) { qn = read_f32(T(bn(l, "attn_q_norm.weight"))); kn = read_f32(T(bn(l, "attn_k_norm.weight"))); }
+                if (!recurrent) { qn = read_f32(T(bn(l, "attn_q_norm.weight"))); kn = read_f32(T(bn(l, "attn_k_norm.weight"))); }
                 else {
                     convw = read_f32(T(bn(l, "ssm_conv1d.weight")));
                     dt = read_f32(T(bn(l, "ssm_dt.bias")));
@@ -436,10 +515,10 @@ struct Q4Engine::Impl {
                 for (int g = 0; g < NG; ++g) {
                     Shard& s = sh[g];
                     QCK(cudaSetDevice(s.dev));
-                    Layer& L = s.L[l];
+                    Layer& L = *Ls[g];
                     L.ma = load_mixer(s, bn(l, "hc_attn"), true);
                     L.mf = load_mixer(s, bn(l, "hc_ffn"), true);
-                    if (!c.recurrent[l]) {
+                    if (!recurrent) {
                         L.attn_idx = ia;
                         L.q_norm = f32_dev(s, qn); L.k_norm = f32_dev(s, kn);
                         L.in[0] = load_mat(s, T(bn(l, "attn_q.weight")), {{(int64_t) g * nqh_l * 2 * c.hd, (int64_t) nqh_l * 2 * c.hd}}, all_d);
@@ -516,30 +595,6 @@ struct Q4Engine::Impl {
                         s.ple_cw = f32_dev(s, read_f32(T(bn(l, "ple_conv1d.weight"))));   // [C][KW]
                     }
                 }
-                if (c.recurrent[l]) ++ir; else ++ia;
-                if (o.verbose) std::fprintf(stderr, "\r[q4] layer %d/%d (%.1f s)   ", l + 1, c.n_layer, now_s() - t0);
-            }
-            if (o.verbose) std::fprintf(stderr, "\n");
-            {
-                const GgufTensor& ow = T("output.weight");
-                const std::vector<uint8_t> raw = read_all(ow);
-                for (int g = 0; g < NG; ++g) {
-                    Shard& s = sh[g];
-                    QCK(cudaSetDevice(s.dev));
-                    s.head = load_mat(s, ow, {{(int64_t) g * V_l, V_l}}, all_d, &raw);
-                    s.mh = load_mixer(s, "output_hc", false);
-                }
-            }
-            alloc_state();
-            if (o.verbose) {
-                for (int g = 0; g < NG; ++g) {
-                    size_t fr, tot; QCK(cudaSetDevice(g)); QCK(cudaMemGetInfo(&fr, &tot));
-                    std::fprintf(stderr, "[q4] GPU%d: %.2f GiB allocated, %.2f GiB free\n", g, sh[g].bytes / 1073741824.0, fr / 1073741824.0);
-                }
-                std::fprintf(stderr, "[q4] loaded in %.1f s\n", now_s() - t0);
-            }
-        } catch (const std::exception& e) { err = e.what(); return false; }
-        return true;
     }
 
     void alloc_state() {
@@ -549,17 +604,18 @@ struct Q4Engine::Impl {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
             const size_t ctx = (size_t) o.max_ctx;
-            s.kc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
-            s.vc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
-            s.ksc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
-            s.vsc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
+            s.kc = dalloc<uint8_t>((size_t) n_attn_all() * nkv_l * ctx * c.hd, s.bytes);
+            s.vc = dalloc<uint8_t>((size_t) n_attn_all() * nkv_l * ctx * c.hd, s.bytes);
+            s.ksc = dalloc<__half>((size_t) n_attn_all() * nkv_l * ctx * c.hd / 32, s.bytes);
+            s.vsc = dalloc<__half>((size_t) n_attn_all() * nkv_l * ctx * c.hd / 32, s.bytes);
             // recurrent state in one buffer (a checkpoint is one copy): GDN conv history | GDN state | n-gram conv history |
             // indexer ring (raw keys of the incomplete block)
             s.stbuf = dalloc<float>(st_elems(), s.bytes);
             s.conv_hist = s.stbuf;
             s.ssm = s.conv_hist + (size_t) c.n_rec * 3 * C_l;
             if (c.ple_layer >= 0) s.ple_hist = s.ssm + (size_t) c.n_rec * nvh_l * c.dk * c.dk;
-            if (c.idx_nh > 0) s.ring = s.stbuf + st_elems() - (size_t) c.n_attn * 4 * 128;
+            s.hlast4 = s.ssm + (size_t) c.n_rec * nvh_l * c.dk * c.dk + (c.ple_layer >= 0 ? (size_t) (c.ple_kernel - 1) * c.ple_ngram * HD : 0);
+            if (c.idx_nh > 0) s.ring = s.hlast4 + HD;
             for (int i = 0; i < o.max_checkpoints; ++i) s.ck.push_back(dalloc<float>(st_elems(), s.bytes));
             s.tail_dev = dalloc<int32_t>(2, s.bytes);
             s.R = dalloc<float>(HD, s.bytes); s.xn = dalloc<float>(HD, s.bytes); s.gate = dalloc<float>(HD, s.bytes);
@@ -583,9 +639,18 @@ struct Q4Engine::Impl {
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
             if (c.idx_nh > 0) {
                 s.iqv = dalloc<float>(c.idx_nh * 128, s.bytes); s.ikv = dalloc<float>(128, s.bytes); s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
-                s.pooled = dalloc<__half>((size_t) c.n_attn * (ctx / 4) * 128, s.bytes);
+                s.pooled = dalloc<__half>((size_t) n_attn_all() * (ctx / 4) * 128, s.bytes);
                 s.score = dalloc<float>(ctx / 4 + 1, s.bytes);
                 s.keys = dalloc<int>((size_t) std::max<size_t>(c.idx_topk + 4, ctx), s.bytes); s.nkeys = dalloc<int>(1, s.bytes);
+            }
+            if (mtp) {
+                s.mh_in = dalloc<float>(HD, s.bytes); s.mtok = dalloc<int32_t>(VMAX, s.bytes); s.st0 = dalloc<float>(st_elems(), s.bytes);
+                s.RQKV = dalloc<float>((size_t) c.n_rec * VMAX * C_l, s.bytes); s.RCONV = dalloc<float>((size_t) c.n_rec * VMAX * C_l, s.bytes);
+                s.RQN = dalloc<float>((size_t) c.n_rec * VMAX * nkh_l * c.dk, s.bytes); s.RKN = dalloc<float>((size_t) c.n_rec * VMAX * nkh_l * c.dk, s.bytes);
+                s.RDB = dalloc<float>((size_t) c.n_rec * VMAX * nvh_l * 2, s.bytes);
+                if (c.idx_nh > 0) s.RIK = dalloc<float>((size_t) c.n_attn * VMAX * 128, s.bytes);
+                s.VL = dalloc<float>((size_t) VMAX * V_l, s.bytes); s.vam_val = dalloc<float>(VMAX, s.bytes); s.vam_idx = dalloc<int>(VMAX, s.bytes);
+                s.tkv = dalloc<float>((size_t) tk_nch() * qk::TKQ_K, s.bytes); s.tki = dalloc<int>((size_t) tk_nch() * qk::TKQ_K, s.bytes);
             }
             if (c.ple_layer >= 0) {
                 s.ple_emb = dalloc<float>(D, s.bytes);
@@ -636,6 +701,7 @@ struct Q4Engine::Impl {
         if (o.park_bytes) { QCK(cudaHostAlloc((void**) &park_mem, o.park_bytes, cudaHostAllocPortable)); park_cap = o.park_bytes; }
         QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
         QCK(cudaMallocHost(&h_am, 16));
+        if (mtp) QCK(cudaMallocHost(&h_tk, (size_t) NG * tk_nch() * qk::TKQ_K * 8));
         QCK(cudaMallocHost(&h_ple, (size_t) c.D * 4));
         toks.assign(o.max_ctx, kNoTok);
     }
@@ -671,7 +737,11 @@ struct Q4Engine::Impl {
     // hyper-connection pre-mix: s.xn (normed streams), s.li (lo | inject), s.mixed
     void hc_pre(Shard& s, const Mixer& m) {
         const int NS = c.hc, D = c.D;
-        q4k::k_hc_norm<<<1, 1024, 0, s.st>>>(s.R, m.norm, s.xn, D, NS, c.eps);
+        q4k::k_hc_norm<<<dim3(1, c.hc), 256, 0, s.st>>>(s.R, m.norm, s.xn, D, NS, c.eps);
+        hc_pre_rest(s, m);
+    }
+    void hc_pre_rest(Shard& s, const Mixer& m) {
+        const int NS = c.hc, D = c.D;
         mv(s, m.down, s.xn, s.li);
         const int per = c.hc_lr + (m.inject ? NS : 0);
         q4k::k_hc_lo<<<(per + 255) / 256, 256, 0, s.st>>>(s.li, c.hc_lr, per, NS, 1, m.inject);
@@ -683,7 +753,7 @@ struct Q4Engine::Impl {
         q4k::k_hc_combine<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.R, s.out, s.li, c.hc_lr, c.hc_lr + NS, D, NS, 1);
     }
     void mixer_layer(Shard& s, Layer& L, float theta_scale) {
-        if (!c.recurrent[(size_t) (&L - s.L.data())]) {
+        if (L.attn_idx >= 0) {
             mv(s, L.in[0], s.mixed, s.qg); mv(s, L.in[1], s.mixed, s.kk); mv(s, L.in[2], s.mixed, s.vv);
             if (&s == &sh[0]) { dbg_v("Qcur_full", s.qg, 512); dbg_v("Kcur", s.kk, 256); dbg_v("Vcur", s.vv, 256); }
             const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
@@ -728,7 +798,7 @@ struct Q4Engine::Impl {
         const int D = c.D, k = c.n_used, nslot = k + 1;
         mv(s, L.router, s.mixed, s.rlog);
         mv(s, L.shgate, s.mixed, s.sgl);
-        q4k::k_route<<<1, 256, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, s.sgl, s.sg);
+        q4k::k_route_w<<<1, 32, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, s.sgl, s.sg);
         if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) {
             // shared expert in its own launches
             q4k::GV a{};
@@ -805,8 +875,427 @@ struct Q4Engine::Impl {
             if (g == 0) dbg("result_norm", s.mixed, D);
             mv(s, s.head, s.mixed, s.logits);
             qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+            if (mtp) mtp_catch_dec(s);
         }
     }
+    bool gvm_off = std::getenv("Q4_NO_GVM") != nullptr;
+    template <int F, int MM> void gvm_rpw(Shard& s, const q4k::GVM& g) {
+        const int z = g.ksplit > 1 ? g.ksplit : 1;
+        constexpr int KC = MM <= 2 ? 4096 : MM <= 4 ? 2048 : 1024;
+        const bool one = z == 1 && g.K <= KC;   // one stage: blocks walk rows, a grid that fills the GPU
+        auto nb = [&](int per) { const int b = (g.rows + per - 1) / per; return one ? std::min(b, 168) : b; };
+        if (g.rows >= 16384) q4k::k_gvm<F, MM, 4><<<dim3(nb(32), z), 256, 0, s.st>>>(g);
+        else if (g.rows >= 1024) q4k::k_gvm<F, MM, 2><<<dim3(nb(16), z), 256, 0, s.st>>>(g);
+        else q4k::k_gvm<F, MM, 1><<<dim3(nb(8), z), 256, 0, s.st>>>(g);
+    }
+    template <int F> void gvm_launch(Shard& s, const q4k::GVM& g, int MM) {
+        if (MM == 2) gvm_rpw<F, 2>(s, g); else if (MM == 4) gvm_rpw<F, 4>(s, g); else gvm_rpw<F, 8>(s, g);
+    }
+    // ---------------------------------------------------------------- MTP
+    // y rows (ldy) = W rows [r0, r0 + N) . x rows (ldx), M rows: GEMV kernel for a few rows, tiled GEMM otherwise
+    void mm(Shard& s, const WMat& W, const float* X, int ldx, float* Y, int ldy, int M, int r0 = 0, int N = -1) {
+        if (N < 0) N = W.rows - r0;
+        if (M > 8) { gemm(s, W, X, ldx, Y, ldy, M, r0, N); return; }
+        if (M > 1 && !gvm_off) {
+            q4k::GVM g{W.p + (size_t) r0 * W.rb, W.rb, N, W.K, X, ldx, Y, ldy, M, 1, 0};
+            // few rows over a long K: split K across blocks (partials summed after)
+            int ks = 1;
+            while (ks < 8 && (N + 7) / 8 * ks < 224 && W.K % (ks * 2 * 256) == 0 && (size_t) ks * 2 * M * ldy <= split_cap) ks *= 2;
+            if (ks > 1) { g.ksplit = ks; g.zstride = (size_t) M * ldy; g.y = s.SPL; }
+            const int MMv = M <= 2 ? 2 : M <= 4 ? 4 : 8;
+            switch (W.fmt) {
+                case q4k::WF_Q4K: gvm_launch<q4k::WF_Q4K>(s, g, MMv); break;
+                case q4k::WF_Q5K: gvm_launch<q4k::WF_Q5K>(s, g, MMv); break;
+                case q4k::WF_Q6K: gvm_launch<q4k::WF_Q6K>(s, g, MMv); break;
+                case q4k::WF_Q8_0: gvm_launch<q4k::WF_Q8_0>(s, g, MMv); break;
+                case q4k::WF_BF16: gvm_launch<q4k::WF_BF16>(s, g, MMv); break;
+                default: gvm_launch<q4k::WF_F32>(s, g, MMv); break;
+            }
+            if (ks > 1) q4k::k_sum_splits<<<(M * N + 255) / 256, 256, 0, s.st>>>(s.SPL, Y, M, N, ldy, ks, g.zstride);
+            return;
+        }
+        q4k::GV a{};
+        a.Wx = W.p + (size_t) r0 * W.rb; a.nsel = 0; a.nslot = 1;
+        a.rows = N; a.rows_a = N; a.K = W.K; a.x = X; a.xs_m = ldx; a.y = Y; a.ys_m = ldy; a.M = M; a.fmt_ = W.fmt;
+        gv(s, a);
+    }
+    // MTP KV of the decoded token: pair (h_{pos-1} = hlast4, token x0) at *pos; then hlast4 = R (inside the decode graph)
+    void mtp_catch_dec(Shard& s) {
+        const int NS = c.hc, D = c.D;
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        q4k::k_mtp_hn<<<dim3(1, NS), 256, 0, s.st>>>(s.hlast4, nullptr, s.mhn, s.XN4, D, NS, c.eps);
+        q4k::k_rows_rms<<<1, 256, 0, s.st>>>(s.x0, s.men, s.MIX, D, c.eps);
+        QCK(cudaMemcpyAsync(s.hlast4, s.R, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
+        mm(s, s.meh_e, s.MIX, D, s.P, D, 1);
+        mm(s, s.meh_h, s.XN4, D, s.G4, D, NS);
+        q4k::k_mtp_res<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.P, s.G4, s.R4, D, NS, 1);
+        q4k::k_hc_norm<<<dim3(1, c.hc), 256, 0, s.st>>>(s.R4, s.ML.ma.norm, s.xn, D, NS, c.eps);
+        hc_pre_rest(s, s.ML.ma);
+        Layer& L = s.ML;
+        mv(s, L.in[1], s.mixed, s.kk); mv(s, L.in[2], s.mixed, s.vv);
+        const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+        qk::AttPrepArgs pa{nullptr, s.kk, s.vv, nullptr, L.k_norm, nullptr, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pos,
+                           0, nkv_l, c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
+        pa.rdelta = s.rdelta;
+        qk::k_att_prep<<<nkv_l, 256, 0, s.st>>>(pa);
+        if (c.idx_nh > 0) {
+            mv(s, L.ik, s.mixed, s.ikv);
+            q4k::IdxPrepArgs ia{nullptr, s.ikv, nullptr, L.ikn, nullptr, s.ring + (size_t) L.attn_idx * 4 * 128,
+                                s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.rdelta, 0, c.n_rot, theta_scale, c.eps};
+            q4k::k_idx_prep<<<1, 512, 0, s.st>>>(ia);
+        }
+    }
+    // MTP KV of n rows at pos0 + m: pairs (h_{q-1}, x_q), h from hlast4 then the forward's residual rows R4, x_q embeddings
+    // in X; hlast4 = R4 row n - 1 (R4 is overwritten)
+    void mtp_catch_m(Shard& s, int n, int pos0) {
+        const int NS = c.hc, D = c.D;
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        q4k::k_mtp_hn<<<dim3(n, NS), 256, 0, s.st>>>(s.hlast4, s.R4, s.mhn, s.XN4, D, NS, c.eps);
+        QCK(cudaMemcpyAsync(s.hlast4, s.R4 + (size_t) (n - 1) * NS * D, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
+        q4k::k_rows_rms<<<n, 256, 0, s.st>>>(s.X, s.men, s.MIX, D, c.eps);
+        mm(s, s.meh_e, s.MIX, D, s.P, D, n);
+        mm(s, s.meh_h, s.XN4, D, s.G4, D, n * NS);
+        q4k::k_mtp_res<<<(n * NS * D + 255) / 256, 256, 0, s.st>>>(s.P, s.G4, s.R4, D, NS, n);
+        hc_pre_m(s, s.ML.ma, n);
+        Layer& L = s.ML;
+        mm(s, L.in[1], s.MIX, D, s.KK, nkv_l * c.hd, n);
+        mm(s, L.in[2], s.MIX, D, s.VV, nkv_l * c.hd, n);
+        const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+        qk::AttPrepMArgs pa{nullptr, s.KK, s.VV, nullptr, L.k_norm, nullptr, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0, 0, nkv_l,
+                            c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
+        pa.rdelta = s.rdelta;
+        qk::k_att_prep_m<<<dim3(n, nkv_l), 256, 0, s.st>>>(pa);
+        if (c.idx_nh > 0) {
+            mm(s, L.ik, s.MIX, D, s.IK, 128, n);
+            const int npool = (pos0 + n) / 4 - pos0 / 4;
+            float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
+            if (npool > 0)
+                q4k::k_idx_pool_m<<<npool, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, pos0, n, s.rdelta,
+                                                           c.n_rot, theta_scale, c.eps);
+            q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, pos0, n);
+        }
+    }
+    // one draft step (graph body): token *mtok at *pos after h = mh_in; mh_in = the step's residual; argmax / candidates
+    void enqueue_draft(bool topk) {
+        const int NS = c.hc, D = c.D;
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            qk::k_step_begin<<<1, 32, 0, s.st>>>(s.step_base);
+            q4k::k_embed_q4k<<<1, 256, 0, s.st>>>(s.embed, s.mtok, D, s.x0, nullptr, 1);
+            q4k::k_mtp_hn<<<dim3(1, NS), 256, 0, s.st>>>(s.mh_in, nullptr, s.mhn, s.xn, D, NS, c.eps);
+            q4k::k_rows_rms<<<1, 256, 0, s.st>>>(s.x0, s.men, s.mixed, D, c.eps);
+            mm(s, s.meh_e, s.mixed, D, s.out, D, 1);
+            mm(s, s.meh_h, s.xn, D, s.gate, D, NS);
+            q4k::k_mtp_res<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.out, s.gate, s.R, D, NS, 1);
+            hc_pre(s, s.ML.ma);
+            mixer_layer(s, s.ML, theta_scale);
+        }
+        ar_idx = 0;
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); allreduce(g, D, sh[g].out); hc_post(sh[g]); }
+        ++ar_idx;
+        for (int g = 0; g < NG; ++g) { Shard& s = sh[g]; QCK(cudaSetDevice(s.dev)); hc_pre(s, s.ML.mf); moe(s, s.ML); }
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); allreduce(g, D, sh[g].out); hc_post(sh[g]); }
+        ++ar_idx;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.mh_in, s.R, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
+            hc_pre(s, s.mhh);
+            mv(s, s.head, s.mixed, s.logits);
+            if (topk) qk::k_topk_chunk<<<tk_nch(), 256, 0, s.st>>>(s.logits, V_l, g * V_l, s.tkv, s.tki);
+            else qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+        }
+    }
+    // graph-captured verify of M <= VMAX rows at *pos (decode kernels with M rows): tok_m, pos, PE uploaded before launch
+    void mixer_v(Shard& s, Layer& L, int M) {
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        const int D = c.D;
+        if (L.attn_idx >= 0) {
+            mm(s, L.in[0], s.MIX, D, s.QG, nqh_l * 2 * c.hd, M);
+            mm(s, L.in[1], s.MIX, D, s.KK, nkv_l * c.hd, M);
+            mm(s, L.in[2], s.MIX, D, s.VV, nkv_l * c.hd, M);
+            const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+            qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, 0, nqh_l, nkv_l,
+                                c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
+            pa.rdelta = s.rdelta; pa.pos_dev = s.pos;
+            qk::k_att_prep_m<<<dim3(M, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
+            qk::AttArgs aa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL, s.VPO, s.pos, nqh_l, nkv_l, o.max_ctx,
+                           1.f / sqrtf((float) c.hd)};
+            if (c.idx_nh > 0) {
+                const size_t pl_off = (size_t) L.attn_idx * (o.max_ctx / 4) * 128;
+                float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
+                mm(s, L.iq, s.MIX, D, s.IQ, c.idx_nh * 128, M);
+                mm(s, L.ik, s.MIX, D, s.IK, 128, M);
+                QCK(cudaMemcpyAsync(s.RIK + (size_t) L.attn_idx * VMAX * 128, s.IK, (size_t) M * 128 * 4, cudaMemcpyDeviceToDevice, s.st));
+                q4k::k_idx_q_m<<<M, 512, 0, s.st>>>(s.IQ, L.iqn, s.IQN, c.idx_nh, 0, s.rdelta, c.n_rot, theta_scale, c.eps, s.pos);
+                q4k::k_idx_pool_m<<<M / 4 + 1, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + pl_off, 0, M, s.rdelta, c.n_rot, theta_scale, c.eps, s.pos);
+                q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, 0, M, s.pos);
+                const int topp = c.idx_topk / c.idx_kp, sstride = o.max_ctx / 4 + 1, kstride = c.idx_topk + 4;
+                q4k::k_idx_score<<<dim3(112, M), 256, 0, s.st>>>(s.IQN, s.pooled + pl_off, s.pos, s.SCM, c.idx_nh, topp, c.idx_nh * 128, sstride, 0);
+                q4k::k_idx_select<<<M, 1024, 0, s.st>>>(s.SCM, s.pos, topp, s.KEYS, s.NK, sstride, kstride, 0);
+                aa.keys = s.KEYS; aa.nkeys = s.NK; aa.kstride = kstride;
+            }
+            const int G = nqh_l / nkv_l;
+            const dim3 ag(nkv_l, qk::ATT_NSPLIT, M);
+            if (G == 8) qk::k_att<8><<<ag, 128, 0, s.st>>>(aa);
+            else if (G == 4) qk::k_att<4><<<ag, 128, 0, s.st>>>(aa);
+            else qk::k_att<6><<<ag, 128, 0, s.st>>>(aa);
+            qk::k_att_merge<<<dim3(nqh_l, M), 256, 0, s.st>>>(s.VPM, s.VPL, s.VPO, s.QG, s.Y);
+            mm(s, L.out, s.Y, nqh_l * c.hd, s.P, D, M);
+        } else {
+            const int ri = L.rec_idx;
+            float* QKV = s.RQKV + (size_t) ri * VMAX * C_l; float* CONV = s.RCONV + (size_t) ri * VMAX * C_l;
+            float* QN = s.RQN + (size_t) ri * VMAX * nkh_l * c.dk; float* KN = s.RKN + (size_t) ri * VMAX * nkh_l * c.dk;
+            float* DB = s.RDB + (size_t) ri * VMAX * nvh_l * 2;
+            mm(s, L.in[0], s.MIX, D, QKV, C_l, M);
+            mm(s, L.in[1], s.MIX, D, s.Z, Z_l, M);
+            mm(s, L.in[2], s.MIX, D, s.BE, nvh_l, M, 0, nvh_l);
+            mm(s, L.in[2], s.MIX, D, s.AL, nvh_l, M, nvh_l, nvh_l);
+            float* hist = s.conv_hist + (size_t) ri * 3 * C_l;
+            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(QKV, hist, L.conv_w, CONV, C_l, M);
+            qk::GdnPrepArgs gp{CONV, s.AL, s.BE, L.dt, L.A, QN, KN, (float2*) DB, nkh_l, nvh_l, C_l, c.eps};
+            qk::k_gdn_prep_m<<<dim3(M, nkh_l), 128, 0, s.st>>>(gp);
+            qk::GdnScan2Args g2{QN, KN, (const float2*) DB, CONV, s.ssm + (size_t) ri * nvh_l * c.dk * c.dk, s.Y, nkh_l, nvh_l, C_l, M, 0, nullptr};
+            qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
+            qk::k_gdn_out_m<<<dim3(M, nvh_l), 128, 0, s.st>>>(s.Y, s.Z, L.ssm_norm, s.Y, nvh_l, c.eps, 1);
+            mm(s, L.out, s.Y, Z_l, s.P, D, M);
+        }
+    }
+    void moe_v(Shard& s, Layer& L, int M) {
+        const int D = c.D, k = c.n_used, nslot = k + 1;
+        if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) throw std::runtime_error("mixed expert shapes not supported yet");
+        mm(s, L.router, s.MIX, D, s.RL, c.n_expert, M);
+        mm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
+        q4k::k_route_w<<<M, 32, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.SGL, s.SGM);
+        q4k::GV a{};
+        a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.Wx = L.sgu; a.sel = s.SEL; a.nsel = k; a.nslot = nslot;
+        a.rows = 2 * F_l; a.rows_a = 2 * F_l; a.K = D; a.x = s.MIX; a.xs_slot = 0; a.xs_m = D; a.y = s.GU; a.ys_m = nslot * 2 * F_l; a.M = M;
+        a.fmt_ = L.gu_fmt;
+        gv(s, a);
+        q4k::k_moe_act<<<(M * nslot * F_l + 255) / 256, 256, 0, s.st>>>(s.GU, s.H, F_l, k, nslot, s.EW, s.SGM, M);
+        q4k::GV d{};
+        d.W = L.dn; d.mstride = (size_t) D * L.dn_rb; d.Wx = L.sdn; d.sel = s.SEL; d.nsel = k; d.nslot = nslot;
+        d.rows = D; d.rows_a = D; d.K = F_l; d.x = s.H; d.xs_slot = F_l; d.xs_m = nslot * F_l; d.y = s.YE; d.ys_m = nslot * D; d.M = M;
+        d.fmt_ = L.dn_fmt;
+        gv(s, d);
+        q4k::k_slot_sum<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.YE, s.P, D, nslot, M);
+    }
+    void ar_v(int M) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g]; Shard& p = sh[1 - g];
+            QCK(cudaSetDevice(s.dev));
+            ArArgs a{s.P, p.RB[0], s.RB[0], p.flag, s.flag, s.step_base, ar_idx, M * c.D, s.OUT};
+            k_ar<<<1, 1024, 0, s.st>>>(a);
+        }
+        ++ar_idx;
+    }
+    void enqueue_verify(int M) {
+        const int NS = c.hc, D = c.D;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            qk::k_step_begin<<<1, 32, 0, s.st>>>(s.step_base);
+            q4k::k_embed_q4k<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, D, s.X, img_rows, M);
+            q4k::k_hc_init<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.X, s.R4, D, NS, M);
+        }
+        ar_idx = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                if (l == c.ple_layer) {
+                    mm(s, s.ple_key, s.PE, D, s.PK, NS * D, M);
+                    mm(s, s.ple_val, s.PE, D, s.PV, D, M);
+                    q4k::k_ple_gate<<<M, 1024, 0, s.st>>>(s.PK, s.PV, s.R4, s.ple_kn, s.ple_qn, s.ple_cn, s.PG, s.PN, D, NS, c.eps);
+                    q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.R4, NS * D, c.ple_kernel, c.ple_ngram, M);
+                }
+                hc_pre_m(s, s.L[l].ma, M);
+                mixer_v(s, s.L[l], M);
+            }
+            ar_v(M);
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                hc_post_m(s, s.L[l].ma, M);
+                hc_pre_m(s, s.L[l].mf, M);
+                moe_v(s, s.L[l], M);
+            }
+            ar_v(M);
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); hc_post_m(sh[g], sh[g].L[l].mf, M); }
+        }
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            hc_pre_m(s, s.mh, M);
+            mm(s, s.head, s.MIX, c.D, s.VL, V_l, M);
+            for (int m = 0; m < M; ++m) qk::k_argmax<<<1, 1024, 0, s.st>>>(s.VL + (size_t) m * V_l, V_l, g * V_l, s.vam_val + m, s.vam_idx + m);
+        }
+    }
+    cudaGraphExec_t vexec[VMAX + 1][NG] = {};
+    void verify_launch(const int32_t* tk, int M, int pos) {
+        for (int i = 0; i < M; ++i) toks[pos + i] = tk[i];
+        if (c.ple_layer >= 0) {
+            std::vector<int32_t> rows((size_t) M * c.ple_heads);
+            for (int i = 0; i < M; ++i) ple_rows(tk[i], pos + i, rows.data() + (size_t) i * c.ple_heads);
+            ple_prefetch(rows.data(), (int) rows.size());
+            for (int i = 0; i < M; ++i) ple_gather(tk[i], pos + i, h_ple_m + (size_t) i * c.D, true);
+        }
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.tok_m, tk, (size_t) M * 4, cudaMemcpyHostToDevice, s.st));
+            QCK(cudaMemcpyAsync(s.pos, &pos, 4, cudaMemcpyHostToDevice, s.st));
+            if (c.ple_layer >= 0) QCK(cudaMemcpyAsync(s.PE, h_ple_m, (size_t) M * c.D * 4, cudaMemcpyHostToDevice, s.st));
+        }
+        if (!o.graphs) { enqueue_verify(M); return; }
+        cudaGraphExec_t* ge = vexec[M];
+        if (!ge[0]) capture(ge, [&] { enqueue_verify(M); });
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaGraphLaunch(ge[g], sh[g].st)); }
+    }
+    template <class F> void capture(cudaGraphExec_t* ge, F body) {
+        sync_all();
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamBeginCapture(sh[g].st, cudaStreamCaptureModeRelaxed)); }
+        graph_capturing = true;
+        body();
+        graph_capturing = false;
+        for (int g = 0; g < NG; ++g) {
+            QCK(cudaSetDevice(sh[g].dev));
+            cudaGraph_t gr;
+            QCK(cudaStreamEndCapture(sh[g].st, &gr));
+            QCK(cudaGraphInstantiate(&ge[g], gr, 0));
+            QCK(cudaGraphDestroy(gr));
+        }
+    }
+    // all draft / verify graphs up front (the first rounds then cost what later ones do)
+    void prepare_spec() {
+        if (!mtp || !o.graphs) return;
+        for (int t = 0; t < 2; ++t) if (!mexec[t][0]) capture(mexec[t], [&] { enqueue_draft(t == 1); });
+        for (int m = 2; m <= VMAX; ++m) if (!vexec[m][0]) capture(vexec[m], [&] { enqueue_verify(m); });
+    }
+    void snapshot() {
+        if (snap_valid) return;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.st0, s.stbuf, st_elems() * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        snap_valid = true;
+    }
+    void draft_launch(int32_t t, int q, bool topk) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.mtok, &t, 4, cudaMemcpyHostToDevice, s.st));
+            QCK(cudaMemcpyAsync(s.pos, &q, 4, cudaMemcpyHostToDevice, s.st));
+        }
+        cudaGraphExec_t* ge = mexec[topk ? 1 : 0];
+        if (!ge[0]) capture(ge, [&] { enqueue_draft(topk); });
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaGraphLaunch(ge[g], sh[g].st)); }
+    }
+    void draft_begin() {   // step 0 of a round: state saved, h = the target's last residual
+        snapshot();
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.mh_in, s.hlast4, (size_t) c.hc * c.D * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+    }
+    int32_t read_argmax() {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(h_am + 2 * g, s.am_val, 4, cudaMemcpyDeviceToHost, s.st));
+            QCK(cudaMemcpyAsync(h_am + 2 * g + 1, s.am_idx, 4, cudaMemcpyDeviceToHost, s.st));
+        }
+        sync_all();
+        float v0, v1; int i0, i1;
+        std::memcpy(&v0, h_am, 4); std::memcpy(&i0, h_am + 1, 4); std::memcpy(&v1, h_am + 2, 4); std::memcpy(&i1, h_am + 3, 4);
+        return v1 > v0 ? i1 : i0;
+    }
+    void draft(int32_t anchor, int pos, int nd, int32_t* drafts) {
+        draft_begin();
+        int32_t t = anchor;
+        for (int i = 0; i < nd; ++i) { draft_launch(t, pos + i, false); t = drafts[i] = read_argmax(); }
+    }
+    void draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out) {
+        if (i == 0) draft_begin();
+        draft_launch(t, pos + i, true);
+        const size_t nc = (size_t) tk_nch() * qk::TKQ_K;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(h_tk + 2 * nc * g, s.tkv, nc * 4, cudaMemcpyDeviceToHost, s.st));
+            QCK(cudaMemcpyAsync(h_tk + 2 * nc * g + nc, s.tki, nc * 4, cudaMemcpyDeviceToHost, s.st));
+        }
+        sync_all();
+        out.clear();
+        for (int g = 0; g < NG; ++g) {
+            const float* v = h_tk + 2 * nc * g; const int32_t* id = (const int32_t*) (h_tk + 2 * nc * g + nc);
+            for (size_t j = 0; j < nc; ++j) if (v[j] > -1e38f) out.emplace_back(v[j], id[j]);
+        }
+        k = std::min<int>(k, (int) out.size());
+        std::partial_sort(out.begin(), out.begin() + k, out.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        out.resize(k);
+    }
+    // verify: M tokens at [pos, pos + M) through the model (prefill path, per-layer rows kept); argmax / logits of every row
+    std::vector<float> vlog_host;
+    void verify_fwd(const int32_t* tk, int M, int pos, float* logits, int32_t* argmax) {
+        snapshot();
+        verify_launch(tk, M, pos);
+        std::vector<float> vv(NG * VMAX); std::vector<int> vi(NG * VMAX);
+        if (logits) vlog_host.resize((size_t) NG * M * V_l);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(vv.data() + g * VMAX, s.vam_val, M * 4, cudaMemcpyDeviceToHost, s.st));
+            QCK(cudaMemcpyAsync(vi.data() + g * VMAX, s.vam_idx, M * 4, cudaMemcpyDeviceToHost, s.st));
+            if (logits) QCK(cudaMemcpyAsync(vlog_host.data() + (size_t) g * M * V_l, s.VL, (size_t) M * V_l * 4, cudaMemcpyDeviceToHost, s.st));
+        }
+        sync_all();
+        for (int m = 0; m < M; ++m) argmax[m] = vv[VMAX + m] > vv[m] ? vi[VMAX + m] : vi[m];
+        if (logits)
+            for (int m = 0; m < M; ++m)
+                for (int g = 0; g < NG; ++g)
+                    std::memcpy(logits + (size_t) m * c.vocab + (size_t) g * V_l, vlog_host.data() + ((size_t) g * M + m) * V_l, (size_t) V_l * 4);
+        v_pos = pos; v_M = M;
+        last_am = argmax[M - 1];
+    }
+    // keep the first n verified tokens: recurrent state = state before the round + replay of n rows; MTP caught up
+    void commit_n(int n) {
+        const int NS = c.hc, D = c.D;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            if (n < v_M) {
+                QCK(cudaMemcpyAsync(s.stbuf, s.st0, st_elems() * 4, cudaMemcpyDeviceToDevice, s.st));
+                for (int l = 0; l < c.n_layer; ++l) {
+                    const Layer& L = s.L[l];
+                    if (L.rec_idx >= 0) {
+                        const int ri = L.rec_idx;
+                        float* hist = s.conv_hist + (size_t) ri * 3 * C_l;
+                        qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(s.RQKV + (size_t) ri * VMAX * C_l, hist, L.conv_w, s.CONV, C_l, n);
+                        qk::GdnScan2Args g2{s.RQN + (size_t) ri * VMAX * nkh_l * c.dk, s.RKN + (size_t) ri * VMAX * nkh_l * c.dk,
+                                            (const float2*) (s.RDB + (size_t) ri * VMAX * nvh_l * 2), s.RCONV + (size_t) ri * VMAX * C_l,
+                                            s.ssm + (size_t) ri * nvh_l * c.dk * c.dk, s.Y, nkh_l, nvh_l, C_l, n, 0, nullptr};
+                        qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
+                    } else if (c.idx_nh > 0) {
+                        q4k::k_idx_ring_rows<<<1, 128, 0, s.st>>>(s.RIK + (size_t) L.attn_idx * VMAX * 128, s.ring + (size_t) L.attn_idx * 4 * 128, v_pos, n);
+                    }
+                }
+                if (c.ple_layer >= 0)
+                    q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.G4, NS * D, c.ple_kernel, c.ple_ngram, n);
+            } else if (c.idx_nh > 0) {
+                // all kept: only the MTP ring (written by the draft steps) goes back
+                float* r = s.ring + (size_t) c.n_attn * 4 * 128;
+                QCK(cudaMemcpyAsync(r, s.st0 + (r - s.stbuf), 4 * 128 * 4, cudaMemcpyDeviceToDevice, s.st));
+            }
+            mtp_catch_m(s, n, v_pos);
+        }
+        snap_valid = false; v_M = 0;
+    }
+
 
     // ---------------------------------------------------------------- n-gram rows (host)
     void ple_rows(int32_t tok, int pos, int32_t* rows) const {
@@ -873,6 +1362,7 @@ struct Q4Engine::Impl {
     }
 
     void run_token(int32_t token, int pos) {
+        snap_valid = false;
         toks[pos] = token;
         if (c.ple_layer >= 0) ple_gather(token, pos, h_ple);
         for (int g = 0; g < NG; ++g) {
@@ -983,10 +1473,10 @@ struct Q4Engine::Impl {
     void hc_pre_m(Shard& s, const Mixer& m, int M) {
         const int NS = c.hc, D = c.D;
         const int N1 = m.down.rows;
-        q4k::k_hc_norm<<<M, 1024, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
-        gemm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
+        q4k::k_hc_norm<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
+        mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
-        gemm(s, m.up, s.LI, N1, s.G4, NS * D, M);
+        mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
         q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
     }
     void hc_post_m(Shard& s, const Mixer& m, int M) {
@@ -1010,6 +1500,7 @@ struct Q4Engine::Impl {
                 const size_t pl_off = (size_t) L.attn_idx * (o.max_ctx / 4) * 128;
                 gemm(s, L.iq, s.MIX, D, s.IQ, c.idx_nh * 128, M);
                 gemm(s, L.ik, s.MIX, D, s.IK, 128, M);
+                if (vmode) QCK(cudaMemcpyAsync(s.RIK + (size_t) L.attn_idx * VMAX * 128, s.IK, (size_t) M * 128 * 4, cudaMemcpyDeviceToDevice, s.st));
                 q4k::k_idx_q_m<<<M, 512, 0, s.st>>>(s.IQ, L.iqn, s.IQN, c.idx_nh, pos0, s.rdelta, c.n_rot, theta_scale, c.eps);
                 const int npool = (pos0 + M) / 4 - pos0 / 4;
                 float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
@@ -1042,16 +1533,22 @@ struct Q4Engine::Impl {
             }
             gemm(s, L.out, s.Y, nqh_l * c.hd, s.P, D, M);
         } else {
-            gemm(s, L.in[0], s.MIX, D, s.QKV, C_l, M);
+            const int ri = L.rec_idx;
+            float* QKV = vmode ? s.RQKV + (size_t) ri * VMAX * C_l : s.QKV;
+            float* CONV = vmode ? s.RCONV + (size_t) ri * VMAX * C_l : s.CONV;
+            float* QN = vmode ? s.RQN + (size_t) ri * VMAX * nkh_l * c.dk : s.QN;
+            float* KN = vmode ? s.RKN + (size_t) ri * VMAX * nkh_l * c.dk : s.KN;
+            float* DB = vmode ? s.RDB + (size_t) ri * VMAX * nvh_l * 2 : s.DB;
+            gemm(s, L.in[0], s.MIX, D, QKV, C_l, M);
             gemm(s, L.in[1], s.MIX, D, s.Z, Z_l, M);
             gemm(s, L.in[2], s.MIX, D, s.BE, nvh_l, M, 0, nvh_l);
             gemm(s, L.in[2], s.MIX, D, s.AL, nvh_l, M, nvh_l, nvh_l);
             float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
-            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(s.QKV, hist, L.conv_w, s.CONV, C_l, M);
+            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(QKV, hist, L.conv_w, CONV, C_l, M);
             float* S = s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk;
-            qk::GdnPrepArgs gp{s.CONV, s.AL, s.BE, L.dt, L.A, s.QN, s.KN, (float2*) s.DB, nkh_l, nvh_l, C_l, c.eps};
+            qk::GdnPrepArgs gp{CONV, s.AL, s.BE, L.dt, L.A, QN, KN, (float2*) DB, nkh_l, nvh_l, C_l, c.eps};
             qk::k_gdn_prep_m<<<dim3(M, nkh_l), 128, 0, s.st>>>(gp);
-            qk::GdnScan2Args g2{s.QN, s.KN, (const float2*) s.DB, s.CONV, S, s.Y, nkh_l, nvh_l, C_l, M, 0, nullptr};
+            qk::GdnScan2Args g2{QN, KN, (const float2*) DB, CONV, S, s.Y, nkh_l, nvh_l, C_l, M, 0, nullptr};
             qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
             qk::k_gdn_out_m<<<dim3(M, nvh_l), 128, 0, s.st>>>(s.Y, s.Z, L.ssm_norm, s.Y, nvh_l, c.eps, 1);
             gemm(s, L.out, s.Y, Z_l, s.P, D, M);
@@ -1061,7 +1558,7 @@ struct Q4Engine::Impl {
         const int D = c.D, k = c.n_used, E = c.n_expert;
         gemm(s, L.router, s.MIX, D, s.RL, E, M);
         gemm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
-        q4k::k_route<<<M, 256, 0, s.st>>>(s.RL, E, k, s.SEL, s.EW, s.SGL, s.SGM);
+        q4k::k_route_w<<<M, 32, 0, s.st>>>(s.RL, E, k, s.SEL, s.EW, s.SGL, s.SGM);
         const int np = M * k;
         QCK(cudaMemsetAsync(s.cnt, 0, (size_t) E * 4, s.st));
         q4k::k_moe_count<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cnt);
@@ -1100,6 +1597,21 @@ struct Q4Engine::Impl {
         q4k::k_moe_sum<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.YE, s.YS, s.P, D, k, M);
     }
     void prefill_chunk(const int32_t* tokens, int M, int pos0) {
+        const int NS = c.hc, D = c.D;
+        snap_valid = false;
+        prefill_core(tokens, M, pos0);
+        // logits of the last row: the decode tail on its residual
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.R, s.R4 + (size_t) (M - 1) * NS * D, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
+            hc_pre(s, s.mh);
+            mv(s, s.head, s.mixed, s.logits);
+            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+            if (mtp) mtp_catch_m(s, M, pos0);
+        }
+    }
+    void prefill_core(const int32_t* tokens, int M, int pos0) {
         const int NS = c.hc, D = c.D;
         for (int i = 0; i < M; ++i) toks[pos0 + i] = tokens[i];
         const double tg0 = now_s();
@@ -1142,15 +1654,6 @@ struct Q4Engine::Impl {
             ar_m(M);
             for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); hc_post_m(sh[g], sh[g].L[l].mf, M); }
         }
-        // logits of the last row: the decode tail on its residual
-        for (int g = 0; g < NG; ++g) {
-            Shard& s = sh[g];
-            QCK(cudaSetDevice(s.dev));
-            QCK(cudaMemcpyAsync(s.R, s.R4 + (size_t) (M - 1) * NS * D, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
-            hc_pre(s, s.mh);
-            mv(s, s.head, s.mixed, s.logits);
-            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
-        }
     }
     const float* img_rows = nullptr;
 
@@ -1190,8 +1693,8 @@ struct Q4Engine::Impl {
     size_t pooled_row_elems() const { return c.idx_nh > 0 ? 128 : 0; }
     // per GPU: state + 2 tail tokens + K / V rows (8-bit + scales) of [0, pos) of every attention layer + pooled indexer keys
     size_t park_gpu_bytes(int pos) const {
-        return st_elems() * 4 + 8 + (size_t) c.n_attn * nkv_l * 2 * pos * (c.hd + c.hd / 32 * 2) +
-               (size_t) c.n_attn * (pos / 4) * pooled_row_elems() * 2;
+        return st_elems() * 4 + 8 + (size_t) n_attn_all() * nkv_l * 2 * pos * (c.hd + c.hd / 32 * 2) +
+               (size_t) n_attn_all() * (pos / 4) * pooled_row_elems() * 2;
     }
     void park_copy(int slot, int pos, uint8_t* host, bool to_host) {
         std::array<int32_t, 2> tail = to_host ? ck_tail[slot] : std::array<int32_t, 2>{kNoTok, kNoTok};
@@ -1207,7 +1710,7 @@ struct Q4Engine::Impl {
             };
             cp(to_host ? s.ck[slot] : s.stbuf, st_elems() * 4);
             cp(s.tail_dev, 8);
-            for (int la = 0; la < c.n_attn; ++la)
+            for (int la = 0; la < n_attn_all(); ++la)
                 for (int hh = 0; hh < nkv_l; ++hh) {
                     const size_t base = ((size_t) la * nkv_l + hh) * o.max_ctx * c.hd;
                     cp(s.kc + base, (size_t) pos * c.hd);
@@ -1216,7 +1719,7 @@ struct Q4Engine::Impl {
                     cp(s.vsc + base / 32, (size_t) pos * c.hd / 32 * 2);
                 }
             if (c.idx_nh > 0)
-                for (int la = 0; la < c.n_attn; ++la)
+                for (int la = 0; la < n_attn_all(); ++la)
                     cp(s.pooled + (size_t) la * (o.max_ctx / 4) * 128, (size_t) (pos / 4) * 128 * 2);
         }
         sync_all();
@@ -1356,6 +1859,47 @@ bool Q4Engine::restore_file(const std::string& path, int pos, size_t bytes, std:
     try { p_->unpark_file(path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
 }
 void Q4Engine::set_image_rows(const float* rows) { p_->img_rows = rows; }
+bool Q4Engine::has_mtp() const { return p_->mtp; }
+bool Q4Engine::prepare_speculative(std::string& err) {
+    try { p_->prepare_spec(); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+int Q4Engine::max_verify() const { return Impl::VMAX; }
+bool Q4Engine::verify(const int32_t* toks, int m, int pos, float* logits, int32_t* argmax, std::string& err) {
+    if (m < 1 || m > Impl::VMAX) { err = "verify: bad token count"; return false; }
+    if (pos + m > p_->o.max_ctx) { err = "context full"; return false; }
+    if (!p_->mtp) { err = "verify needs the MTP buffers"; return false; }
+    try { p_->verify_fwd(toks, m, pos, logits, argmax); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::commit(int n, std::string& err) {
+    if (n < 1 || n > p_->v_M) { err = "commit: no matching verify"; return false; }
+    try { p_->commit_n(n); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err) {
+    if (!p_->mtp) { err = "no MTP layer"; return false; }
+    if (nd < 1 || nd + 1 > Impl::VMAX) { err = "spec_round: bad draft count"; return false; }
+    if (pos + nd + 1 > p_->o.max_ctx) { err = "context full"; return false; }
+    try {
+        const double t0 = now_s();
+        p_->draft(anchor, pos, nd, drafts);
+        const double t1 = now_s();
+        int32_t t[Impl::VMAX];
+        t[0] = anchor;
+        for (int i = 0; i < nd; ++i) t[1 + i] = drafts[i];
+        p_->verify_fwd(t, nd + 1, pos, logits, argmax);
+        if (std::getenv("Q4_TRACE")) std::fprintf(stderr, "[q4] draft %d: %.1f ms, verify %d: %.1f ms\n", nd, 1e3 * (t1 - t0), nd + 1, 1e3 * (now_s() - t1));
+    } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::draft_topk(int32_t tok, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) {
+    if (!p_->mtp) { err = "no MTP layer"; return false; }
+    if (i < 0 || i + 1 >= Impl::VMAX) { err = "draft_topk: bad step"; return false; }
+    if (pos + i >= p_->o.max_ctx) { err = "context full"; return false; }
+    try { p_->draft_topk(tok, pos, i, k, out); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
 void Q4Engine::set_rope_delta(int d) {
     try { p_->set_rope_delta(d); } catch (...) {}
 }

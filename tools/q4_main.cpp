@@ -59,6 +59,8 @@ int main(int argc, char** argv) {
     Q4Opts o;
     if (mode == "acc" && argc > 5) o.max_ctx = std::atoi(argv[5]);
     if (const char* e = std::getenv("Q4_GRAPHS")) o.graphs = std::atoi(e) != 0;
+    if (const char* e = std::getenv("Q4_CTX")) o.max_ctx = std::atoi(e);
+    if (const char* e = std::getenv("Q4_MTP")) o.mtp_path = e;
     Q4Engine eng;
     std::string err;
     if (!eng.load(argv[2], o, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
@@ -114,9 +116,10 @@ int main(int argc, char** argv) {
     if (mode == "bench") {
         const int n = argc > 3 ? std::atoi(argv[3]) : 128;
         int32_t t = 248045;
-        for (int p = 0; p < 4; ++p) { if (!eng.decode(t, p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; } t = eng.last_argmax(); }
+        const int p0 = std::getenv("Q4_POS0") ? std::atoi(std::getenv("Q4_POS0")) : 0;   // decode at a deep position (cost of the indexer)
+        for (int p = p0; p < p0 + 4; ++p) { if (!eng.decode(t, p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; } t = eng.last_argmax(); }
         const double t0 = now_s();
-        for (int p = 4; p < 4 + n; ++p) { if (!eng.decode(t, p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; } t = eng.last_argmax(); }
+        for (int p = p0 + 4; p < p0 + 4 + n; ++p) { if (!eng.decode(t, p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; } t = eng.last_argmax(); }
         const double dt = now_s() - t0;
         std::printf("[q4 bench] %d tokens in %.3f s: %.2f t/s (%.2f ms/token)\n", n, dt, n / dt, 1000 * dt / n);
         return 0;
@@ -139,6 +142,40 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
         eng.dump_print();
+        return 0;
+    }
+    if (mode == "spec") {   // q4 spec model ids.txt n nd : greedy speculative generation (MTP drafts), ids + acceptance
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        const int n = argc > 4 ? std::atoi(argv[4]) : 128, nd = argc > 5 ? std::atoi(argv[5]) : 3;
+        if (!eng.has_mtp()) { std::fprintf(stderr, "no MTP layer (set Q4_MTP)\n"); return 1; }
+        int p = (int) ids.size();
+        if (!eng.prefill(ids.data(), p, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int32_t t = eng.last_argmax();
+        std::vector<int32_t> out;
+        int rounds = 0, acc = 0;
+        const double t0 = now_s();
+        while ((int) out.size() < n) {
+            int32_t drafts[16], am[16];
+            const double r0 = now_s();
+            if (!eng.spec_round(t, p, nd, drafts, am, nullptr, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            const double r1 = now_s();
+            int k = 0;
+            while (k < nd && drafts[k] == am[k]) ++k;
+            if (!eng.commit(k + 1, err)) { std::fprintf(stderr, "commit: %s\n", err.c_str()); return 1; }
+            if (std::getenv("Q4_TRACE")) {
+                std::fprintf(stderr, "round @%d: drafts", p);
+                for (int i = 0; i < nd; ++i) std::fprintf(stderr, " %d/%d", drafts[i], am[i]);
+                std::fprintf(stderr, " -> k %d | draft+verify %.1f ms commit %.1f ms\n", k, 1e3 * (r1 - r0), 1e3 * (now_s() - r1));
+            }
+            out.push_back(t);
+            for (int i = 0; i < k; ++i) out.push_back(drafts[i]);
+            p += k + 1; t = am[k]; ++rounds; acc += k;
+        }
+        const double dt = now_s() - t0;
+        for (size_t i = 0; i < out.size() && i < (size_t) n; ++i) std::printf("%d ", out[i]);
+        std::printf("\n");
+        std::fprintf(stderr, "[q4 spec] %zu tokens in %.3f s: %.2f t/s, %d rounds, %.2f drafts accepted / round (of %d)\n", out.size(), dt,
+                     out.size() / dt, rounds, (double) acc / rounds, nd);
         return 0;
     }
     std::fprintf(stderr, "unknown mode\n");

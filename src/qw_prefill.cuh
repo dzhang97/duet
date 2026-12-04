@@ -765,7 +765,8 @@ struct AttPrepMArgs { const float* qg; const float* kk; const float* vv; const f
                       int pos0; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx;
                       const int* rdelta;   // rope position = pos0 + m + *rdelta (null: 0) ...
                       const int* rpos;     // ... or, when set, the M-RoPE positions rpos[3 m ..] (cache rows stay pos0 + m)
-                      int rsec; };
+                      int rsec;
+                      const int* pos_dev; };   // optional: rows at pos0 + *pos_dev + m (graph-captured verify)
 static __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     __shared__ float red[32], buf[256];
     const int m = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
@@ -778,7 +779,7 @@ static __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     const float scale = 1.f / sqrtf(ss / (float) a.hd + a.eps);
     buf[t] = (v * scale) * w[t];
     __syncthreads();
-    const int p = a.pos0 + m;
+    const int p = a.pos0 + (a.pos_dev ? *a.pos_dev : 0) + m;
     float out = buf[t];
     const int half = a.n_rot / 2;
     if (t < a.n_rot) {
