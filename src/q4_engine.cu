@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +17,7 @@
 #include <stdexcept>
 
 #include "gguf.h"
+#include "park_io.h"
 #include "q4_kernels.cuh"
 #include "q4_prefill.cuh"
 #include "qw_prefill.cuh"
@@ -158,6 +161,7 @@ struct Q4Engine::Impl {
         float *GU = nullptr, *H = nullptr, *YE = nullptr, *GUS = nullptr, *HS = nullptr, *YS = nullptr;
         float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
         float* SPL = nullptr;   // split-K partials
+        float* stbuf = nullptr; std::vector<float*> ck; int32_t* tail_dev = nullptr;
         cudaStream_t cst = nullptr; cudaEvent_t ev_comp = nullptr, ev_copy = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
@@ -174,6 +178,22 @@ struct Q4Engine::Impl {
     int map_fd = -1; const uint8_t* map = nullptr; size_t map_len = 0; const uint8_t* ple_tab = nullptr; uint32_t ple_type = 0;
     size_t ple_rb = 0;
     std::vector<int32_t> toks;   // tokens by position (for the n-gram hash)
+    size_t st_elems() const {
+        size_t n = (size_t) c.n_rec * 3 * C_l + (size_t) c.n_rec * nvh_l * c.dk * c.dk;
+        if (c.ple_layer >= 0) n += (size_t) (c.ple_kernel - 1) * c.ple_ngram * c.hc * c.D;
+        if (c.idx_nh > 0) n += (size_t) c.n_attn * 4 * 128;
+        return n;
+    }
+    // checkpoints: recurrent state copies + the two tokens before the position (n-gram hash); parked records in a pinned pool
+    std::vector<int> ck_pos;
+    std::vector<std::array<int32_t, 2>> ck_tail;
+    struct ParkRec { int id; int pos; size_t off, size; uint64_t used; };
+    uint8_t* park_mem = nullptr; size_t park_cap = 0;
+    std::vector<ParkRec> parked;
+    bool park_evict = true;
+    ParkIO pio;
+    int park_next = 1; uint64_t park_tick = 0;
+    static constexpr int32_t kNoTok = INT32_MIN;
     // Q4_DUMP (no graphs): sums of named intermediate vectors (GPU0), accumulated over tokens, printed by dump_print()
     bool dump = std::getenv("Q4_DUMP") != nullptr;
     std::vector<std::pair<std::string, double>> dsum;
@@ -533,8 +553,15 @@ struct Q4Engine::Impl {
             s.vc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
             s.ksc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
             s.vsc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
-            s.conv_hist = dalloc<float>((size_t) c.n_rec * 3 * C_l, s.bytes);
-            s.ssm = dalloc<float>((size_t) c.n_rec * nvh_l * c.dk * c.dk, s.bytes);
+            // recurrent state in one buffer (a checkpoint is one copy): GDN conv history | GDN state | n-gram conv history |
+            // indexer ring (raw keys of the incomplete block)
+            s.stbuf = dalloc<float>(st_elems(), s.bytes);
+            s.conv_hist = s.stbuf;
+            s.ssm = s.conv_hist + (size_t) c.n_rec * 3 * C_l;
+            if (c.ple_layer >= 0) s.ple_hist = s.ssm + (size_t) c.n_rec * nvh_l * c.dk * c.dk;
+            if (c.idx_nh > 0) s.ring = s.stbuf + st_elems() - (size_t) c.n_attn * 4 * 128;
+            for (int i = 0; i < o.max_checkpoints; ++i) s.ck.push_back(dalloc<float>(st_elems(), s.bytes));
+            s.tail_dev = dalloc<int32_t>(2, s.bytes);
             s.R = dalloc<float>(HD, s.bytes); s.xn = dalloc<float>(HD, s.bytes); s.gate = dalloc<float>(HD, s.bytes);
             s.li = dalloc<float>(c.hc_lr + NS, s.bytes);
             s.mixed = dalloc<float>(D, s.bytes); s.part = dalloc<float>(D, s.bytes); s.out = dalloc<float>(D, s.bytes); s.x0 = dalloc<float>(D, s.bytes);
@@ -556,7 +583,6 @@ struct Q4Engine::Impl {
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
             if (c.idx_nh > 0) {
                 s.iqv = dalloc<float>(c.idx_nh * 128, s.bytes); s.ikv = dalloc<float>(128, s.bytes); s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
-                s.ring = dalloc<float>((size_t) c.n_attn * 4 * 128, s.bytes);
                 s.pooled = dalloc<__half>((size_t) c.n_attn * (ctx / 4) * 128, s.bytes);
                 s.score = dalloc<float>(ctx / 4 + 1, s.bytes);
                 s.keys = dalloc<int>((size_t) std::max<size_t>(c.idx_topk + 4, ctx), s.bytes); s.nkeys = dalloc<int>(1, s.bytes);
@@ -565,7 +591,6 @@ struct Q4Engine::Impl {
                 s.ple_emb = dalloc<float>(D, s.bytes);
                 s.ple_k = dalloc<float>(HD, s.bytes); s.ple_v = dalloc<float>(D, s.bytes);
                 s.ple_g = dalloc<float>(HD, s.bytes); s.ple_n = dalloc<float>(HD, s.bytes);
-                s.ple_hist = dalloc<float>((size_t) (c.ple_kernel - 1) * c.ple_ngram * HD, s.bytes);
             }
         }
         // prefill buffers
@@ -606,10 +631,13 @@ struct Q4Engine::Impl {
             QCK(cudaEventCreateWithFlags(&s.ev_comp, cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_copy, cudaEventDisableTiming));
         }
         QCK(cudaMallocHost(&h_ple_m, (size_t) o.max_batch * c.D * 4));
+        ck_pos.assign(o.max_checkpoints, -1);
+        ck_tail.assign(o.max_checkpoints, {kNoTok, kNoTok});
+        if (o.park_bytes) { QCK(cudaHostAlloc((void**) &park_mem, o.park_bytes, cudaHostAllocPortable)); park_cap = o.park_bytes; }
         QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
         QCK(cudaMallocHost(&h_am, 16));
         QCK(cudaMallocHost(&h_ple, (size_t) c.D * 4));
-        toks.assign(o.max_ctx, 0);
+        toks.assign(o.max_ctx, kNoTok);
     }
 
     // ---------------------------------------------------------------- forward pieces
@@ -789,7 +817,7 @@ struct Q4Engine::Impl {
         for (int s = 1; s < n_gram; ++s) {
             const int p = pos - s;
             int64_t t = -1;
-            if (!cut && p >= 0) { t = toks[p]; if (t < 0) t = c.ple_img; }
+            if (!cut && p >= 0 && toks[p] != kNoTok) { t = toks[p]; if (t < 0) t = c.ple_img; }
             cut = cut || t < 0 || t == c.ple_eos;
             ctx[s] = cut ? c.ple_eos : t;
         }
@@ -1133,10 +1161,123 @@ struct Q4Engine::Impl {
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
-            QCK(cudaMemsetAsync(s.conv_hist, 0, (size_t) c.n_rec * 3 * C_l * 4, s.st));
-            QCK(cudaMemsetAsync(s.ssm, 0, (size_t) c.n_rec * nvh_l * c.dk * c.dk * 4, s.st));
-            if (s.ple_hist) QCK(cudaMemsetAsync(s.ple_hist, 0, (size_t) (c.ple_kernel - 1) * c.ple_ngram * c.hc * c.D * 4, s.st));
+            QCK(cudaMemsetAsync(s.stbuf, 0, st_elems() * 4, s.st));
             QCK(cudaStreamSynchronize(s.st));
+        }
+    }
+    void sync_all() { for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamSynchronize(sh[g].st)); } }
+    void save_ckpt(int slot, int pos) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.ck[slot], s.stbuf, st_elems() * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        ck_pos[slot] = pos;
+        ck_tail[slot] = {pos >= 2 ? toks[pos - 2] : kNoTok, pos >= 1 ? toks[pos - 1] : kNoTok};
+    }
+    void set_tail(int pos, const std::array<int32_t, 2>& t) {
+        if (pos >= 2) toks[pos - 2] = t[0];
+        if (pos >= 1) toks[pos - 1] = t[1];
+    }
+    void restore_ckpt(int slot) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.stbuf, s.ck[slot], st_elems() * 4, cudaMemcpyDeviceToDevice, s.st));
+        }
+        set_tail(ck_pos[slot], ck_tail[slot]);
+    }
+    size_t pooled_row_elems() const { return c.idx_nh > 0 ? 128 : 0; }
+    // per GPU: state + 2 tail tokens + K / V rows (8-bit + scales) of [0, pos) of every attention layer + pooled indexer keys
+    size_t park_gpu_bytes(int pos) const {
+        return st_elems() * 4 + 8 + (size_t) c.n_attn * nkv_l * 2 * pos * (c.hd + c.hd / 32 * 2) +
+               (size_t) c.n_attn * (pos / 4) * pooled_row_elems() * 2;
+    }
+    void park_copy(int slot, int pos, uint8_t* host, bool to_host) {
+        std::array<int32_t, 2> tail = to_host ? ck_tail[slot] : std::array<int32_t, 2>{kNoTok, kNoTok};
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            if (to_host) QCK(cudaMemcpy(s.tail_dev, tail.data(), 8, cudaMemcpyHostToDevice));
+            uint8_t* h = host + (size_t) g * park_gpu_bytes(pos);
+            auto cp = [&](void* dev, size_t n) {
+                if (to_host) QCK(pio.copy(h, dev, n, s.st));
+                else QCK(pio.copy(dev, h, n, s.st));
+                h += n;
+            };
+            cp(to_host ? s.ck[slot] : s.stbuf, st_elems() * 4);
+            cp(s.tail_dev, 8);
+            for (int la = 0; la < c.n_attn; ++la)
+                for (int hh = 0; hh < nkv_l; ++hh) {
+                    const size_t base = ((size_t) la * nkv_l + hh) * o.max_ctx * c.hd;
+                    cp(s.kc + base, (size_t) pos * c.hd);
+                    cp(s.vc + base, (size_t) pos * c.hd);
+                    cp(s.ksc + base / 32, (size_t) pos * c.hd / 32 * 2);
+                    cp(s.vsc + base / 32, (size_t) pos * c.hd / 32 * 2);
+                }
+            if (c.idx_nh > 0)
+                for (int la = 0; la < c.n_attn; ++la)
+                    cp(s.pooled + (size_t) la * (o.max_ctx / 4) * 128, (size_t) (pos / 4) * 128 * 2);
+        }
+        sync_all();
+        if (!to_host) {
+            QCK(cudaSetDevice(sh[0].dev));
+            QCK(cudaMemcpy(tail.data(), sh[0].tail_dev, 8, cudaMemcpyDeviceToHost));
+            set_tail(pos, tail);
+        }
+    }
+    bool park_alloc(size_t size, size_t& off) {
+        if (size > park_cap) return false;
+        for (;;) {
+            std::sort(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.off < b.off; });
+            size_t cur = 0;
+            for (const ParkRec& r : parked) { if (r.off - cur >= size) { off = cur; return true; } cur = r.off + r.size; }
+            if (park_cap - cur >= size) { off = cur; return true; }
+            if (!park_evict || parked.empty()) return false;
+            auto lru = std::min_element(parked.begin(), parked.end(), [](const ParkRec& a, const ParkRec& b) { return a.used < b.used; });
+            parked.erase(lru);
+        }
+    }
+    int park(int slot) {
+        if (!park_mem || slot < 0 || slot >= (int) ck_pos.size() || ck_pos[slot] < 0) return 0;
+        const int pos = ck_pos[slot];
+        const size_t size = NG * park_gpu_bytes(pos);
+        size_t off;
+        if (!park_alloc(size, off)) return 0;
+        park_copy(slot, pos, park_mem + off, true);
+        const int id = park_next++;
+        parked.push_back(ParkRec{id, pos, off, size, ++park_tick});
+        return id;
+    }
+    void park_file(int slot, const std::string& path, int& pos, size_t& bytes) {
+        if (slot < 0 || slot >= (int) ck_pos.size() || ck_pos[slot] < 0) throw std::runtime_error("no such checkpoint");
+        pos = ck_pos[slot];
+        bytes = NG * park_gpu_bytes(pos);
+        pio.open(path, bytes, true);
+        try { park_copy(slot, pos, (uint8_t*) pio.base, true); } catch (...) { pio.close(); throw; }
+        pio.close();
+    }
+    void unpark_file(const std::string& path, int pos, size_t bytes) {
+        if (bytes != NG * park_gpu_bytes(pos)) throw std::runtime_error("record does not match this model");
+        pio.open(path, bytes, false);
+        try { park_copy(0, pos, (uint8_t*) pio.base, false); } catch (...) { pio.close(); throw; }
+        pio.close();
+    }
+    bool unpark(int id, int& pos) {
+        for (ParkRec& r : parked)
+            if (r.id == id) {
+                park_copy(0, r.pos, park_mem + r.off, false);
+                r.used = ++park_tick;
+                pos = r.pos;
+                return true;
+            }
+        return false;
+    }
+    void set_rope_delta(int d) {
+        for (int g = 0; g < NG; ++g) {
+            QCK(cudaSetDevice(sh[g].dev));
+            QCK(cudaMemcpyAsync(sh[g].rdelta, &d, 4, cudaMemcpyHostToDevice, sh[g].st));
+            QCK(cudaStreamSynchronize(sh[g].st));
         }
     }
 };
@@ -1167,6 +1308,57 @@ bool Q4Engine::prefill(const int32_t* tokens, int n, int pos, float* logits, std
 int32_t Q4Engine::last_argmax() { return p_->last_am; }
 void Q4Engine::reset() { p_->reset(); }
 void Q4Engine::dump_print() { p_->dump_print(); }
+bool Q4Engine::save_checkpoint(int slot, int pos, std::string& err) {
+    if (slot < 0 || slot >= (int) p_->ck_pos.size()) { err = "bad checkpoint slot"; return false; }
+    try { p_->save_ckpt(slot, pos); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::restore_checkpoint(int slot, int& pos, std::string& err) {
+    if (slot < 0 || slot >= (int) p_->ck_pos.size() || p_->ck_pos[slot] < 0) { err = "bad checkpoint slot"; return false; }
+    try { p_->restore_ckpt(slot); } catch (const std::exception& e) { err = e.what(); return false; }
+    pos = p_->ck_pos[slot];
+    return true;
+}
+int Q4Engine::park_checkpoint(int slot, std::string& err) {
+    try { return p_->park(slot); } catch (const std::exception& e) { err = e.what(); return 0; }
+}
+bool Q4Engine::restore_parked(int id, int& pos, std::string& err) {
+    try { if (p_->unpark(id, pos)) return true; } catch (const std::exception& e) { err = e.what(); return false; }
+    err = "parked sequence no longer available";
+    return false;
+}
+bool Q4Engine::parked_alive(int id) const { for (const auto& r : p_->parked) if (r.id == id) return true; return false; }
+void Q4Engine::drop_parked(int id) {
+    auto& v = p_->parked;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const Impl::ParkRec& r) { return r.id == id; }), v.end());
+}
+bool Q4Engine::parked_data(int id, const void*& data, size_t& bytes, int& pos) const {
+    for (const auto& r : p_->parked)
+        if (r.id == id) { data = p_->park_mem + r.off; bytes = r.size; pos = r.pos; return true; }
+    return false;
+}
+int Q4Engine::import_parked(const void* data, size_t bytes, int pos, std::string& err) {
+    if (!p_->park_mem) { err = "no parking pool"; return 0; }
+    if (pos <= 0 || pos > p_->o.max_ctx || bytes != (size_t) NG * p_->park_gpu_bytes(pos)) { err = "parked record does not match this model / context"; return 0; }
+    size_t off = 0;
+    if (!p_->park_alloc(bytes, off)) { err = "parking pool full"; return 0; }
+    std::memcpy(p_->park_mem + off, data, bytes);
+    Impl::ParkRec r; r.id = p_->park_next++; r.pos = pos; r.off = off; r.size = bytes; r.used = ++p_->park_tick;
+    p_->parked.push_back(r);
+    return r.id;
+}
+void Q4Engine::set_park_evict(bool on) { p_->park_evict = on; }
+size_t Q4Engine::park_record_bytes(int pos) const { return NG * p_->park_gpu_bytes(pos); }
+bool Q4Engine::park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) {
+    try { p_->park_file(slot, path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool Q4Engine::restore_file(const std::string& path, int pos, size_t bytes, std::string& err) {
+    try { p_->unpark_file(path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
+}
+void Q4Engine::set_image_rows(const float* rows) { p_->img_rows = rows; }
+void Q4Engine::set_rope_delta(int d) {
+    try { p_->set_rope_delta(d); } catch (...) {}
+}
 void Q4Engine::ple_rows(int32_t tok, int pos, int32_t* rows) const { p_->ple_rows(tok, pos, rows); }
 
 }  // namespace duet

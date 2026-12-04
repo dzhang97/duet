@@ -114,7 +114,7 @@ __device__ __forceinline__ float chunk_q4(uint4 a, const float* __restrict__ xc,
 }
 
 template <int NCL, int FMT>   // chunks (32 weights) per lane: K / ksplit <= 1024 * NCL; FMT 0 (p3 + f32), 2 (Q8_0), 3 (Q4_0)
-__global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
+static __global__ void __launch_bounds__(256) k_qgemv(QGemv a) {
     extern __shared__ __align__(16) float xs[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int part = a.ksplit == 2 ? (blockIdx.x & 1) : 0;
@@ -259,7 +259,7 @@ __device__ __forceinline__ float xscale(int k, int odd) {
     return p == 0 ? 1.f : p == 4 ? 1.f / 16.f : p == 8 ? 1.f / 256.f : 1.f / 4096.f;
 }
 template <int FMT, int MT, int RR>
-__global__ void __launch_bounds__(256) k_vgemv(VGemv a) {
+static __global__ void __launch_bounds__(256) k_vgemv(VGemv a) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ks = a.ksplit, part = blockIdx.x % ks, bid = blockIdx.x / ks, nblk = gridDim.x / ks;
     const int ldc = a.K >> 5, c0 = part * 16;
@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(256) k_vgemv(VGemv a) {
 }
 // Y_seg[m][lr] = sum over parts of Yp[part][m][row]
 struct VSum { float* y[QG_MAXSEG]; int start[QG_MAXSEG + 1]; int nseg; int total; int M; int ksplit; const float* Yp; };
-__global__ void k_vsum(VSum a) {
+static __global__ void k_vsum(VSum a) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.total * a.M) return;
     const int m = i / a.total, row = i % a.total;
@@ -382,7 +382,7 @@ __device__ __forceinline__ const uint8_t* emb_row(const uint8_t* emb, int tok, i
 }
 // ---------------------------------------------------------------- embedding (raw ggml Q6_K row) + rmsnorm
 // x = dequant(row tok), xn = rmsnorm(x) * w. One block of 256 threads; D % 256 == 0.
-__global__ void __launch_bounds__(256) k_embed_q6k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
+static __global__ void __launch_bounds__(256) k_embed_q6k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
                                                   float* __restrict__ x, float* __restrict__ xn, const float* __restrict__ w, float eps) {
     __shared__ float red[32];
     __shared__ uint32_t srow[QE_ROW_WORDS];
@@ -418,7 +418,7 @@ __global__ void __launch_bounds__(256) k_embed_q6k(const uint8_t* __restrict__ e
 // part: this GPU's partial; x += part + peer_part (same order-independent sum on both GPUs); xn = rmsnorm(x) * w.
 struct QArArgs { const float* part; const float* part2; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
                  const unsigned* base; int idx; int n; float* x; float* xn; const float* w; float eps; };
-__global__ void __launch_bounds__(1024) k_ar_res_norm(QArArgs a) {
+static __global__ void __launch_bounds__(1024) k_ar_res_norm(QArArgs a) {
     __shared__ float red[32];
     const unsigned seq = (*a.base) * 1024u + (unsigned) a.idx + 1u;
     const int buf = a.idx & 1;
@@ -450,11 +450,11 @@ __global__ void __launch_bounds__(1024) k_ar_res_norm(QArArgs a) {
     const float scale = 1.f / sqrtf(ss / (float) a.n + a.eps);
     for (int i = threadIdx.x; i < a.n; i += blockDim.x) a.xn[i] = (a.x[i] * scale) * a.w[i];
 }
-__global__ void k_step_begin(unsigned* base) { if (threadIdx.x == 0) *base += 1u; }
+static __global__ void k_step_begin(unsigned* base) { if (threadIdx.x == 0) *base += 1u; }
 
 // ---------------------------------------------------------------- Gated DeltaNet (decode)
 // conv: channels [0, C): out = silu(sum_k w[c][k] * s[k]), s = [hist0, hist1, hist2, x] (oldest first); history shifts.
-__global__ void k_gdn_conv(const float* __restrict__ x, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ out, int C) {
+static __global__ void k_gdn_conv(const float* __restrict__ x, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ out, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float4 wc = ((const float4*) w)[c];
@@ -470,7 +470,7 @@ __global__ void k_gdn_conv(const float* __restrict__ x, float* __restrict__ hist
 struct GdnArgs { const float* qkv; const float* z; const float* alpha; const float* beta; const float* dt; const float* A;
                  const float* norm_w; float* S; float* y; int nkh; int nvh; float eps;
                  int sig_gate; };   // output gate: silu(z) (Qwen3.5) or sigmoid(z) (sig_gate, Qwen4)
-__global__ void __launch_bounds__(512) k_gdn_step(GdnArgs a) {
+static __global__ void __launch_bounds__(512) k_gdn_step(GdnArgs a) {
     __shared__ float q[128], k[128], part[4][128], red[32];
     const int h = blockIdx.x, t = threadIdx.x, j = t & 127, qq = t >> 7;
     const int kh = h % a.nkh;
@@ -566,7 +566,7 @@ struct AttPrepArgs { const float* qg; const float* kk; const float* vv; const fl
                      __half* ksc; __half* vsc;
                      const int* pos; int nqh; int nkv; int hd; int n_rot; float theta_scale; float eps; int ctx;
                      const int* rdelta; };   // rope position = *pos + *rdelta (null: 0); the cache row stays *pos
-__global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
+static __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
     __shared__ float red[32], buf[256];
     const int h = blockIdx.x, t = threadIdx.x;
     const bool isq = h < a.nqh;
@@ -604,7 +604,7 @@ constexpr int ATT_NSPLIT = 32;
 struct AttArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale;
                  const int* keys; const int* nkeys; int kstride; };   // keys (optional): token mz attends to keys[mz kstride + i], i < nkeys[mz] (sparse attention)
 template <int G>
-__global__ void __launch_bounds__(128) k_att(AttArgs a) {
+static __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     __shared__ __align__(16) float qs[G][256];
     __shared__ float wm[4][G], wl[4][G];
     __shared__ __align__(16) float wo[4][G][256];
@@ -674,7 +674,7 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     }
 }
 // merge splits, divide, * sigmoid(gate). grid nqh, 256 threads. out [nqh][256]
-__global__ void __launch_bounds__(256) k_att_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
+static __global__ void __launch_bounds__(256) k_att_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
                                                   const float* __restrict__ qg, float* __restrict__ out) {
     const int t = threadIdx.x, nh = gridDim.x, mz = blockIdx.y;
     pm += (size_t) mz * nh * ATT_NSPLIT; pl += (size_t) mz * nh * ATT_NSPLIT; po += (size_t) mz * nh * ATT_NSPLIT * 256;
@@ -694,7 +694,7 @@ __global__ void __launch_bounds__(256) k_att_merge(const float* __restrict__ pm,
 }
 
 // ---------------------------------------------------------------- FFN
-__global__ void k_swiglu(const float* __restrict__ gu, float* __restrict__ h, int n) {
+static __global__ void k_swiglu(const float* __restrict__ gu, float* __restrict__ h, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gu[i], u = gu[n + i];
@@ -702,7 +702,7 @@ __global__ void k_swiglu(const float* __restrict__ gu, float* __restrict__ h, in
 }
 
 // ---------------------------------------------------------------- argmax over n floats: one block of 1024, writes {val, idx}
-__global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, int n, int idx_off, float* out_val, int* out_idx) {
+static __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, int n, int idx_off, float* out_val, int* out_idx) {
     __shared__ float bv[32]; __shared__ int bi[32];
     float v = -INFINITY; int id = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += blockDim.x) { const float xv = x[i]; if (xv > v) { v = xv; id = i; } }
@@ -727,7 +727,7 @@ __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ x, in
 // ---------------------------------------------------------------- draft candidates: top TKQ_K per TKQ_CH-chunk
 // grid ceil(n / TKQ_CH), 256 threads; ov / oi[chunk * TKQ_K + r] = r-th largest of the chunk (ids + idx_off)
 constexpr int TKQ_CH = 1024, TKQ_K = 16;
-__global__ void __launch_bounds__(256) k_topk_chunk(const float* __restrict__ x, int n, int idx_off, float* __restrict__ ov,
+static __global__ void __launch_bounds__(256) k_topk_chunk(const float* __restrict__ x, int n, int idx_off, float* __restrict__ ov,
                                                     int* __restrict__ oi) {
     __shared__ float wv[8]; __shared__ int wi[8]; __shared__ int win;
     const int t = threadIdx.x, w = t >> 5, l = t & 31, base = blockIdx.x * TKQ_CH;

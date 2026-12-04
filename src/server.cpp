@@ -1552,6 +1552,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     const bool is_strata = pack.size() > 7 && pack.compare(pack.size() - 7, 7, ".strata") == 0;
+    bool is_q4 = false;
     if (pack.empty() || (is_strata && tok_path.empty())) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
@@ -1577,22 +1578,32 @@ int main(int argc, char** argv) {
         Gguf meta;
         if (!meta.open(pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         const std::string arch = meta.get_str("general.architecture");
-        if (arch != "qwen35") { std::fprintf(stderr, "unsupported GGUF architecture '%s'\n", arch.c_str()); return 1; }
+        if (arch != "qwen35" && arch != "qwen4exp") { std::fprintf(stderr, "unsupported GGUF architecture '%s'\n", arch.c_str()); return 1; }
+        is_q4 = arch == "qwen4exp";
         if (!svc->tk.load_gguf(tok_path.empty() ? pack : tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
         if (ctx <= 0) ctx = 32768;
-        if (batch <= 0) batch = 1024;
-        if (name.empty()) name = "qwen3.8-27b";
+        if (batch <= 0) batch = is_q4 ? 2048 : 1024;
+        if (name.empty()) name = is_q4 ? "qwen4-35b-a3b" : "qwen3.8-27b";
         // the model card's sampling defaults (general.sampling.*) unless given on the command line
         if (!user_temp) svc->defaults.temperature = meta.get_float("general.sampling.temp", svc->defaults.temperature);
         if (!user_topp) svc->defaults.top_p = meta.get_float("general.sampling.top_p", svc->defaults.top_p);
         if (!user_topk) svc->defaults.top_k = (int) meta.get_int("general.sampling.top_k", svc->defaults.top_k);
         if (!user_minp) svc->defaults.min_p = meta.get_float("general.sampling.min_p", svc->defaults.min_p);
-        auto* qw = new QwLlm();
-        svc->engp.reset(qw);
-        QwOpts o;
-        o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
-        if (!qw->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
-        svc->fmt = make_qwen_format();
+        if (is_q4) {
+            auto* q4 = new Q4Llm();
+            svc->engp.reset(q4);
+            Q4Opts o;
+            o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+            if (!q4->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+            svc->fmt = make_qwen4_format();
+        } else {
+            auto* qw = new QwLlm();
+            svc->engp.reset(qw);
+            QwOpts o;
+            o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+            if (!qw->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+            svc->fmt = make_qwen_format();
+        }
     }
     svc->max_ctx = ctx; svc->vocab = svc->engp->vocab(); svc->model_name = name;
     svc->set_slots(ckpts);
@@ -1633,7 +1644,7 @@ int main(int argc, char** argv) {
     {
         struct stat st{};
         if (::stat(pack.c_str(), &st) == 0)
-            svc->cache_id = std::string(is_strata ? "inkling " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
+            svc->cache_id = std::string(is_strata ? "inkling " : is_q4 ? "qwen4 " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
                             std::to_string((long long) st.st_mtime) + " ctx " + std::to_string(ctx);
         if (!cache_dir.empty()) { svc->set_cache_dir(cache_dir, (size_t) (disk_gb * 1073741824.0)); svc->load_cache(); }
         g_cache_on = !cache_dir.empty();

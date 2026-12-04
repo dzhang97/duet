@@ -191,7 +191,7 @@ struct GV {
     int fmt_;   // host: weight format (selects the kernel)
 };
 template <int FMT>
-__global__ void __launch_bounds__(256) k_gv(GV a) {
+static __global__ void __launch_bounds__(256) k_gv(GV a) {
     extern __shared__ __align__(16) float xsh[];
     const int slot = blockIdx.y, m = blockIdx.z;
     const float* x = a.x + (size_t) m * a.xs_m + (size_t) slot * a.xs_slot;
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(256) k_gv(GV a) {
 // ---------------------------------------------------------------- MoE router: softmax over E, top k, renormalised
 // one block of 256 threads per token (E == 256). logits [M][E] -> sel [M][k], w [M][k]; shared-expert gate:
 // sg[m] = sigmoid(sgl[m]).
-__global__ void __launch_bounds__(256) k_route(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
+static __global__ void __launch_bounds__(256) k_route(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
                                               float* __restrict__ w, const float* __restrict__ sgl, float* __restrict__ sg) {
     __shared__ float red[32], pv[256];
     __shared__ int pick[16];
@@ -264,7 +264,7 @@ __global__ void __launch_bounds__(256) k_route(const float* __restrict__ logits,
 }
 // expert activations: gu [M][nslot][2F] (gate rows then up rows) -> h [M][nslot][F] = silu(g) * u * weight
 // (weight: w[m][slot] for slot < k, sg[m] for the shared slot k)
-__global__ void k_moe_act(const float* __restrict__ gu, float* __restrict__ h, int F, int k, int nslot, const float* __restrict__ w,
+static __global__ void k_moe_act(const float* __restrict__ gu, float* __restrict__ h, int F, int k, int nslot, const float* __restrict__ w,
                           const float* __restrict__ sg, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int per = nslot * F;
@@ -276,7 +276,7 @@ __global__ void k_moe_act(const float* __restrict__ gu, float* __restrict__ h, i
     h[i] = (g / (1.f + expf(-g))) * u * wt;
 }
 // sum of the slot outputs: y [M][nslot][D] -> out [M][D]
-__global__ void k_slot_sum(const float* __restrict__ y, float* __restrict__ out, int D, int nslot, int M) {
+static __global__ void k_slot_sum(const float* __restrict__ y, float* __restrict__ out, int D, int nslot, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * D) return;
     const int m = i / D, d = i % D;
@@ -289,7 +289,7 @@ __global__ void k_slot_sum(const float* __restrict__ y, float* __restrict__ out,
 // ---------------------------------------------------------------- hyper-connections
 // The residual is NS streams of D: R [M][NS][D]. Pre-mix: xn = rmsnorm per stream * gamma [NS][D] (gamma folded to 1 + w).
 // grid M, 1024 threads (one warp-group per stream)
-__global__ void __launch_bounds__(1024) k_hc_norm(const float* __restrict__ R, const float* __restrict__ gamma, float* __restrict__ xn,
+static __global__ void __launch_bounds__(1024) k_hc_norm(const float* __restrict__ R, const float* __restrict__ gamma, float* __restrict__ xn,
                                                  int D, int NS, float eps) {
     __shared__ float red[32];
     const int m = blockIdx.x;
@@ -305,7 +305,7 @@ __global__ void __launch_bounds__(1024) k_hc_norm(const float* __restrict__ R, c
     }
 }
 // lo = silu(li[0..LR) / NS) (in place); inject logits li[LR .. LR + NS) / NS stay in li. li [M][LR + NS] (or LR when no injection)
-__global__ void k_hc_lo(float* __restrict__ li, int LR, int stride, int NS, int M, bool inject) {
+static __global__ void k_hc_lo(float* __restrict__ li, int LR, int stride, int NS, int M, bool inject) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int per = LR + (inject ? NS : 0);
     if (i >= M * per) return;
@@ -315,7 +315,7 @@ __global__ void k_hc_lo(float* __restrict__ li, int LR, int stride, int NS, int 
     *p = j < LR ? v / (1.f + expf(-v)) : v;
 }
 // mixed[m][d] = mean_s xn[m][s][d] * sigmoid(gate[m][s][d])
-__global__ void k_hc_mix(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out, int D, int NS, int M) {
+static __global__ void k_hc_mix(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out, int D, int NS, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * D) return;
     const int m = i / D, d = i % D;
@@ -327,7 +327,7 @@ __global__ void k_hc_mix(const float* __restrict__ xn, const float* __restrict__
     out[i] = acc * (1.f / (float) NS);
 }
 // R[m][s][d] += 2 sigmoid(inj[m][s]) * out[m][d] (inj at li + m * stride + LR)
-__global__ void k_hc_combine(float* __restrict__ R, const float* __restrict__ out, const float* __restrict__ li, int LR, int stride,
+static __global__ void k_hc_combine(float* __restrict__ R, const float* __restrict__ out, const float* __restrict__ li, int LR, int stride,
                              int D, int NS, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * NS * D) return;
@@ -336,14 +336,14 @@ __global__ void k_hc_combine(float* __restrict__ R, const float* __restrict__ ou
     R[i] += w * out[(size_t) m * D + d];
 }
 // R[m][s][:] = x[m][:] for all streams (the token embedding)
-__global__ void k_hc_init(const float* __restrict__ x, float* __restrict__ R, int D, int NS, int M) {
+static __global__ void k_hc_init(const float* __restrict__ x, float* __restrict__ R, int D, int NS, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * NS * D) return;
     const int m = i / (NS * D), d = i % D;
     R[i] = x[(size_t) m * D + d];
 }
 // y = a + b (n floats)
-__global__ void k_add(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int n) {
+static __global__ void k_add(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + b[i];
 }
@@ -352,7 +352,7 @@ __global__ void k_add(const float* __restrict__ a, const float* __restrict__ b, 
 // Per token (grid M, 1024 threads): key [NS][D] and value [D] (projections of the gathered rows), hidden R [NS][D].
 // gate_s = sigmoid(sgn(c) sqrt(max(|c|, 1e-6))), c = <rms(key_s) kn_s, rms(R_s) qn_s> / sqrt(D); gated_s = value * gate_s;
 // G [m][NS][D] = gated, N [m][NS][D] = rms(gated_s) * cn_s (the conv input).
-__global__ void __launch_bounds__(1024) k_ple_gate(const float* __restrict__ key, const float* __restrict__ value, const float* __restrict__ R,
+static __global__ void __launch_bounds__(1024) k_ple_gate(const float* __restrict__ key, const float* __restrict__ value, const float* __restrict__ R,
                                                   const float* __restrict__ kn, const float* __restrict__ qn, const float* __restrict__ cn,
                                                   float* __restrict__ G, float* __restrict__ N, int D, int NS, float eps) {
     __shared__ float red[32];
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* __restrict__ key
 // depthwise causal conv, kernel KW, dilation DIL over C = NS * D channels, then R += G + silu(conv). Tokens m in order;
 // hist [(KW - 1) * DIL][C] holds the inputs of the previous (KW - 1) * DIL positions (oldest first) and is shifted.
 // w [C][KW] (ggml [KW, C]). One thread per channel, M tokens sequentially.
-__global__ void k_ple_conv(const float* __restrict__ N, const float* __restrict__ G, float* __restrict__ hist, const float* __restrict__ w,
+static __global__ void k_ple_conv(const float* __restrict__ N, const float* __restrict__ G, float* __restrict__ hist, const float* __restrict__ w,
                            float* __restrict__ R, int C, int KW, int DIL, int M) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -426,7 +426,7 @@ __device__ __forceinline__ float rope_dim(const float* v, int t, int n_rot, floa
     const float c = cosf(theta), sn = sinf(theta);
     return t < half ? v[i] * c - v[i + half] * sn : v[i] * sn + v[i + half] * c;
 }
-__global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
+static __global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
     __shared__ float qb[4][128], kb[128], red[4][4];
     const int t = threadIdx.x, h = t >> 7, d = t & 127, w = (t & 127) >> 5, lane = t & 31;
     const int p = *a.pos, pr = p + (a.rdelta ? *a.rdelta : 0);
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
 }
 // scores of the visible pools (only when nvis > topp): one warp per pool, qn in shared memory
 // grid (blocks, tokens): token m (blockIdx.y) at *pos + m, its q at qn + m qstride, scores at score + m sstride
-__global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn, const __half* __restrict__ pooled, const int* __restrict__ pos,
+static __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn, const __half* __restrict__ pooled, const int* __restrict__ pos,
                                                   float* __restrict__ score, int nh, int topp, int qstride, int sstride, int pos_add = 0) {
     __shared__ float q[4 * 128];
     const int m = blockIdx.y;
@@ -487,7 +487,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn,
 // key list (one block of 1024): dense (all positions <= p) when nvis <= topp, else the topp best pools (ties: lower
 // index first) and the incomplete block. keys [<= topp * 4 + 3], *nkeys.
 // grid = tokens: token m (blockIdx.x) at *pos + m, scores at score + m sstride, keys at keys + m kstride, count nkeys[m]
-__global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ score, const int* __restrict__ pos, int topp,
+static __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ score, const int* __restrict__ pos, int topp,
                                                     int* __restrict__ keys, int* __restrict__ nkeys, int sstride, int kstride, int pos_add = 0) {
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_need;
@@ -561,7 +561,7 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ s
 }
 
 // ---------------------------------------------------------------- embedding (raw Q4_K row) -> x [D]
-__global__ void __launch_bounds__(256) k_embed_q4k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D, float* __restrict__ x,
+static __global__ void __launch_bounds__(256) k_embed_q4k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D, float* __restrict__ x,
                                                   const float* __restrict__ img, int M) {
     const int m = blockIdx.x;
     const int t = tok[m];

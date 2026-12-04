@@ -33,7 +33,7 @@ __device__ __forceinline__ void p3_group_q(uint32_t a, uint32_t b, uint32_t c, i
     q[15] = (a >> 30) | ((b >> 28) & 0xC) | ((c >> 26) & 0x30);
 }
 
-__global__ void __launch_bounds__(256) k_pgemm(PGemm a) {
+static __global__ void __launch_bounds__(256) k_pgemm(PGemm a) {
     __shared__ __align__(16) __half As[2][PG_BK][PG_BM];
     __shared__ __align__(16) __half Bs[2][PG_BK][PG_BN];
     __shared__ __align__(16) float Ss[2][2][PG_BN];
@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(256) k_pgemm(PGemm a) {
 // v2: X in fp16 (Xh[m][ldx]); weights decode two at a time to fp16 with the 0x6400 magic, the int8 sub-block scale folded
 // in: w' = (q - 32) * sc / 4096 (one fp16 rounding), partials flushed per FL k (FL = 32: one flush per chunk) with d * 4096.
 template <int FL, int FMT = 0>
-__global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restrict__ Xh) {
+static __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restrict__ Xh) {
     __shared__ __align__(16) __half As[2][PG_BK][PG_BM];
     __shared__ __align__(16) __half Bs[2][PG_BK][PG_BN];
     __shared__ __align__(16) float Ds[2][PG_BN];
@@ -235,7 +235,7 @@ __global__ void __launch_bounds__(256) k_pgemm2(PGemm a, const __half* __restric
 }
 // v4: block 128 tokens x 128 rows, 256 threads, thread tile 8 tokens x 8 rows; FL-k fp16 partials; native half decode.
 template <int FL, int FMT = 0>
-__global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restrict__ Xh) {
+static __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restrict__ Xh) {
     constexpr int BM = 128, BN = 128, BK = 32;
     __shared__ __align__(16) __half As[2][BK][BM];
     __shared__ __align__(16) __half Bs[2][BK][BN];
@@ -364,7 +364,7 @@ __global__ void __launch_bounds__(256) k_pgemm4(PGemm a, const __half* __restric
 // small chunks (M <= 16): 16 tokens x 128 rows per block, thread tile 1 token x 8 rows; same weight decode / flush per
 // 32 k as k_pgemm2 (identical numerics), streaming-bound.
 template <int FMT = 0>
-__global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restrict__ Xh) {
+static __global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restrict__ Xh) {
     constexpr int BM = 16, BN = 128;
     __shared__ __align__(16) __half As[2][32][BM];
     __shared__ __align__(16) __half Bs[2][32][BN];
@@ -456,7 +456,7 @@ __global__ void __launch_bounds__(256) k_pgemm_s(PGemm a, const __half* __restri
         }
     }
 }
-__global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+static __global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
     const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i + 3 < n) {
         const float4 v = *(const float4*) (x + i);
@@ -466,7 +466,7 @@ __global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, s
 }
 
 // f32 weights (small matrices): block (256 threads) per (row, token): Y[m][r] = <X[m], W[r]>
-__global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, int rows, const float* __restrict__ X, int ldx, int K, int M, float* __restrict__ Y) {
+static __global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, int rows, const float* __restrict__ X, int ldx, int K, int M, float* __restrict__ Y) {
     __shared__ float red[32];
     const int r = blockIdx.x, m = blockIdx.y;
     float s = 0.f;
@@ -480,7 +480,7 @@ __global__ void __launch_bounds__(256) k_gemm_f32(const float* __restrict__ W, i
 
 // ---------------------------------------------------------------- embedding of M tokens (grid M) + rmsnorm
 // tok < 0: row (-tok - 1) of img (a picture's embedding row, [D] fp32 in mapped host memory) instead of the table
-__global__ void __launch_bounds__(256) k_embed_q6k_m(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
+static __global__ void __launch_bounds__(256) k_embed_q6k_m(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D,
                                                     float* __restrict__ X, float* __restrict__ XN, const float* __restrict__ w, float eps,
                                                     const float* __restrict__ img = nullptr) {
     __shared__ float red[32];
@@ -527,7 +527,7 @@ __global__ void __launch_bounds__(256) k_embed_q6k_m(const uint8_t* __restrict__
 
 // X[m] += (P[m] (+ P2[m]) + R[m]); XN[m] = rmsnorm(X[m]) * w. grid M, 256 threads. The own partial is summed first so
 // that both GPUs add the same two values (in either order).
-__global__ void __launch_bounds__(256) k_res_norm_m(float* __restrict__ X, const float* __restrict__ P, const float* __restrict__ P2,
+static __global__ void __launch_bounds__(256) k_res_norm_m(float* __restrict__ X, const float* __restrict__ P, const float* __restrict__ P2,
                                                    const float* __restrict__ R, float* __restrict__ XN, const float* __restrict__ w, int D, float eps) {
     __shared__ float red[32];
     const size_t o = (size_t) blockIdx.x * D;
@@ -546,7 +546,7 @@ __global__ void __launch_bounds__(256) k_res_norm_m(float* __restrict__ X, const
 // X[m] += P[m] + peer P[m]; XN[m] = rmsnorm(X[m]) * w. seq is a host counter (strictly increasing per call).
 struct ArMArgs { const float* P; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
                  unsigned seq; int buf; int D; int maxM; float* X; float* XN; const float* w; float eps; };
-__global__ void __launch_bounds__(256) k_ar_res_norm_m(ArMArgs a) {
+static __global__ void __launch_bounds__(256) k_ar_res_norm_m(ArMArgs a) {
     __shared__ float red[32];
     const int m = blockIdx.x;
     const size_t o = (size_t) m * a.D;
@@ -576,7 +576,7 @@ __global__ void __launch_bounds__(256) k_ar_res_norm_m(ArMArgs a) {
     for (int i = threadIdx.x; i < a.D; i += blockDim.x) a.XN[o + i] = (a.X[o + i] * scale) * a.w[i];
 }
 // MTP inputs: Y[m] = rmsnorm(m == 0 ? first : rows[m - 1]) * w   (grid M, 256 threads)
-__global__ void __launch_bounds__(256) k_rows_norm(const float* __restrict__ first, const float* __restrict__ rows, int M, int D,
+static __global__ void __launch_bounds__(256) k_rows_norm(const float* __restrict__ first, const float* __restrict__ rows, int M, int D,
                                                   float* __restrict__ Y, const float* __restrict__ w, float eps) {
     __shared__ float red[32];
     const int m = blockIdx.x;
@@ -588,7 +588,7 @@ __global__ void __launch_bounds__(256) k_rows_norm(const float* __restrict__ fir
     for (int i = threadIdx.x; i < D; i += blockDim.x) Y[(size_t) m * D + i] = (x[i] * scale) * w[i];
 }
 // own partial sum (when two K halves were used) before the exchange
-__global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size_t n) {
+static __global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) P[i] += P2[i];
 }
@@ -596,7 +596,7 @@ __global__ void k_add2(float* __restrict__ P, const float* __restrict__ P2, size
 // ---------------------------------------------------------------- Gated DeltaNet over a chunk
 // conv: one thread per channel, sequential over the M tokens; QKV[m][C] -> OUT[m][C]; history (3 x C) advances.
 // snap (0 < snap <= M): the history after `snap` tokens is also written to snap_hist
-__global__ void k_gdn_conv_m(const float* __restrict__ QKV, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ OUT, int C, int M,
+static __global__ void k_gdn_conv_m(const float* __restrict__ QKV, float* __restrict__ hist, const float* __restrict__ w, float* __restrict__ OUT, int C, int M,
                              int snap = 0, float* __restrict__ snap_hist = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -617,7 +617,7 @@ __global__ void k_gdn_conv_m(const float* __restrict__ QKV, float* __restrict__ 
 // QKVc[m][C] conv outputs, Z[m][nvh*128], AL/BE[m][nvh]; Y[m][nvh*128].
 struct GdnScanArgs { const float* qkv; const float* z; const float* alpha; const float* beta; const float* dt; const float* A;
                      const float* norm_w; float* S; float* y; int nkh; int nvh; int C; int M; float eps; };
-__global__ void __launch_bounds__(512) k_gdn_scan(GdnScanArgs a) {
+static __global__ void __launch_bounds__(512) k_gdn_scan(GdnScanArgs a) {
     __shared__ float q[128], k[128], part[4][128], red[32];
     const int h = blockIdx.x, t = threadIdx.x, j = t & 127, qq = t >> 7;
     const int kh = h % a.nkh;
@@ -674,7 +674,7 @@ __global__ void __launch_bounds__(512) k_gdn_scan(GdnScanArgs a) {
 struct GdnPrepArgs { const float* qkv; const float* alpha; const float* beta; const float* dt; const float* A;
                      float* qn; float* kn; float2* db; int nkh; int nvh; int C; float eps; };
 // grid (M, nkh), 128 threads
-__global__ void __launch_bounds__(128) k_gdn_prep_m(GdnPrepArgs a) {
+static __global__ void __launch_bounds__(128) k_gdn_prep_m(GdnPrepArgs a) {
     __shared__ float red[32];
     const int m = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     const float* row = a.qkv + (size_t) m * a.C;
@@ -694,7 +694,7 @@ __global__ void __launch_bounds__(128) k_gdn_prep_m(GdnPrepArgs a) {
 }
 struct GdnScan2Args { const float* qn; const float* kn; const float2* db; const float* qkv; float* S; float* o; int nkh; int nvh; int C; int M;
                       int snap; float* snap_S; };   // snap (0 < snap <= M): state after `snap` tokens also to snap_S
-__global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
+static __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
     __shared__ float q[2][128], k[2][128], part[2][4][128];
     const int h = blockIdx.x, t = threadIdx.x, j = t & 127, qq = t >> 7;
     const int kh = h % a.nkh;
@@ -745,7 +745,7 @@ __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
     for (int r = 0; r < 32; ++r) S[(qq * 32 + r) * 128 + j] = s[r];
 }
 // y = rmsnorm(o) * w * silu(z), grid (M, nvh), 128 threads; in place on o -> y allowed
-__global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w,
+static __global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w,
                                                   float* __restrict__ y, int nvh, float eps, int sig_gate = 0) {
     __shared__ float red[32];
     const int m = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
@@ -766,7 +766,7 @@ struct AttPrepMArgs { const float* qg; const float* kk; const float* vv; const f
                       const int* rdelta;   // rope position = pos0 + m + *rdelta (null: 0) ...
                       const int* rpos;     // ... or, when set, the M-RoPE positions rpos[3 m ..] (cache rows stay pos0 + m)
                       int rsec; };
-__global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
+static __global__ void __launch_bounds__(256) k_att_prep_m(AttPrepMArgs a) {
     __shared__ float red[32], buf[256];
     const int m = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     const bool isq = h < a.nqh;
@@ -812,7 +812,7 @@ __device__ __forceinline__ uint4 kv8_half8(uint2 b, __half scale) {
 }
 constexpr int FA_BQ = 16, FA_BK = 16;
 struct FAttnArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; const float* qg; float* out; int pos0; int M; int nqh; int nkv; int ctx; float scale; };
-__global__ void __launch_bounds__(128) k_fattn(FAttnArgs a) {
+static __global__ void __launch_bounds__(128) k_fattn(FAttnArgs a) {
     __shared__ __align__(16) float Qs[FA_BQ][256];
     __shared__ __align__(16) __half Ks[FA_BK][256 + 8];
     __shared__ __align__(16) __half Vs[FA_BK][256 + 8];
@@ -906,7 +906,7 @@ __global__ void __launch_bounds__(128) k_fattn(FAttnArgs a) {
     }
 }
 
-__global__ void k_swiglu_m(const float* __restrict__ G, const float* __restrict__ U, float* __restrict__ H, size_t n) {
+static __global__ void k_swiglu_m(const float* __restrict__ G, const float* __restrict__ U, float* __restrict__ H, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = G[i], u = U[i];

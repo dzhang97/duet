@@ -75,7 +75,7 @@ struct GA {
     int ksplit; size_t zstride;   // split K (ksplit > 1): blockIdx.z covers K / ksplit columns, output at Y + z zstride
 };
 template <int FMT, int BM, int BN>
-__global__ void __launch_bounds__(256) k_gemm(GA a) {
+static __global__ void __launch_bounds__(256) k_gemm(GA a) {
     constexpr int TM = BM / 16, TN = BN / 16, BK = 32;
     __shared__ __align__(16) float Xs[BK][BM + 4];
     __shared__ __align__(16) float Ws[BK][BN + 4];
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(256) k_gemm(GA a) {
 // (half sub-blocks), two shared-memory stages: the next step's X and dequantised W are produced while the current one
 // is multiplied.
 template <int FMT, int BM>
-__global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
+static __global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
     constexpr int BN = 128, TM = BM / 16, BK = 16;
     __shared__ __align__(16) float Xs[2][BM][BK + 1];
     __shared__ __align__(16) float Ws[2][BK][BN + 4];
@@ -249,7 +249,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
 }
 
 // sum of split-K partials: y[i] = sum_z part[z zs + i] over the M x N output (ld ldy)
-__global__ void k_sum_splits(const float* __restrict__ part, float* __restrict__ y, int M, int N, int ldy, int ks, size_t zs) {
+static __global__ void k_sum_splits(const float* __restrict__ part, float* __restrict__ y, int M, int N, int ldy, int ks, size_t zs) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * N) return;
     const size_t o = (size_t) (i / N) * ldy + i % N;
@@ -260,12 +260,12 @@ __global__ void k_sum_splits(const float* __restrict__ part, float* __restrict__
 
 // ---------------------------------------------------------------- MoE grouping
 // counts per expert of the (token, slot) pairs sel[M][k]
-__global__ void k_moe_count(const int* __restrict__ sel, int n, int* __restrict__ cnt) {
+static __global__ void k_moe_count(const int* __restrict__ sel, int n, int* __restrict__ cnt) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) atomicAdd(&cnt[sel[i]], 1);
 }
 // offsets, cursors, and the tile table (one block of 256 threads, E <= 256)
-__global__ void k_moe_scan(const int* __restrict__ cnt, int E, int BM, int* __restrict__ off, int* __restrict__ cur, int2* __restrict__ tiles,
+static __global__ void k_moe_scan(const int* __restrict__ cnt, int E, int BM, int* __restrict__ off, int* __restrict__ cur, int2* __restrict__ tiles,
                            int* __restrict__ ntiles) {
     __shared__ int c[256], tl[256];
     const int t = threadIdx.x;
@@ -282,12 +282,12 @@ __global__ void k_moe_scan(const int* __restrict__ cnt, int E, int BM, int* __re
         off[E] = o; *ntiles = nt;
     }
 }
-__global__ void k_moe_scatter(const int* __restrict__ sel, int n, int* __restrict__ cur, int* __restrict__ list) {
+static __global__ void k_moe_scatter(const int* __restrict__ sel, int n, int* __restrict__ cur, int* __restrict__ list) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) list[atomicAdd(&cur[sel[i]], 1)] = i;
 }
 // pair activations: GU[pair][2F] -> H[pair][F] = silu(g) u w[pair]; n pairs. w null: weight wtok[pair] (shared expert)
-__global__ void k_pair_act(const float* __restrict__ gu, float* __restrict__ h, int F, int n, const float* __restrict__ w) {
+static __global__ void k_pair_act(const float* __restrict__ gu, float* __restrict__ h, int F, int n, const float* __restrict__ w) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * F) return;
     const int p = i / F, f = i % F;
@@ -295,7 +295,7 @@ __global__ void k_pair_act(const float* __restrict__ gu, float* __restrict__ h, 
     h[i] = (g / (1.f + expf(-g))) * u * w[p];
 }
 // P[m][d] = sum_j YE[m k + j][d] + YS[m][d]
-__global__ void k_moe_sum(const float* __restrict__ ye, const float* __restrict__ ys, float* __restrict__ out, int D, int k, int M) {
+static __global__ void k_moe_sum(const float* __restrict__ ye, const float* __restrict__ ys, float* __restrict__ out, int D, int k, int M) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * D) return;
     const int m = i / D, d = i % D;
@@ -304,14 +304,14 @@ __global__ void k_moe_sum(const float* __restrict__ ye, const float* __restrict_
     out[i] = acc + ys[i];
 }
 // out = a + b
-__global__ void k_add_m(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n) {
+static __global__ void k_add_m(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
 }
 
 // ---------------------------------------------------------------- indexer over a chunk
 // q heads (normed, rotated) per token: grid M, 512 threads. IQ [M][nh][128] -> QN
-__global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, const float* __restrict__ qnw, float* __restrict__ qn, int nh, int pos0,
+static __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, const float* __restrict__ qnw, float* __restrict__ qn, int nh, int pos0,
                                                 const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps) {
     __shared__ float qb[4][128], red[4][4];
     const int m = blockIdx.x, t = threadIdx.x, h = t >> 7, d = t & 127, w = d >> 5, lane = t & 31;
@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, c
 }
 // pools completed by the chunk (positions pos0 .. pos0 + M - 1): grid = number of such pools, 128 threads. Members before
 // pos0 come from the ring (raw keys of the previous incomplete block, slot p % 4), the others from IK [M][128].
-__global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik, const float* __restrict__ ring, const float* __restrict__ knw,
+static __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik, const float* __restrict__ ring, const float* __restrict__ knw,
                                                    __half* __restrict__ pooled, int pos0, int M, const int* __restrict__ rdelta, int n_rot,
                                                    float theta_scale, float eps) {
     __shared__ float kb[128], red[4];
@@ -350,7 +350,7 @@ __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik
     pooled[(size_t) b * 128 + t] = __float2half(rope_dim(kb, t, n_rot, theta_scale, pr));
 }
 // ring <- raw keys of the chunk's trailing incomplete block (one block, 128 threads)
-__global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M) {
+static __global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M) {
     const int end = pos0 + M, t = threadIdx.x;
     for (int p = (end >> 2) << 2; p < end; ++p) if (p >= pos0) ring[(p & 3) * 128 + t] = ik[(size_t) (p - pos0) * 128 + t];
 }

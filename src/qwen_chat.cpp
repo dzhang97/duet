@@ -212,6 +212,94 @@ bool render_qwen(const Tokenizer& tk, const JV& messages_in, const JV& tools, co
     return true;
 }
 
+// Qwen4 (35B-A3B template): an opening system block "Reasoning effort is set to E." (+ tools), then every message as its
+// own block (system / user / assistant / tool), <think>reasoning</think> glued to the text, efforts xhigh / high / low / off
+bool render_qwen4(const Tokenizer& tk, const JV& messages_in, const JV& tools, const JV& effort_in, std::vector<int32_t>& out,
+                  std::string& err, std::string* text_out) {
+    out.clear();
+    if (!messages_in.is_arr() || messages_in.a.empty()) { err = "No messages provided."; return false; }
+    std::string effort = "high";
+    if (effort_in.is_str()) {
+        const std::string e = effort_in.s;
+        if (e == "none" || e == "off") effort = "off";
+        else if (e == "minimal" || e == "low") effort = "low";
+        else if (e == "medium" || e == "high") effort = "high";
+        else if (e == "xhigh" || e == "max") effort = "xhigh";
+        else { err = "Unexpected reasoning effort " + e + ". Supported: none, low, medium, high, xhigh."; return false; }
+    } else if (effort_in.is_num()) {
+        const double v = effort_in.as_num();
+        effort = v <= 0 ? "off" : v < 0.34 ? "low" : v < 0.8 ? "high" : "xhigh";
+    } else if (effort_in.kind == JV::Bool) {
+        effort = effort_in.b ? "high" : "off";
+    }
+    Builder B(tk, out, text_out);
+    B.lit("<|im_start|>system\nReasoning effort is set to " + effort + ".");
+    if (tools.is_arr() && !tools.a.empty()) {
+        B.lit("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures "
+              "within <tools></tools> XML tags:\n<tools>\n");
+        for (const JV& t : tools.a) {
+            JV w = t;
+            if (!(t["type"].is_str() && t["type"].s == "function" && t["function"].is_obj())) {
+                w = JV::obj();
+                w.set("type", JV::str("function"));
+                w.set("function", t["function"].is_obj() ? t["function"] : t);
+            }
+            B.txt(w.dump(false));
+            B.lit("\n");
+        }
+        B.lit("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+              "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    B.lit("<|im_end|>\n");
+    for (const JV& m : messages_in.a) {
+        std::string role = m["role"].is_str() ? m["role"].s : "";
+        if (role == "developer") role = "system";
+        std::string content;
+        if (role == "system" || role == "user") {
+            if (!content_text(m["content"], role == "system", content, err)) return false;
+            B.lit("<|im_start|>" + role + "\n"); B.txt(content); B.lit("<|im_end|>\n");
+        } else if (role == "assistant") {
+            if (!content_text(m["content"], false, content, err)) return false;
+            std::string rc;
+            if (m["reasoning_content"].is_str()) rc = m["reasoning_content"].s;
+            else if (m["reasoning"].is_str()) rc = m["reasoning"].s;
+            rc = trim(rc);
+            B.lit("<|im_start|>assistant\n<think>");
+            if (effort == "off" && rc.empty()) B.lit("</think>");
+            else { B.txt(rc); B.lit("</think>"); }
+            B.txt(trim(content));
+            const JV& tcs = m["tool_calls"];
+            if (tcs.is_arr()) {
+                for (const JV& tc0 : tcs.a) {
+                    const JV& tc = tc0["function"].is_obj() ? tc0["function"] : tc0;
+                    B.lit("<tool_call>\n<function="); B.txt(tc["name"].is_str() ? tc["name"].s : ""); B.lit(">\n");
+                    JV args = tc["arguments"];
+                    if (args.is_str() && !args.s.empty()) {
+                        try { args = JV::parse(args.s); } catch (...) { err = "tool call arguments are not valid JSON"; return false; }
+                    }
+                    if (args.is_obj())
+                        for (const auto& kv : args.o) {
+                            B.lit("<parameter="); B.txt(kv.first); B.lit(">\n");
+                            B.txt(kv.second.is_str() ? kv.second.s : kv.second.dump(false));
+                            B.lit("\n</parameter>\n");
+                        }
+                    B.lit("</function>\n</tool_call>");
+                }
+            }
+            B.lit("<|im_end|>\n");
+        } else if (role == "tool") {
+            if (!content_text(m["content"], false, content, err)) return false;
+            B.lit("<|im_start|>tool\n"); B.txt(content); B.lit("\n<|im_end|>\n");
+        } else {
+            err = "Unexpected message role " + role + ". Supported roles are system, developer, user, assistant and tool.";
+            return false;
+        }
+    }
+    B.lit(effort == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>");
+    B.finish();
+    return true;
+}
+
 namespace {
 
 // ---------------------------------------------------------------- output parser
@@ -406,6 +494,28 @@ public:
     }
 };
 
+class Qwen4Format : public QwenFormat {
+public:
+    const char* name() const override { return "qwen4"; }
+    bool render(const Tokenizer& tk, const JV& messages, const JV& tools, const JV& effort, std::vector<int32_t>& out,
+                std::string& err) const override {
+        return render_qwen4(tk, messages, tools, effort, out, err);
+    }
+    // the cacheable prefix: every leading system block (the effort / tools block, then the request's system messages)
+    size_t prefix_end(const Tokenizer& tk, const std::vector<int32_t>& prompt) const override {
+        const int32_t s = tk.special("<|im_start|>");
+        if (prompt.size() < 3 || prompt[0] != s) return 0;
+        size_t last = 0;
+        for (size_t k = 1; k + 1 < prompt.size(); ++k) {
+            if (prompt[k] != s) continue;
+            if (tk.decode(prompt[k + 1]).compare(0, 6, "system") != 0) return k;
+            last = k;
+        }
+        (void) last;
+        return 0;
+    }
+};
+
 // ---------------------------------------------------------------- Inkling (chat.h) behind the same interface
 class InklingParser : public ChatParser {
 public:
@@ -438,5 +548,6 @@ public:
 
 std::unique_ptr<ChatFormat> make_inkling_format() { return std::unique_ptr<ChatFormat>(new InklingFormat); }
 std::unique_ptr<ChatFormat> make_qwen_format() { return std::unique_ptr<ChatFormat>(new QwenFormat); }
+std::unique_ptr<ChatFormat> make_qwen4_format() { return std::unique_ptr<ChatFormat>(new Qwen4Format); }
 
 }  // namespace duet

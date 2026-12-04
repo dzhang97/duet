@@ -39,6 +39,8 @@ struct Q4Config {
 struct Q4Opts {
     int max_ctx = 8192;
     int max_batch = 2048;     // prefill chunk (tokens)
+    int max_checkpoints = 4;
+    size_t park_bytes = 0;    // pinned host memory for parked sequences (0: none)
     bool graphs = true;
     bool verbose = true;
 };
@@ -58,6 +60,23 @@ public:
     // n-gram rows of token `tok` at `pos` given the tokens before it (host; exposed for tests)
     void ple_rows(int32_t tok, int pos, int32_t* rows) const;
     void dump_print();   // Q4_DUMP: intermediate sums
+    // pictures: prompt tokens < 0 read row (-t - 1) of `rows` ([n][D] fp32, pinned host memory mapped for the GPUs)
+    void set_image_rows(const float* rows);
+    void set_rope_delta(int delta);
+    // checkpoints / parking: as QwEngine (recurrent state = GDN conv + state, n-gram conv history, indexer ring, and the
+    // two tokens before the position; KV and pooled indexer keys of [0, pos) are append-only)
+    bool save_checkpoint(int slot, int pos, std::string& err);
+    bool restore_checkpoint(int slot, int& pos, std::string& err);
+    int park_checkpoint(int slot, std::string& err);
+    bool restore_parked(int id, int& pos, std::string& err);
+    bool parked_alive(int id) const;
+    void drop_parked(int id);
+    bool parked_data(int id, const void*& data, size_t& bytes, int& pos) const;
+    int import_parked(const void* data, size_t bytes, int pos, std::string& err);
+    void set_park_evict(bool on);
+    size_t park_record_bytes(int pos) const;
+    bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err);
+    bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err);
 
 private:
     struct Impl;

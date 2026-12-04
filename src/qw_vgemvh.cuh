@@ -88,7 +88,7 @@ __device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<ui
 constexpr int VH_NCH = 32, VH_MAXSPLIT = 12;
 __host__ __device__ inline int vh_c0(int ldc, int sp, int ns) { return (int) ((long) ldc * sp / ns); }
 template <int FMT>
-__global__ void __launch_bounds__(32) k_vstage(const float* __restrict__ x, int ldx, int K, int M, int ns, uint4* __restrict__ img,
+static __global__ void __launch_bounds__(32) k_vstage(const float* __restrict__ x, int ldx, int K, int M, int ns, uint4* __restrict__ img,
                                                float* __restrict__ tsc) {
     const int sp = blockIdx.x, m = blockIdx.y, cc = threadIdx.x;
     const int ldc = K >> 5, c0 = vh_c0(ldc, sp, ns), nchs = vh_c0(ldc, sp + 1, ns) - c0;
@@ -186,7 +186,7 @@ __device__ __forceinline__ __half2 vh_dot(const __half2 (&h)[16], const uint4& x
     return __hadd2(s, t);
 }
 template <int FMT, int MT, int MODE = 0>   // MODE (benchmarks): 1 synthesised weights, 3 prologue only
-__global__ void __launch_bounds__(256, 2) k_vgemvh(VGemvH a) {
+static __global__ void __launch_bounds__(256, 2) k_vgemvh(VGemvH a) {
     constexpr int TR = MT <= 1 ? 2 : MT <= 2 ? 4 : MT <= 4 ? 8 : 16;   // 2 rows x tokens, padded to a power of 2
     extern __shared__ uint4 vxs[];   // [MT][4][VH_NCH]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(256, 2) k_vgemvh(VGemvH a) {
 }
 // y_seg[m][row] = sum over splits of Yp[split][m][row]; grid (ceil(total / 256), M)
 struct VSumH { float* y[QG_MAXSEG]; int start[QG_MAXSEG + 1]; int nseg; int total; int M; int nsplit; const float* Yp; };
-__global__ void __launch_bounds__(256) k_vsumh(VSumH a) {
+static __global__ void __launch_bounds__(256) k_vsumh(VSumH a) {
     const int row = blockIdx.x * 256 + threadIdx.x, m = blockIdx.y;
     if (row >= a.total) return;
     float s = 0.f;

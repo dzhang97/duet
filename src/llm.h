@@ -8,6 +8,7 @@
 
 #include "ink_engine.h"
 #include "qw_engine.h"
+#include "q4_engine.h"
 
 namespace duet {
 
@@ -137,6 +138,31 @@ public:
     bool draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) override {
         return e.draft_topk(t, pos, i, k, out, err);
     }
+};
+
+class Q4Llm : public LlmEngine {
+public:
+    Q4Engine e;
+    int vocab() const override { return e.config().vocab; }
+    int embed_width() const override { return e.config().D; }
+    void set_image_rows(const float* rows) override { e.set_image_rows(rows); }
+    void set_rope_delta(int d) override { e.set_rope_delta(d); }
+    bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
+    bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
+    int32_t last_argmax() override { return e.last_argmax(); }
+    void reset() override { e.reset(); }
+    bool save_checkpoint(int s, int pos, std::string& err) override { return e.save_checkpoint(s, pos, err); }
+    bool restore_checkpoint(int s, int& pos, std::string& err) override { return e.restore_checkpoint(s, pos, err); }
+    int park_checkpoint(int s, std::string& err) override { return e.park_checkpoint(s, err); }
+    bool restore_parked(int id, int& pos, std::string& err) override { return e.restore_parked(id, pos, err); }
+    bool parked_alive(int id) const override { return e.parked_alive(id); }
+    void drop_parked(int id) override { e.drop_parked(id); }
+    bool parked_data(int id, const void*& d, size_t& n, int& pos) const override { return e.parked_data(id, d, n, pos); }
+    int import_parked(const void* d, size_t n, int pos, std::string& err) override { return e.import_parked(d, n, pos, err); }
+    void set_park_evict(bool on) override { e.set_park_evict(on); }
+    size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
+    bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
+    bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
 };
 
 }  // namespace duet
