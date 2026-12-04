@@ -336,6 +336,7 @@ struct Q4Engine::Impl {
         float* SPL = nullptr;   // split-K partials
         float* amx_part = nullptr; unsigned* amx_cnt = nullptr;   // k_argmax2 scratch
         float* LIP = nullptr;   // split-K partials of the hyper-connection down projection (fused path)
+        int* rposA = nullptr;   // [ctx][3] M-RoPE positions (written by prefill chunks that carry them)
         unsigned *selh1 = nullptr, *selh2 = nullptr, *selh3 = nullptr, *selthr = nullptr; int* selcnt = nullptr;   // multi-block top-k
         // LM head in the p3 layout (Q6_K heads): decode / draft / prefill via k_qgemv, verify via k_vgemv + k_vsum (Yp)
         uint4* h3A = nullptr; uint2* h3B = nullptr; uint16_t* h3S = nullptr; float* h3D = nullptr; float* Yp = nullptr;
@@ -864,6 +865,7 @@ struct Q4Engine::Impl {
             s.am_val = dalloc<float>(1, s.bytes); s.am_idx = dalloc<int>(1, s.bytes);
             s.recv = dalloc<float>(2 * D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
+            if (c.rope_sec[0] > 0) s.rposA = dalloc<int>((size_t) 3 * ctx, s.bytes);   // M-RoPE positions of picture prompts
             if (c.idx_nh > 0) {
                 s.iqv = dalloc<float>(c.idx_nh * 128 + 128, s.bytes); s.ikv = s.iqv + c.idx_nh * 128; s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
                 s.pooled = dalloc<__half>((size_t) n_attn_all() * (ctx / 4) * 128, s.bytes);
@@ -1347,6 +1349,7 @@ struct Q4Engine::Impl {
         qk::AttPrepMArgs pa{nullptr, s.KK, s.VV, nullptr, L.k_norm, nullptr, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0, 0, nkv_l,
                             c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
         pa.rdelta = s.rdelta;
+        if (chunk_rpos) { pa.rpos = s.rposA + (size_t) 3 * pos0; pa.rsec = rsec_packed(); }
         qk::k_att_prep_m<<<dim3(n, nkv_l), 256, 0, s.st>>>(pa);
         if (c.idx_nh > 0) {
             mm(s, L.ik, s.MIX, D, s.IK, 128, n);
@@ -1354,7 +1357,7 @@ struct Q4Engine::Impl {
             float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
             if (npool > 0)
                 q4k::k_idx_pool_m<<<npool, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, pos0, n, s.rdelta,
-                                                           c.n_rot, theta_scale, c.eps);
+                                                           c.n_rot, theta_scale, c.eps, nullptr, chunk_rpos ? s.rposA : nullptr, rsec_packed());
             q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, pos0, n);
         }
     }
@@ -1921,6 +1924,7 @@ struct Q4Engine::Impl {
             qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0, nqh_l, nkv_l,
                                 c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
             pa.rdelta = s.rdelta;
+            if (chunk_rpos) { pa.rpos = s.rposA + (size_t) 3 * pos0; pa.rsec = rsec_packed(); }
             qk::k_att_prep_m<<<dim3(M, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
             const int topp = c.idx_nh > 0 ? c.idx_topk / c.idx_kp : 1 << 30;
             if (c.idx_nh > 0) {
@@ -1928,11 +1932,13 @@ struct Q4Engine::Impl {
                 gemm(s, L.iq, s.MIX, D, s.IQ, c.idx_nh * 128, M);
                 gemm(s, L.ik, s.MIX, D, s.IK, 128, M);
                 if (vmode) QCK(cudaMemcpyAsync(s.RIK + (size_t) L.attn_idx * VMAX * 128, s.IK, (size_t) M * 128 * 4, cudaMemcpyDeviceToDevice, s.st));
-                q4k::k_idx_q_m<<<M, 512, 0, s.st>>>(s.IQ, L.iqn, s.IQN, c.idx_nh, pos0, s.rdelta, c.n_rot, theta_scale, c.eps);
+                q4k::k_idx_q_m<<<M, 512, 0, s.st>>>(s.IQ, L.iqn, s.IQN, c.idx_nh, pos0, s.rdelta, c.n_rot, theta_scale, c.eps, nullptr,
+                                                    chunk_rpos ? s.rposA + (size_t) 3 * pos0 : nullptr, rsec_packed());
                 const int npool = (pos0 + M) / 4 - pos0 / 4;
                 float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
                 if (npool > 0)
-                    q4k::k_idx_pool_m<<<npool, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + pl_off, pos0, M, s.rdelta, c.n_rot, theta_scale, c.eps);
+                    q4k::k_idx_pool_m<<<npool, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + pl_off, pos0, M, s.rdelta, c.n_rot, theta_scale, c.eps,
+                                                               nullptr, chunk_rpos ? s.rposA : nullptr, rsec_packed());
                 q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, pos0, M);
             }
             if ((pos0 + M) / 4 <= topp || dense_only) {
@@ -2049,6 +2055,11 @@ struct Q4Engine::Impl {
             for (int i = 0; i < M; ++i) ple_gather(tokens[i], pos0 + i, h_ple_m + (size_t) i * D, true);
         }
         if (std::getenv("Q4_TIME")) std::fprintf(stderr, "[q4] chunk %d @%d: n-gram gather %.1f ms\n", M, pos0, 1e3 * (now_s() - tg0));
+        if (chunk_rpos)
+            for (int g = 0; g < NG; ++g) {
+                QCK(cudaSetDevice(sh[g].dev));
+                QCK(cudaMemcpyAsync(sh[g].rposA + (size_t) 3 * pos0, chunk_rpos, (size_t) M * 3 * 4, cudaMemcpyHostToDevice, sh[g].st));
+            }
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
@@ -2083,6 +2094,9 @@ struct Q4Engine::Impl {
         }
     }
     const float* img_rows = nullptr;
+    // picture prompts: the current prefill chunk's M-RoPE positions (host, [M][3]) or null
+    const int32_t* chunk_rpos = nullptr;
+    int rsec_packed() const { return c.rope_sec[0] | (c.rope_sec[1] << 8) | (c.rope_sec[2] << 16); }
 
     void dump_print() {
         for (const auto& e : dsum) std::fprintf(stderr, "[dump] %-24s sum = %.6f\n", e.first.c_str(), e.second);
@@ -2217,22 +2231,31 @@ Q4Engine::~Q4Engine() = default;
 bool Q4Engine::load(const std::string& path, const Q4Opts& opts, std::string& err) { return p_->load(path, opts, err); }
 const Q4Config& Q4Engine::config() const { return p_->c; }
 bool Q4Engine::decode(int32_t token, int pos, float* logits, std::string& err) {
+    if (token < 0 || token >= p_->c.vocab) { err = "decode: token " + std::to_string(token) + " outside the vocabulary"; return false; }
+
     if (pos < 0 || pos >= p_->o.max_ctx) { err = "position out of range"; return false; }
     try { p_->run_token(token, pos); p_->fetch(logits); } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
-bool Q4Engine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
+bool Q4Engine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, const int32_t* rpos) {
     if (n <= 0) { err = "empty prefill"; return false; }
     if (pos < 0 || pos + n > p_->o.max_ctx) { err = "context full"; return false; }
+    bool pict = false;
+    for (int i = 0; i < n && !pict; ++i) pict = tokens[i] < 0;
+    if (pict && !p_->img_rows) { err = "picture tokens without picture rows"; return false; }
+    if (rpos && !p_->c.rope_sec[0]) { err = "this model has no M-RoPE sections"; return false; }
     try {
-        if (n == 1) { p_->run_token(tokens[0], pos); p_->fetch(logits); return true; }
+        // positions carried (picture prompts): every chunk through the batched path, which applies them
+        if (n == 1 && !rpos) { p_->run_token(tokens[0], pos); p_->fetch(logits); return true; }
         for (int i = 0; i < n; i += p_->o.max_batch) {
             const int m = std::min(p_->o.max_batch, n - i);
-            if (m == 1) p_->run_token(tokens[i], pos + i);
+            p_->chunk_rpos = rpos ? rpos + (size_t) 3 * i : nullptr;
+            if (m == 1 && !rpos) p_->run_token(tokens[i], pos + i);
             else p_->prefill_chunk(tokens + i, m, pos + i);
         }
+        p_->chunk_rpos = nullptr;
         p_->fetch(logits);
-    } catch (const std::exception& e) { err = e.what(); return false; }
+    } catch (const std::exception& e) { p_->chunk_rpos = nullptr; err = e.what(); return false; }
     return true;
 }
 int32_t Q4Engine::last_argmax() { return p_->last_am; }
@@ -2293,6 +2316,8 @@ bool Q4Engine::prepare_speculative(std::string& err) {
 }
 int Q4Engine::max_verify() const { return Impl::VMAX; }
 bool Q4Engine::verify(const int32_t* toks, int m, int pos, float* logits, int32_t* argmax, std::string& err) {
+    for (int i = 0; i < m; ++i) if (toks[i] < 0 || toks[i] >= p_->c.vocab) { err = "verify: token " + std::to_string(toks[i]) + " outside the vocabulary"; return false; }
+
     if (m < 1 || m > Impl::VMAX) { err = "verify: bad token count"; return false; }
     if (pos + m > p_->o.max_ctx) { err = "context full"; return false; }
     if (!p_->mtp) { err = "verify needs the MTP buffers"; return false; }
@@ -2305,6 +2330,8 @@ bool Q4Engine::commit(int n, std::string& err) {
     return true;
 }
 bool Q4Engine::spec_round(int32_t anchor, int pos, int nd, int32_t* drafts, int32_t* argmax, float* logits, std::string& err) {
+    if (anchor < 0 || anchor >= p_->c.vocab) { err = "spec: token " + std::to_string(anchor) + " outside the vocabulary"; return false; }
+
     if (!p_->mtp) { err = "no MTP layer"; return false; }
     if (nd < 1 || nd + 1 > Impl::VMAX) { err = "spec_round: bad draft count"; return false; }
     if (pos + nd + 1 > p_->o.max_ctx) { err = "context full"; return false; }

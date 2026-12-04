@@ -335,8 +335,10 @@ static __global__ void k_add_m(const float* __restrict__ a, const float* __restr
 
 // ---------------------------------------------------------------- indexer over a chunk
 // q heads (normed, rotated) per token: grid M, 512 threads. IQ [M][nh][128] -> QN
+// rpos (optional): M-RoPE positions of the chunk's rows [M][3] (sections rsec) instead of pos0 + m + *rdelta
 static __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, const float* __restrict__ qnw, float* __restrict__ qn, int nh, int pos0,
-                                                const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps, const int* pos_dev = nullptr) {
+                                                const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps, const int* pos_dev = nullptr,
+                                                const int* __restrict__ rpos = nullptr, int rsec = 0) {
     __shared__ float qb[4][128], red[4][4];
     const int m = blockIdx.x, t = threadIdx.x, h = t >> 7, d = t & 127, w = d >> 5, lane = t & 31;
     const int pr = pos0 + (pos_dev ? *pos_dev : 0) + m + (rdelta ? *rdelta : 0);
@@ -347,13 +349,15 @@ static __global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict_
     ss = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
     if (h < nh) qb[h][d] = (v * (1.f / sqrtf(ss / 128.f + eps))) * qnw[d];
     __syncthreads();
-    if (h < nh) qn[((size_t) m * nh + h) * 128 + d] = rope_dim(qb[h], d, n_rot, theta_scale, pr);
+    if (h < nh) qn[((size_t) m * nh + h) * 128 + d] = rpos ? rope_dim_m(qb[h], d, n_rot, theta_scale, rpos + 3 * m, rsec)
+                                                          : rope_dim(qb[h], d, n_rot, theta_scale, pr);
 }
 // pools completed by the chunk (positions pos0 .. pos0 + M - 1): grid = number of such pools, 128 threads. Members before
 // pos0 come from the ring (raw keys of the previous incomplete block, slot p % 4), the others from IK [M][128].
 static __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik, const float* __restrict__ ring, const float* __restrict__ knw,
                                                    __half* __restrict__ pooled, int pos0, int M, const int* __restrict__ rdelta, int n_rot,
-                                                   float theta_scale, float eps, const int* pos_dev = nullptr) {
+                                                   float theta_scale, float eps, const int* pos_dev = nullptr,
+                                                   const int* __restrict__ rpos_all = nullptr, int rsec = 0) {   // rpos_all: [ctx][3]
     __shared__ float kb[128], red[4];
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     if (pos_dev) pos0 += *pos_dev;
@@ -372,8 +376,10 @@ static __global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restri
     const float ss = (red[0] + red[1]) + (red[2] + red[3]);
     kb[t] = (m * (1.f / sqrtf(ss / 128.f + eps))) * knw[t];
     __syncthreads();
+    // rotated at the position of the pool's first member (M-RoPE: its table row)
     const int pr = 4 * b + (rdelta ? *rdelta : 0);
-    pooled[(size_t) b * 128 + t] = __float2half(rope_dim(kb, t, n_rot, theta_scale, pr));
+    pooled[(size_t) b * 128 + t] = __float2half(rpos_all ? rope_dim_m(kb, t, n_rot, theta_scale, rpos_all + (size_t) 3 * 4 * b, rsec)
+                                                         : rope_dim(kb, t, n_rot, theta_scale, pr));
 }
 // ring <- raw keys of the chunk's trailing incomplete block (one block, 128 threads)
 static __global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M, const int* pos_dev = nullptr) {

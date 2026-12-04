@@ -1002,6 +1002,15 @@ __device__ __forceinline__ float rope_dim(const float* v, int t, int n_rot, floa
     const float c = cosf(theta), sn = sinf(theta);
     return t < half ? v[i] * c - v[i + half] * sn : v[i] * sn + v[i + half] * c;
 }
+// the same with M-RoPE positions: rp = (temporal, row, column) of the vector's position, sec = packed rope sections
+__device__ __forceinline__ float rope_dim_m(const float* v, int t, int n_rot, float theta_scale, const int* rp, int sec) {
+    const int half = n_rot / 2;
+    if (t >= n_rot) return v[t];
+    const int i = t < half ? t : t - half;
+    const float theta = (float) qk::mrope_pos(i, rp[0], rp[1], rp[2], sec) * powf(theta_scale, (float) i);
+    const float c = cosf(theta), sn = sinf(theta);
+    return t < half ? v[i] * c - v[i + half] * sn : v[i] * sn + v[i + half] * c;
+}
 static __global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
     __shared__ float qb[4][128], kb[128], red[4][4];
     const int t = threadIdx.x, h = t >> 7, d = t & 127, w = (t & 127) >> 5, lane = t & 31;

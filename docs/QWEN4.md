@@ -105,10 +105,20 @@ engine's p3 layout (k_qgemv / k_vgemv: ~450 GB/s against ~280). Q4_NO_FUSE=1 res
 between the two paths (0.029 on a 1050-token chat) equals that of changing only the prefill chunk size (0.032):
 rounding noise, which this model amplifies.
 
-Not yet: picture input (`mmproj-Qwen4-35B-A3B-BF16.gguf`; also needs M-RoPE
-positions in the indexer), decode tuning (hyper-connection norm 16 us x 81, router 19 us x 40, all-reduce 27 us x 80
-per token), fp16 GEMM for prefill. The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is
-the same engine with a dense FFN.
+Pictures (2026-12-04): `--vision mmproj-Qwen4-35B-A3B-BF16.gguf` (qwen3vl_merger: 27 layers, 1152 wide, output 2048,
+no deepstack layers; the existing Qwen3-VL tower, which matches its CPU fp32 reference at cosine >= 0.9992). Picture
+prompts carry interleaved M-RoPE positions (sections 11 / 11 / 10, as llama.cpp's IMROPE) through prefill: attention
+q / k, the indexer's queries, each pooled indexer key at its block's first member (a device table of the prompt's
+positions, so pools across chunk boundaries are right) and the MTP layer's keys; decode, drafts and verify use the
+offset (pools completed in decode start on text with this template). The n-gram block maps picture tokens to
+`ple.image_token_id`. Checked against llama.cpp's server on the same prompts (identical prompt lengths, 439 / 244
+tokens; same descriptions and answers), and with six pictures (2081 tokens, past the indexer threshold) plus a
+follow-up turn from the cache. Prompt lookup drafting stops at picture placeholders (it used to draft their negative
+keys after a repeated phrase: an out-of-bounds embedding read); the engine now rejects out-of-vocabulary tokens in
+decode / verify.
+
+Not yet: fp16 GEMM for prefill. The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is the
+same engine with a dense FFN.
 
 llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the released GGUF: unknown pre-tokenizer
 `qwen4`. Today's upstream is built in `~/lcpp/llama.cpp-qwen4` (worktree of `~/lcpp/llama.cpp`, CUDA sm_60).
@@ -145,7 +155,6 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
    and KLD vs BF16 0.117 (top-1 89 %), 4x the rounding-noise floor. Splitting them over the GPUs needs two more
    exchanges per mixer (~8 us each, 162 per token) for ~0.8 ms of reads. The lever is fewer, larger kernels.
 3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
-4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
 Expert offload to system RAM (asked 2026-12-03): not useful for this model. Context is not VRAM-bound: only 10 of 40
 layers keep KV, 1 KV head per GPU, so a token costs ~6 KB per GPU (8-bit KV + pooled indexer keys); at 131072

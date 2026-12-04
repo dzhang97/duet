@@ -124,7 +124,8 @@ inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_dr
     if (match_len) *match_len = best_ml;
     if (best_j < 0) return 0;
     int k = 0;
-    while (k < max_draft && best_j + 1 + k < n) { out[k] = h[best_j + 1 + k]; ++k; }
+    // picture placeholders (negative keys) are prompt-only: a draft stops before one
+    while (k < max_draft && best_j + 1 + k < n && h[best_j + 1 + k] >= 0) { out[k] = h[best_j + 1 + k]; ++k; }
     return k;
 }
 

@@ -147,6 +147,13 @@ public:
     int embed_width() const override { return e.config().D; }
     void set_image_rows(const float* rows) override { e.set_image_rows(rows); }
     void set_rope_delta(int d) override { e.set_rope_delta(d); }
+    bool uses_mrope() const override { return e.config().rope_sec[0] > 0; }
+    bool prefill_rope(const int32_t* t, int n, int pos, float* l, int sp, int ss, const int32_t* rpos, std::string& err) override {
+        const int k = sp - pos;   // checkpoint after [0, k): two calls, the positions split with the tokens
+        if (k <= 0 || k >= n || ss < 0) return e.prefill(t, n, pos, l, err, rpos);
+        return e.prefill(t, k, pos, nullptr, err, rpos) && e.save_checkpoint(ss, sp, err) &&
+               e.prefill(t + k, n - k, sp, l, err, rpos ? rpos + (size_t) 3 * k : nullptr);
+    }
     bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
     bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
     int32_t last_argmax() override { return e.last_argmax(); }

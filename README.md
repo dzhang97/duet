@@ -232,7 +232,7 @@ disk-bound).
 
 ## Pictures
 
-Both models read pictures (PNG, JPEG, WebP via the system libwebp, BMP, GIF) in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
+All three models (Inkling-2-Mini, Qwen3.8, Qwen4) read pictures (PNG, JPEG, WebP via the system libwebp, BMP, GIF) in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
 the server fetches no remote URLs) in user and tool messages:
 
 ```sh
@@ -353,7 +353,8 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 
 * Qwen4-35B-A3B (GGUF arch `qwen4exp`) runs: 104 t/s decode (llama.cpp 41.6; 87 t/s at 500k context), 104-114 t/s
   with MTP speculation through the server (llama.cpp 48), ~660 t/s prefill (598), served as `qwen4-35b-a3b`. Q4_K /
-  Q6_K weights are repacked at load for a mantissa-read GEMV. Pictures are still to do: [docs/QWEN4.md](docs/QWEN4.md).
+  Q6_K weights are repacked at load for a mantissa-read GEMV. Pictures via `--vision mmproj-Qwen4-35B-A3B-BF16.gguf`
+  (M-RoPE positions also for the sparse-attention indexer): [docs/QWEN4.md](docs/QWEN4.md).
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
   parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared
