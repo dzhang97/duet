@@ -211,125 +211,126 @@ static __global__ void __launch_bounds__(256) k_gv(GV a) {
     }
 }
 
-// ---------------------------------------------------------------- GEMV over MM rows sharing every weight load
-// y[m][r] = W[r] . x[m] for m < M <= MM (MM 2 / 4 / 8). A warp walks a row block by block. K-quants: lane l takes 4
-// consecutive positions in two runs (Q4_K / Q5_K: quant bytes 4l .. 4l + 3 -> low and high nibbles; Q6_K: ql bytes
-// 4l .. 4l + 3), reading the staged rows (row-major in shared memory, xs[m][k]) as float4 (a quarter-warp reads 128
-// contiguous bytes: no bank conflicts). Q8_0 / BF16 / F32: lane l takes position l (scalar, consecutive). K is staged in
-// chunks of KC; with ksplit > 1, blockIdx.y takes K range y and writes partial sums to y + y * zstride.
-__device__ __forceinline__ float dot4(const float* w, const float4 x) { return fmaf(w[0], x.x, fmaf(w[1], x.y, fmaf(w[2], x.z, w[3] * x.w))); }
-template <int FMT, int MM, int KC>
-__device__ __forceinline__ void row_chunk(const uint8_t* __restrict__ row, int k0, int kc, const float* xs, int lane, float* acc) {
+// ---------------------------------------------------------------- GEMV over M rows sharing every weight load
+// y[m][r] = W[r] . x[m] for m < M <= MM (verify / short prefill). Lane layout as k_gv (K-quants: a half-warp per
+// 256-block, 8 weights a lane); each weight is dequantised once and used for all MM rows. The x rows are staged in
+// dynamic shared memory xs[m][K / ksplit] (MM * K / ksplit * 4 <= 48 KB); with ksplit > 1, blockIdx.y takes K range y
+// (a multiple of 256) and writes partial sums to y + y * zstride.
+struct GVM { const uint8_t* W; size_t rb; int rows; int K; const float* x; int ldx; float* y; int ldy; int M;   // M <= MM real rows
+             int ksplit; size_t zstride; };
+template <int FMT, int MM>
+__device__ __forceinline__ void rowx(const uint8_t* __restrict__ row, int K, const float* __restrict__ xs, int ldk, int lane, float* acc) {
     if (FMT == WF_Q4K || FMT == WF_Q5K) {
         constexpr int BB = FMT == WF_Q4K ? 144 : 176;
-        const int p = lane >> 3, o = (lane & 7) * 4;
-        for (int b = k0 / 256; b < (k0 + kc) / 256; ++b) {
+        const int hw = lane >> 4, i = lane & 15, p = i >> 2, o = (i & 3) * 8, nb = K / 256;
+        for (int b = hw; b < nb; b += 2) {
             const uint8_t* B = row + (size_t) b * BB;
             const float d = __half2float(*(const __half*) B), dmin = __half2float(*(const __half*) (B + 2));
             float s0, m0, s1, m1;
             q4k_scale_min(B + 4, 2 * p, s0, m0);
             q4k_scale_min(B + 4, 2 * p + 1, s1, m1);
-            const float a0 = d * s0, c0 = dmin * m0, a1 = d * s1, c1 = dmin * m1;
-            const uint32_t q = *(const uint32_t*) (B + (FMT == WF_Q4K ? 16 : 48) + 4 * lane);
-            uint32_t hb = 0;
-            if (FMT == WF_Q5K) hb = *(const uint32_t*) (B + 16 + o);
-            float wl[4], wh[4];
+            float lo[8], hi[8];
+            if (FMT == WF_Q4K) {
+                const uint2 q = *(const uint2*) (B + 16 + 32 * p + o);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int lo = (q >> (8 * i)) & 15, hi = (q >> (8 * i + 4)) & 15;
-                if (FMT == WF_Q5K) { const int h = (hb >> (8 * i)) & 255; lo |= ((h >> (2 * p)) & 1) << 4; hi |= ((h >> (2 * p + 1)) & 1) << 4; }
-                wl[i] = a0 * (float) lo - c0; wh[i] = a1 * (float) hi - c1;
+                for (int k = 0; k < 8; ++k) { const uint32_t w = k < 4 ? q.x : q.y; const int sh = 8 * (k & 3); lo[k] = (float) ((w >> sh) & 15); hi[k] = (float) ((w >> (sh + 4)) & 15); }
+            } else {
+                const uint8_t* qh = B + 16 + o; const uint8_t* qs = B + 48 + 32 * p + o;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) { const int h = qh[k]; lo[k] = (float) ((qs[k] & 15) | (((h >> (2 * p)) & 1) << 4)); hi[k] = (float) ((qs[k] >> 4) | (((h >> (2 * p + 1)) & 1) << 4)); }
             }
-            const int xo = b * 256 - k0 + 64 * p + o;
+            const float a0 = d * s0, c0 = dmin * m0, a1 = d * s1, c1 = dmin * m1;
 #pragma unroll
-            for (int m = 0; m < MM; ++m)
-                acc[m] += dot4(wl, *(const float4*) (xs + m * KC + xo)) + dot4(wh, *(const float4*) (xs + m * KC + xo + 32));
+            for (int m = 0; m < MM; ++m) {
+                const float* x0 = xs + m * ldk + b * 256 + 64 * p + o;
+                const float* x1 = x0 + 32;
+                const float l = dot8(x0, lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]);
+                const float h = dot8(x1, hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]);
+                acc[m] += a0 * l + a1 * h - (c0 * sum8(x0) + c1 * sum8(x1));
+            }
         }
     } else if (FMT == WF_Q6K) {
-        const int n = lane >> 4, jj = (lane & 15) * 4, l0 = jj & 31, qlo = jj >> 5, qhi = 2 + qlo;
-        for (int b = k0 / 256; b < (k0 + kc) / 256; ++b) {
+        const int hw = lane >> 4, i = lane & 15, n = i >> 3, l0 = (i & 7) * 4, nb = K / 256;
+        for (int b = hw; b < nb; b += 2) {
             const uint8_t* B = row + (size_t) b * 210;
             const float d = __half2float(*(const __half*) (B + 208));
-            const int8_t* sc = (const int8_t*) (B + 192);
-            const uint32_t q = ld32u(B + 4 * lane), h = ld32u(B + 128 + 32 * n + l0);
-            const float dl = d * (float) sc[8 * n + l0 / 16 + 2 * qlo], dh = d * (float) sc[8 * n + l0 / 16 + 2 * qhi];
-            float wl[4], wh[4];
+            const uint32_t qa = ld32u(B + 64 * n + l0), qb = ld32u(B + 64 * n + 32 + l0);
+            const uint32_t qh = ld32u(B + 128 + 32 * n + l0);
+            const int8_t* sc = (const int8_t*) (B + 192) + 8 * n + l0 / 16;
+            float w[4][4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int hv = (h >> (8 * i)) & 255;
-                wl[i] = dl * (float) ((int) (((q >> (8 * i)) & 15) | (((hv >> (2 * qlo)) & 3) << 4)) - 32);
-                wh[i] = dh * (float) ((int) (((q >> (8 * i + 4)) & 15) | (((hv >> (2 * qhi)) & 3) << 4)) - 32);
+            for (int quad = 0; quad < 4; ++quad) {
+                const uint32_t src = quad & 1 ? qb : qa; const int sh = quad < 2 ? 0 : 4;
+                const float sq = d * (float) sc[2 * quad];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) w[quad][k] = sq * (float) ((int) (((src >> (8 * k + sh)) & 15) | (((qh >> (8 * k + 2 * quad)) & 3) << 4)) - 32);
             }
-            const int xo = b * 256 - k0 + 128 * n + l0;
 #pragma unroll
-            for (int m = 0; m < MM; ++m)
-                acc[m] += dot4(wl, *(const float4*) (xs + m * KC + xo + 32 * qlo)) + dot4(wh, *(const float4*) (xs + m * KC + xo + 32 * qhi));
+            for (int m = 0; m < MM; ++m) {
+                const float* xb = xs + m * ldk + b * 256 + 128 * n + l0;
+                float s = 0.f;
+#pragma unroll
+                for (int quad = 0; quad < 4; ++quad) {
+                    const float4 xv = *(const float4*) (xb + 32 * quad);
+                    s = fmaf(w[quad][0], xv.x, s); s = fmaf(w[quad][1], xv.y, s); s = fmaf(w[quad][2], xv.z, s); s = fmaf(w[quad][3], xv.w, s);
+                }
+                acc[m] += s;
+            }
         }
     } else if (FMT == WF_Q8_0) {
-        for (int b = k0 / 32; b < (k0 + kc) / 32; ++b) {
+        const int o = (lane & 3) * 8, nblk = K / 32;
+        for (int b = lane >> 2; b < nblk; b += 8) {
             const uint8_t* B = row + (size_t) b * 34;
-            const float w = __half2float(*(const __half*) B) * (float) (int8_t) B[2 + lane];
-            const int xo = b * 32 - k0 + lane;
+            const float d = __half2float(*(const __half*) B);
+            const int8_t* q = (const int8_t*) (B + 2 + o);
+            float qf[8];
 #pragma unroll
-            for (int m = 0; m < MM; ++m) acc[m] = fmaf(w, xs[m * KC + xo], acc[m]);
+            for (int k = 0; k < 8; ++k) qf[k] = (float) q[k];
+#pragma unroll
+            for (int m = 0; m < MM; ++m) acc[m] = fmaf(d, dot8(xs + m * ldk + b * 32 + o, qf[0], qf[1], qf[2], qf[3], qf[4], qf[5], qf[6], qf[7]), acc[m]);
+        }
+    } else if (FMT == WF_BF16) {
+        for (int k = lane * 8; k < K; k += 256) {
+            const uint4 w = *(const uint4*) (row + (size_t) k * 2);
+            const float f[8] = {bf(w.x & 0xFFFF), bf(w.x >> 16), bf(w.y & 0xFFFF), bf(w.y >> 16), bf(w.z & 0xFFFF), bf(w.z >> 16), bf(w.w & 0xFFFF), bf(w.w >> 16)};
+#pragma unroll
+            for (int m = 0; m < MM; ++m) acc[m] += dot8(xs + m * ldk + k, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
         }
     } else {
-        for (int k = k0 + lane * 4; k < k0 + kc; k += 128) {
-            float w[4];
-            if (FMT == WF_BF16) {
-                const uint2 v = *(const uint2*) (row + (size_t) k * 2);
-                w[0] = bf(v.x & 0xFFFF); w[1] = bf(v.x >> 16); w[2] = bf(v.y & 0xFFFF); w[3] = bf(v.y >> 16);
-            } else {
-                const float4 v = *(const float4*) ((const float*) row + k);
-                w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
-            }
+        const float* r = (const float*) row;
+        for (int k = lane * 4; k < K; k += 128) {
+            const float4 w = *(const float4*) (r + k);
 #pragma unroll
-            for (int m = 0; m < MM; ++m) acc[m] += dot4(w, *(const float4*) (xs + m * KC + k - k0));
+            for (int m = 0; m < MM; ++m) { const float4 x = *(const float4*) (xs + m * ldk + k); acc[m] += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w; }
         }
     }
 }
-struct GVM { const uint8_t* W; size_t rb; int rows; int K; const float* x; int ldx; float* y; int ldy; int M;   // M <= MM real rows
-             int ksplit; size_t zstride; };
-template <int FMT, int MM, int RPW>
-__global__ void __launch_bounds__(256) k_gvm(GVM a) {
-    constexpr int KC = MM <= 2 ? 4096 : MM <= 4 ? 2048 : 1024;
-    __shared__ __align__(16) float xs[MM * KC];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+// y[m][r] (+ blockIdx.y * zstride for K split) = W[r][kb, kb + K/ks) . x[m][same], M <= MM rows
+template <int FMT, int MM, int NT = 256>
+static __global__ void __launch_bounds__(NT) k_gvx(GVM a) {
+    extern __shared__ __align__(16) float xs[];
     const int ks = a.ksplit > 1 ? a.ksplit : 1;
-    const int kper = a.K / ks, kb = blockIdx.y * kper, ke = kb + kper;
+    const int kper = a.K / ks, kb = blockIdx.y * kper;
+    for (int i = threadIdx.x * 4; i < MM * kper; i += NT * 4) {
+        const int m = i / kper, k = i % kper;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (m < a.M) v = *(const float4*) (a.x + (size_t) m * a.ldx + kb + k);
+        *(float4*) (xs + i) = v;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const size_t koff = wf_row_bytes(FMT, kb);
     float* y = a.y + (size_t) blockIdx.y * a.zstride;
-    const bool one = kper <= KC;   // x fits one stage: stage once, the block walks rows (grid-stride)
-    const int stride = one ? gridDim.x * 8 * RPW : 1 << 30;
-    for (int rr = (blockIdx.x * 8 + warp) * RPW, first = 1; rr < a.rows || first; rr += stride, first = 0) {
-        float acc[RPW][MM];
+    for (int r = blockIdx.x * (NT / 32) + warp; r < a.rows; r += gridDim.x * (NT / 32)) {
+        float acc[MM];
 #pragma unroll
-        for (int j = 0; j < RPW; ++j)
+        for (int m = 0; m < MM; ++m) acc[m] = 0.f;
+        rowx<FMT, MM>(a.W + (size_t) r * a.rb + koff, kper, xs, kper, lane, acc);
 #pragma unroll
-            for (int m = 0; m < MM; ++m) acc[j][m] = 0.f;
-        for (int k0 = kb; k0 < ke; k0 += KC) {
-            const int kc = min(KC, ke - k0);
-            if (!one || first) {
-                __syncthreads();
-                for (int i = threadIdx.x * 4; i < MM * kc; i += 1024) {
-                    const int m = i / kc, k = i % kc;
-                    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                    if (m < a.M) v = *(const float4*) (a.x + (size_t) m * a.ldx + k0 + k);
-                    *(float4*) (xs + m * KC + k) = v;
-                }
-                __syncthreads();
-            }
-#pragma unroll
-            for (int j = 0; j < RPW; ++j)
-                if (rr + j < a.rows) row_chunk<FMT, MM, KC>(a.W + (size_t) (rr + j) * a.rb, k0, kc, xs, lane, acc[j]);
+        for (int m = 0; m < MM; ++m) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0 && m < a.M) y[(size_t) m * a.ldy + r] = v;
         }
-#pragma unroll
-        for (int j = 0; j < RPW; ++j)
-#pragma unroll
-            for (int m = 0; m < MM; ++m) {
-                const float v = warp_sum(acc[j][m]);
-                if (lane == 0 && rr + j < a.rows && m < a.M) y[(size_t) m * a.ldy + rr + j] = v;
-            }
-        if (!one) break;
     }
 }
 

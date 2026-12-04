@@ -879,17 +879,23 @@ struct Q4Engine::Impl {
         }
     }
     bool gvm_off = std::getenv("Q4_NO_GVM") != nullptr;
-    template <int F, int MM> void gvm_rpw(Shard& s, const q4k::GVM& g) {
+    // k_gvx for M = MM rows: 256 threads for 2 rows; 512 above (the staged rows limit blocks per SM, more warps share them)
+    template <int F, int MM> void gvx_launch(Shard& s, const q4k::GVM& g) {
         const int z = g.ksplit > 1 ? g.ksplit : 1;
-        constexpr int KC = MM <= 2 ? 4096 : MM <= 4 ? 2048 : 1024;
-        const bool one = z == 1 && g.K <= KC;   // one stage: blocks walk rows, a grid that fills the GPU
-        auto nb = [&](int per) { const int b = (g.rows + per - 1) / per; return one ? std::min(b, 168) : b; };
-        if (g.rows >= 16384) q4k::k_gvm<F, MM, 4><<<dim3(nb(32), z), 256, 0, s.st>>>(g);
-        else if (g.rows >= 1024) q4k::k_gvm<F, MM, 2><<<dim3(nb(16), z), 256, 0, s.st>>>(g);
-        else q4k::k_gvm<F, MM, 1><<<dim3(nb(8), z), 256, 0, s.st>>>(g);
+        const size_t smem = (size_t) MM * (g.K / z) * 4;
+        if (MM <= 2) q4k::k_gvx<F, MM, 256><<<dim3(std::min((g.rows + 7) / 8, 168), z), 256, smem, s.st>>>(g);
+        else q4k::k_gvx<F, MM, 512><<<dim3(std::min((g.rows + 15) / 16, 112), z), 512, smem, s.st>>>(g);
     }
-    template <int F> void gvm_launch(Shard& s, const q4k::GVM& g, int MM) {
-        if (MM == 2) gvm_rpw<F, 2>(s, g); else if (MM == 4) gvm_rpw<F, 4>(s, g); else gvm_rpw<F, 8>(s, g);
+    template <int F> void gvx_m(Shard& s, const q4k::GVM& g) {
+        switch (g.M) {
+            case 2: gvx_launch<F, 2>(s, g); break;
+            case 3: gvx_launch<F, 3>(s, g); break;
+            case 4: gvx_launch<F, 4>(s, g); break;
+            case 5: gvx_launch<F, 5>(s, g); break;
+            case 6: gvx_launch<F, 6>(s, g); break;
+            case 7: gvx_launch<F, 7>(s, g); break;
+            default: gvx_launch<F, 8>(s, g); break;
+        }
     }
     // ---------------------------------------------------------------- MTP
     // y rows (ldy) = W rows [r0, r0 + N) . x rows (ldx), M rows: GEMV kernel for a few rows, tiled GEMM otherwise
@@ -898,18 +904,21 @@ struct Q4Engine::Impl {
         if (M > 8) { gemm(s, W, X, ldx, Y, ldy, M, r0, N); return; }
         if (M > 1 && !gvm_off) {
             q4k::GVM g{W.p + (size_t) r0 * W.rb, W.rb, N, W.K, X, ldx, Y, ldy, M, 1, 0};
-            // few rows over a long K: split K across blocks (partials summed after)
+            // split K: staged rows <= 48 KB; long K over few rows (hyper-connection down: 260 x 8192). Not for short K: the
+            // partial-sum kernel costs more than it saves
             int ks = 1;
-            while (ks < 8 && (N + 7) / 8 * ks < 224 && W.K % (ks * 2 * 256) == 0 && (size_t) ks * 2 * M * ldy <= split_cap) ks *= 2;
+            auto can = [&](int k2) { return W.K % (k2 * 256) == 0 && (size_t) k2 * M * ldy <= split_cap; };
+            while ((size_t) M * (W.K / ks) * 4 > 48 * 1024 && can(ks * 2)) ks *= 2;
+            while (ks < 8 && can(ks * 2) && (N + 7) / 8 * ks < 168 && W.K / (ks * 2) >= 2048) ks *= 2;
+            if ((size_t) M * (W.K / ks) * 4 > 48 * 1024) throw std::runtime_error("mm: K too long for the staged rows");
             if (ks > 1) { g.ksplit = ks; g.zstride = (size_t) M * ldy; g.y = s.SPL; }
-            const int MMv = M <= 2 ? 2 : M <= 4 ? 4 : 8;
             switch (W.fmt) {
-                case q4k::WF_Q4K: gvm_launch<q4k::WF_Q4K>(s, g, MMv); break;
-                case q4k::WF_Q5K: gvm_launch<q4k::WF_Q5K>(s, g, MMv); break;
-                case q4k::WF_Q6K: gvm_launch<q4k::WF_Q6K>(s, g, MMv); break;
-                case q4k::WF_Q8_0: gvm_launch<q4k::WF_Q8_0>(s, g, MMv); break;
-                case q4k::WF_BF16: gvm_launch<q4k::WF_BF16>(s, g, MMv); break;
-                default: gvm_launch<q4k::WF_F32>(s, g, MMv); break;
+                case q4k::WF_Q4K: gvx_m<q4k::WF_Q4K>(s, g); break;
+                case q4k::WF_Q5K: gvx_m<q4k::WF_Q5K>(s, g); break;
+                case q4k::WF_Q6K: gvx_m<q4k::WF_Q6K>(s, g); break;
+                case q4k::WF_Q8_0: gvx_m<q4k::WF_Q8_0>(s, g); break;
+                case q4k::WF_BF16: gvx_m<q4k::WF_BF16>(s, g); break;
+                default: gvx_m<q4k::WF_F32>(s, g); break;
             }
             if (ks > 1) q4k::k_sum_splits<<<(M * N + 255) / 256, 256, 0, s.st>>>(s.SPL, Y, M, N, ldy, ks, g.zstride);
             return;

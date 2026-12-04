@@ -351,8 +351,9 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 
 ## Limitations / next
 
-* Qwen4-35B-A3B (GGUF arch `qwen4exp`) runs: 67 t/s decode (llama.cpp 41.6), ~640 t/s prefill (598), served as
-  `qwen4-35b-a3b`. MTP drafting, pictures and decode tuning are still to do: [docs/QWEN4.md](docs/QWEN4.md).
+* Qwen4-35B-A3B (GGUF arch `qwen4exp`) runs: 76 t/s decode (llama.cpp 41.6), 98-100 t/s with MTP speculation through
+  the server (llama.cpp 48), ~640 t/s prefill (598), served as `qwen4-35b-a3b`. Pictures are still to do:
+  [docs/QWEN4.md](docs/QWEN4.md).
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
   parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared

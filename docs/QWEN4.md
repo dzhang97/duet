@@ -1,4 +1,4 @@
-# Qwen4: status and what duet needs (2026-12-03)
+# Qwen4: status and what duet needs (2026-12-04)
 
 ## Released models
 
@@ -38,7 +38,7 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 | | llama.cpp (2026-12-03, best of `-sm layer` / `tensor`) | duet |
 | --- | --- | --- |
 | Decode | 41.6 t/s | 76 t/s |
-| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 86-88 t/s greedy with 1-2 drafts (`q4 spec`); ~77 t/s through the server's adaptive policy |
+| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 103 t/s greedy with 1-2 drafts (`q4 spec`); through the server 98-100 t/s (greedy code), 92 (prose), 76-82 (temperature 1) |
 | Prefill, 512 / 2112 / 4300 tokens | 598 t/s (pp512) | 520 / 630-640 / 639 t/s |
 
 Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
@@ -61,9 +61,23 @@ reproduces greedy output exactly), Qwen4 chat template (effort xhigh / high / lo
 
 Speculative decoding (2026-12-04): the MTP block from the separate `mtp-*.gguf` drafts; verification of 2-8 tokens is
 a graph-captured decode with M rows, and commit replays only the kept rows from the state saved before the round.
-Greedy speculative output is identical to plain greedy decoding; MTP acceptance matches llama.cpp's (55 % vs 58 % per
-draft token with 3 drafts; the first draft alone ~94 % on code). Verifying 2 tokens costs ~21 ms against 13 ms for
-one decode step (experts read per token, hyper-connection GEMVs, 82 all-reduces), which caps the gain at +15 %.
+Greedy speculative output is identical to plain greedy decoding (checked for 1-7 drafts); MTP acceptance matches
+llama.cpp's (55 % vs 58 % per draft token with 3 drafts; the first draft alone ~94 % on code). A round with one draft
+costs 18.5 ms (draft ~1.1 ms, verify of 2 tokens ~17 ms) against 13 ms for one decode step: +35 % over plain decoding.
+
+The verify GEMV (`k_gvx`, M = 2-8 rows sharing each weight load) uses k_gv's lane layout with the rows staged in
+dynamic shared memory; the previous kernel staged 32 KB statically (2 blocks per SM) and cost 2x a one-row GEMV, the
+new one ~1.05-1.15x at M = 2 (LM head 1777 -> 670 us). Split-K only where K is long (hyper-connection down, 8192): the
+partial-sum kernel costs more than it saves on K = 2048.
+
+GEMV efficiency (2026-12-04 ablations, 2x P100): the one-row GEMVs reach 150-280 GB/s against ~600 GB/s for a plain
+coalesced read; they are issue / latency bound, every piece costs (Q4_K, 75 MB: loads alone 548 GB/s, + scale decode
+476, + dot math 408, everything 295). Tried without an end-to-end gain: 16-byte-aligned loads (Q6_K padded to 224-byte
+blocks, one uint4 Q4_K header load: the load pattern alone goes 260 -> 410-560 GB/s, the full kernel not at all),
+weights built from mantissa bits instead of int -> float conversion, byte-permute dequant (+25 % on a Q6_K microbench,
+slower for Q4_K), branch-free scale decode, unrolled / software-pipelined block loops, quarter-warp layouts, and reading
+each distinct expert once across the verify tokens (no gain even at full overlap: the expert GEMVs are not bandwidth
+bound). The P2P all-reduce itself is 8-10 us; the rest of its profiled 24-33 us is waiting for the other GPU.
 
 Context: 512k fits without MTP (0.5 GiB free per GPU; decode 70 t/s at the start, 57 at 131k, 40 near 500k: the
 indexer's top-512 selection is one GPU block over all pools). With MTP loaded 512k needs `--batch 1024` and leaves
@@ -102,7 +116,8 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 ## Next
 
 1. Long context: multi-block top-512 selection in the indexer (decode 40 t/s near 500k).
-2. Verify: one read per distinct expert across the M tokens; fuse the hyper-connection pre-mix; fewer all-reduces.
+2. GEMV issue efficiency (decode and verify): fewer instructions per weight; the drafter's LM head (~0.6 ms of a ~1.1 ms
+   draft step).
 3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
 4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
