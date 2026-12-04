@@ -39,8 +39,42 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
   Not run yet.
 * **Scream-P100** implements `qwen4exp` (Qwen3.8-Flash-Next at 50-67 t/s on these cards). Not tried on Qwen4.
 
-## Plan (proposed, not started)
+## Reference semantics (llama.cpp `src/models/qwen4exp.cpp`, upstream 2026-11-23)
 
-1. Baseline: Q4_K_M + MTP in llama.cpp-p100 (and Scream), decode / prefill / MTP numbers to beat.
-2. duet: MoE FFN (K-quant experts, both GPUs) + hyper-connections with dense attention (exact while the context is
-   under the indexer budget), then the n-gram table from SSD, then the indexer (long contexts), then MTP and vision.
+* Hyper-connections: the residual is 4 streams `[2048, 4]`, all starting as the token embedding. Before each sublayer
+  (`build_hc_mix`): RMS norm per stream times a `[2048, 4]` gamma (folded to 1 + w) -> flatten to 8192 ->
+  `hc_*_down_inject` (8192 -> 256 + 4) / 4 -> SiLU on the 256 -> `hc_*_up` (256 -> 8192) = gate; the sublayer input is
+  the mean over streams of `normed * sigmoid(gate)`; the 4 extra rows are the injection logits. After the sublayer
+  (`build_hc_combine`): stream s += 2 * sigmoid(inject_s) * out. No output norm: a final mixer (`output_hc_*`, no
+  injection) feeds the LM head. All `hc_*` matrices are BF16 (~4.2M per mixer, 81 mixers).
+* Token mixers: Gated DeltaNet as Qwen3.5 except the output gate is sigmoid (not SiLU), `attn_qkv_gate` packs
+  `[q | k | v | z]` (q, k, v contiguous blocks, 8192 conv channels + 4096 z), `ssm_beta_alpha` packs beta then alpha.
+  Attention as Qwen3.5 (q + gate interleaved per head in `attn_q`, q / k RMS norms, IMRoPE, sigmoid gate) with separate
+  `attn_k` / `attn_v`; the indexer only narrows which keys are attended (dense below 2048 visible tokens).
+* MoE: softmax router over 256, top 8, weights renormalised; SiLU-gated experts (gate / up Q4_K, down Q6_K); shared
+  expert (512) scaled by sigmoid(`ffn_gate_inp_shexp . x`).
+* PLE at layer 1: per token, the window (token, t-1, t-2) with EOS / sequence start cutting it; for n = 2, 3:
+  `mixed = xor_j (tok_j * mult_j)` (uint64), 8 heads each: `row = mixed % vocab_h + offset_h`; gather 16 rows of 128
+  -> `ple_key` (2048 -> 8192), `ple_value` (2048 -> 2048); gate per stream = sigmoid(signed sqrt(<rms(key), rms(h)>
+  / sqrt(2048))); gated = value * gate; out = SiLU(depthwise causal conv over rms(gated), kernel 4, dilation 3, history
+  9 positions x 8192 channels kept as recurrent state); h += gated + out.
+* MTP: `[rms(embed(next)) repeated per stream ; rms(h) per stream] -> eh_proj` (4096 -> 2048 per stream), one HC
+  attention + MoE block, its own head mixer, shared LM head; the next draft step reads its 4-stream residual.
+
+## Plan
+
+1. Baseline: Q4_K_M + MTP in llama.cpp (decode / prefill / MTP speeds to beat) and reference logits for the KLD gate.
+2. Engine `q4` in duet (Qwen3.5 kernels reused where unchanged), in order: Q4_K GEMV + fp16 GEMM paths; MoE with
+   each expert's intermediate split 256 / 256 over the GPUs (balanced; partial sums join the existing all-reduce);
+   hyper-connection mixers (replicated vs split: measure); dense attention; PLE with the table memory-mapped and
+   rows fetched in parallel (prefetched for the next prefill chunk); checkpoints / parking with the PLE conv
+   history. Gate: KLD vs llama.cpp on short and 32k prompts, as for Qwen3.8.
+3. Then the indexer (contexts above 2048 tokens), MTP drafting, vision (the existing tower, output 2048), the `qwen4`
+   pre-tokenizer and chat template (reasoning `xhigh` / `high` / `low` / `off`).
+4. Qwen4 dense 27B: likely the same blocks without MoE; check when released.
+
+Expert offload to system RAM (asked 2026-12-03): not useful here. The whole model minus the n-gram table is ~21.5 GB
+and fits the GPUs; the KV / indexer cache is ~12 KB per token at 8 bits, so the native 1M context fits (~6 GB per GPU).
+RAM (15 GB) is smaller than the experts (19.5 GB), so evicted experts would come back from the SSD (~3 ms each, 320
+expert uses per token); weights are read-only, so "moving" instead of copying would only save RAM, not VRAM. Worth it
+only for MoE models larger than 32 GB, with more RAM.
