@@ -138,8 +138,12 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 ## Next
 
 1. Long context: multi-block top-512 selection in the indexer (decode 40 t/s near 500k).
-2. GEMV efficiency: hyper-connection matrices (BF16, 680 MB per token on each GPU, replicated) run at ~250-400 GB/s;
-   one-row k_gq launches still cost ~8 us fixed (k_gv ~6.5), which keeps attn_v (256 rows) on ggml blocks.
+2. Per-launch fixed cost, not bytes, is what is left: ~660 kernels per token, most 5-15 us. One-row k_gq launches cost
+   ~8 us fixed (k_gv ~6.5), which keeps attn_v (256 rows) on ggml blocks. Tried 2026-12-04 and dropped: the
+   hyper-connection matrices (BF16, ~680 MB per token on each GPU) as 8-bit rows (fp32 scale per 32): half the bytes,
+   but the down projection (11.7 vs 10.4 us) and the up + mix kernel (11.7 vs 10.5) are no faster, decode unchanged,
+   and KLD vs BF16 0.117 (top-1 89 %), 4x the rounding-noise floor. Splitting them over the GPUs needs two more
+   exchanges per mixer (~8 us each, 162 per token) for ~0.8 ms of reads. The lever is fewer, larger kernels.
 3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
 4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
