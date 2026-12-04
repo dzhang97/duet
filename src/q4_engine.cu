@@ -91,13 +91,53 @@ __global__ void __launch_bounds__(1024) k_ar(ArArgs a) {
     for (int i = threadIdx.x; i < a.n; i += blockDim.x) a.out[i] = a.part[i] + *(volatile const float*) (orc + i);
 }
 
+// Q6_K rows -> the Qwen3.8 engine's "p3" layout (qw_kernels.cuh): per 32-weight chunk A uint4 + B uint2 (16 weights in
+// 3 words, 6-bit fields read in place as float mantissas), S uint16 (the two int8 sub-scales), D float per 256. Same
+// size as Q6_K; the persistent GEMV reads it at ~450 GB/s against ~280 for the raw blocks.
+struct P3Host { std::vector<uint4> A; std::vector<uint2> B; std::vector<uint16_t> S; std::vector<float> D; };
+float h2f_(uint16_t h) { __half x; std::memcpy(&x, &h, 2); return __half2float(x); }
+void q6k_to_p3(const uint8_t* rows, size_t rb, int nrows, int K, P3Host& o) {
+    const int nch = K / 32, nb = K / 256;
+    o.A.resize((size_t) nrows * nch); o.B.resize((size_t) nrows * nch); o.S.resize((size_t) nrows * nch); o.D.resize((size_t) nrows * nb);
+    int q[256];
+    for (int r = 0; r < nrows; ++r)
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* B = rows + (size_t) r * rb + (size_t) b * 210;
+            const uint8_t* ql = B; const uint8_t* qh = B + 128;
+            const int8_t* sc = (const int8_t*) (B + 192);
+            uint16_t dh; std::memcpy(&dh, B + 208, 2);
+            o.D[(size_t) r * nb + b] = h2f_(dh);
+            for (int n = 0; n < 2; ++n)
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t* qln = ql + 64 * n; const uint8_t* qhn = qh + 32 * n; const int base = 128 * n;
+                    q[base + l] = (qln[l] & 0xF) | (((qhn[l] >> 0) & 3) << 4);
+                    q[base + l + 32] = (qln[l + 32] & 0xF) | (((qhn[l] >> 2) & 3) << 4);
+                    q[base + l + 64] = (qln[l] >> 4) | (((qhn[l] >> 4) & 3) << 4);
+                    q[base + l + 96] = (qln[l + 32] >> 4) | (((qhn[l] >> 6) & 3) << 4);
+                }
+            for (int cc = 0; cc < 8; ++cc) {
+                uint32_t wd[6];
+                for (int g2 = 0; g2 < 2; ++g2) {
+                    const int* w = q + cc * 32 + g2 * 16;
+                    uint32_t a = 0, bb = 0, c3 = 0;
+                    for (int k = 0; k < 5; ++k) { a |= (uint32_t) w[k] << (6 * k); bb |= (uint32_t) w[5 + k] << (6 * k); c3 |= (uint32_t) w[10 + k] << (6 * k); }
+                    a |= (uint32_t) (w[15] & 3) << 30; bb |= (uint32_t) ((w[15] >> 2) & 3) << 30; c3 |= (uint32_t) (w[15] >> 4) << 30;
+                    wd[3 * g2] = a; wd[3 * g2 + 1] = bb; wd[3 * g2 + 2] = c3;
+                }
+                const size_t ci = (size_t) r * nch + b * 8 + cc;
+                o.A[ci] = make_uint4(wd[0], wd[1], wd[2], wd[3]); o.B[ci] = make_uint2(wd[4], wd[5]);
+                o.S[ci] = (uint16_t) ((uint8_t) sc[cc * 2] | ((uint16_t) (uint8_t) sc[cc * 2 + 1] << 8));
+            }
+        }
+}
+
 // decode (one token, D = 2048, NS = 4): all-reduce of the sublayer output (the sum of nslot partial rows of n, the MoE
 // slots) fused with the hyper-connection combine R[s] += 2 sigmoid(inj_s) out and the next mixer's norm (gamma; null:
 // none). Thread (s, t) of the 1024 owns float4s t and t + 256 of stream s: the arithmetic of k_slot_sum + k_ar +
 // k_hc_combine + k_hc_norm, bitwise.
 struct ArPostArgs { const float* part; int nslot; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
-                    const unsigned* base; int idx; int n; float* out; float* R; const float* li; int LR; float xscale; const float* gamma;
-                    float* xn; float eps; };
+                    const unsigned* base; int idx; int n; float* out; float* R; const float* li; int LR; int nsp; int spstride; float xscale;
+                    const float* gamma; float* xn; float eps; };
 __global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
     __shared__ __align__(16) float loc[2048];
     __shared__ float red[32];
@@ -125,7 +165,9 @@ __global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
     __syncthreads();
     const int st = threadIdx.x >> 8, t = threadIdx.x & 255;
     float* r = a.R + (size_t) st * n;
-    const float w = 2.f / (1.f + expf(-(a.li[a.LR + st] * a.xscale)));
+    float inj = 0.f;
+    for (int j = 0; j < a.nsp; ++j) inj += a.li[(size_t) j * a.spstride + a.LR + st];
+    const float w = 2.f / (1.f + expf(-(inj * a.xscale)));
     float4 xv[2];
     float ss = 0.f;
 #pragma unroll
@@ -186,6 +228,7 @@ struct Q4Engine::Impl {
         int rec_idx = -1;
         // MoE
         WMat router, shgate;                 // replicated f32
+        WMat rsg;                            // router rows + the shared-expert gate row in one matrix (views above into it)
         const uint8_t* gu = nullptr;         // [n_expert][2 F_l rows] (gate local rows, then up local rows)
         int gu_fmt = -1; size_t gu_rb = 0;
         const uint8_t* dn = nullptr;         // [n_expert][D rows] of the local F_l columns
@@ -230,6 +273,9 @@ struct Q4Engine::Impl {
         float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
         float* SPL = nullptr;   // split-K partials
         float* amx_part = nullptr; unsigned* amx_cnt = nullptr;   // k_argmax2 scratch
+        float* LIP = nullptr;   // split-K partials of the hyper-connection down projection (fused path)
+        // LM head in the p3 layout (Q6_K heads): decode / draft / prefill via k_qgemv, verify via k_vgemv + k_vsum (Yp)
+        uint4* h3A = nullptr; uint2* h3B = nullptr; uint16_t* h3S = nullptr; float* h3D = nullptr; float* Yp = nullptr;
         float* stbuf = nullptr; std::vector<float*> ck; int32_t* tail_dev = nullptr;
         // MTP
         Layer ML; Mixer mhh; WMat meh_e, meh_h; float *men = nullptr, *mhn = nullptr;
@@ -518,7 +564,13 @@ struct Q4Engine::Impl {
                 for (int g = 0; g < NG; ++g) {
                     Shard& s = sh[g];
                     QCK(cudaSetDevice(s.dev));
-                    s.head = load_mat(s, ow, {{(int64_t) g * V_l, V_l}}, all_d, &raw);
+                    if (ow.type == GT_Q6_K && c.D % 512 == 0 && !std::getenv("Q4_NO_P3HEAD")) {
+                        P3Host h;
+                        q6k_to_p3(raw.data() + (size_t) g * V_l * ow.row_bytes(), ow.row_bytes(), V_l, c.D, h);
+                        s.h3A = upload(h.A, s.bytes); s.h3B = upload(h.B, s.bytes); s.h3S = upload(h.S, s.bytes); s.h3D = upload(h.D, s.bytes);
+                        s.Yp = dalloc<float>((size_t) (c.D / 512) * VMAX * V_l, s.bytes);
+                        s.head.rows = V_l; s.head.K = c.D; s.head.fmt = q4k::WF_Q6K;   // shape only: no raw copy
+                    } else s.head = load_mat(s, ow, {{(int64_t) g * V_l, V_l}}, all_d, &raw);
                     s.mh = load_mixer(s, "output_hc", false);
                 }
             }
@@ -635,8 +687,22 @@ struct Q4Engine::Impl {
                         L.ssm_norm = f32_dev(s, sn);
                     }
                     // MoE
-                    L.router = load_full(s, T(bn(l, "ffn_gate_inp.weight")));
-                    L.shgate = load_mat(s, T(bn(l, "ffn_gate_inp_shexp.weight")), {{0, 1}}, all_d);
+                    {   // router (E rows) and shared-expert gate (1 row) as one matrix: one GEMV launch per token
+                        const GgufTensor& tr = T(bn(l, "ffn_gate_inp.weight"));
+                        const GgufTensor& ts = T(bn(l, "ffn_gate_inp_shexp.weight"));
+                        if (tr.type == ts.type && tr.ne[0] == ts.ne[0] && wfmt(tr.type) == q4k::WF_F32) {
+                            std::vector<uint8_t> raw = read_all(tr);
+                            const std::vector<uint8_t> rs = read_all(ts);
+                            raw.insert(raw.end(), rs.begin(), rs.begin() + tr.row_bytes());
+                            L.rsg.fmt = q4k::WF_F32; L.rsg.K = (int) tr.ne[0]; L.rsg.rows = (int) tr.rows() + 1; L.rsg.rb = tr.row_bytes();
+                            L.rsg.p = upload(raw, s.bytes);
+                            L.router = L.rsg; L.router.rows = (int) tr.rows();
+                            L.shgate = L.rsg; L.shgate.p = L.rsg.p + tr.rows() * L.rsg.rb; L.shgate.rows = 1;
+                        } else {
+                            L.router = load_full(s, tr);
+                            L.shgate = load_mat(s, ts, {{0, 1}}, all_d);
+                        }
+                    }
                     {
                         const int fg = wfmt(tg.type), fd = wfmt(td.type);
                         if (fg < 0 || fd < 0) throw std::runtime_error("unsupported expert type");
@@ -692,17 +758,18 @@ struct Q4Engine::Impl {
             s.tail_dev = dalloc<int32_t>(2, s.bytes);
             s.R = dalloc<float>(HD, s.bytes); s.xn = dalloc<float>(HD, s.bytes); s.gate = dalloc<float>(HD, s.bytes);
             s.li = dalloc<float>(c.hc_lr + NS, s.bytes);
+            s.LIP = dalloc<float>((size_t) 8 * VMAX * (c.hc_lr + NS), s.bytes);   // hc_down partials
             s.amx_part = dalloc<float>(2 * q4k::AMAX_BLOCKS, s.bytes); s.amx_cnt = (unsigned*) dalloc<float>(1, s.bytes);
             QCK(cudaMemset(s.amx_cnt, 0, 4));
             s.mixed = dalloc<float>(D, s.bytes); s.part = dalloc<float>(D, s.bytes); s.out = dalloc<float>(D, s.bytes); s.x0 = dalloc<float>(D, s.bytes);
-            s.qg = dalloc<float>((size_t) nqh_l * 2 * c.hd, s.bytes); s.kk = dalloc<float>(nkv_l * c.hd, s.bytes);
+            s.qg = dalloc<float>((size_t) nqh_l * 2 * c.hd + nkv_l * c.hd, s.bytes); s.kk = s.qg + (size_t) nqh_l * 2 * c.hd;   // one GEMV writes both
             s.vv = dalloc<float>(nkv_l * c.hd, s.bytes); s.q = dalloc<float>(nqh_l * c.hd, s.bytes);
             s.att_out = dalloc<float>(nqh_l * c.hd, s.bytes);
             s.pm = dalloc<float>(nqh_l * qk::ATT_NSPLIT, s.bytes); s.pl = dalloc<float>(nqh_l * qk::ATT_NSPLIT, s.bytes);
             s.po = dalloc<float>((size_t) nqh_l * qk::ATT_NSPLIT * c.hd, s.bytes);
-            s.qkv = dalloc<float>(C_l, s.bytes); s.conv_out = dalloc<float>(C_l, s.bytes); s.z = dalloc<float>(Z_l, s.bytes);
+            s.qkv = dalloc<float>(C_l + Z_l, s.bytes); s.conv_out = dalloc<float>(C_l, s.bytes); s.z = s.qkv + C_l;   // one GEMV writes both
             s.ba = dalloc<float>(2 * nvh_l, s.bytes); s.gdn_out = dalloc<float>(Z_l, s.bytes);
-            s.rlog = dalloc<float>(c.n_expert, s.bytes); s.sgl = dalloc<float>(1, s.bytes); s.ew = dalloc<float>(c.n_used, s.bytes);
+            s.rlog = dalloc<float>(c.n_expert + 1, s.bytes); s.sgl = dalloc<float>(1, s.bytes); s.ew = dalloc<float>(c.n_used, s.bytes);
             s.sg = dalloc<float>(1, s.bytes); s.sel = dalloc<int>(c.n_used, s.bytes);
             s.egu = dalloc<float>((size_t) nslot * 2 * std::max(F_l, Fs_l), s.bytes);
             s.eh = dalloc<float>((size_t) nslot * std::max(F_l, Fs_l), s.bytes);
@@ -712,7 +779,7 @@ struct Q4Engine::Impl {
             s.recv = dalloc<float>(2 * D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
             if (c.idx_nh > 0) {
-                s.iqv = dalloc<float>(c.idx_nh * 128, s.bytes); s.ikv = dalloc<float>(128, s.bytes); s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
+                s.iqv = dalloc<float>(c.idx_nh * 128 + 128, s.bytes); s.ikv = s.iqv + c.idx_nh * 128; s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
                 s.pooled = dalloc<__half>((size_t) n_attn_all() * (ctx / 4) * 128, s.bytes);
                 s.score = dalloc<float>(ctx / 4 + 1, s.bytes);
                 s.keys = dalloc<int>((size_t) std::max<size_t>(c.idx_topk + 4, ctx), s.bytes); s.nkeys = dalloc<int>(1, s.bytes);
@@ -795,12 +862,45 @@ struct Q4Engine::Impl {
             default: gv_launch<q4k::WF_F32>(s, a, bx); break;
         }
     }
+    // y = [A; B] x in one launch (same format and K; y holds A's rows then B's): two matrices sharing an input
+    void mv2(Shard& s, const WMat& A, const WMat& B, const float* x, float* y) {
+        if (A.fmt != B.fmt || A.K != B.K) { mv(s, A, x, y); mv(s, B, x, y + A.rows); return; }
+        q4k::GV a{};
+        a.W = nullptr; a.Wx = A.p; a.xboff = (size_t) (B.p - A.p); a.nsel = 0; a.nslot = 1;   // xboff wraps when B precedes A
+        a.rows = A.rows + B.rows; a.rows_a = A.rows; a.K = A.K; a.x = x; a.y = y; a.M = 1; a.fmt_ = A.fmt;
+        gv(s, a);
+    }
     // y = W x (one matrix)
     void mv(Shard& s, const WMat& W, const float* x, float* y) {
         q4k::GV a{};
         a.W = nullptr; a.Wx = W.p; a.nsel = 0; a.nslot = 1;
         a.rows = W.rows; a.rows_a = W.rows; a.K = W.K; a.x = x; a.y = y; a.M = 1; a.fmt_ = W.fmt;
         gv(s, a);
+    }
+    // logits = head . x (one row), and Y[m] = head . X[m] (M <= VMAX rows, row stride ldx)
+    void head_mv(Shard& s, const float* x, float* y) {
+        if (!s.h3A) { mv(s, s.head, x, y); return; }
+        qk::QGemv a{};
+        a.x = x; a.K = c.D; a.ksplit = 1; a.nseg = 1; a.start[0] = 0; a.start[1] = V_l;
+        a.s[0] = qk::QSeg{s.h3A, s.h3B, s.h3S, s.h3D, nullptr, y, V_l, 0, nullptr, nullptr};
+        const int ncl = (c.D / 32 + 31) / 32;
+        if (ncl == 2) qk::k_qgemv<2, 0><<<112, 256, (size_t) c.D * 4, s.st>>>(a);
+        else if (ncl == 4) qk::k_qgemv<4, 0><<<112, 256, (size_t) c.D * 4, s.st>>>(a);
+        else throw std::runtime_error("head_mv: unsupported D");
+    }
+    void head_mm(Shard& s, const float* X, int ldx, float* Y, int M) {
+        if (!s.h3A) { mm(s, s.head, X, ldx, Y, V_l, M); return; }
+        const int ks = c.D / 512, nb = std::max(ks, (220 / ks) * ks);
+        qk::VGemv a{};
+        a.x = X; a.ldx = ldx; a.K = c.D; a.ksplit = ks; a.M = M; a.Yp = s.Yp; a.nseg = 1; a.start[0] = 0; a.start[1] = V_l;
+        a.s[0] = qk::QSeg{s.h3A, s.h3B, s.h3S, s.h3D, nullptr, nullptr, V_l, 0, nullptr, nullptr};
+        if (M <= 1) qk::k_vgemv<0, 1, 2><<<nb, 256, 0, s.st>>>(a);
+        else if (M <= 2) qk::k_vgemv<0, 2, 2><<<nb, 256, 0, s.st>>>(a);
+        else if (M <= 4) qk::k_vgemv<0, 4, 2><<<nb, 256, 0, s.st>>>(a);
+        else qk::k_vgemv<0, 8, 1><<<nb, 256, 0, s.st>>>(a);
+        qk::VSum vs{};
+        vs.y[0] = Y; vs.start[0] = 0; vs.start[1] = V_l; vs.nseg = 1; vs.total = V_l; vs.M = M; vs.ksplit = ks; vs.Yp = s.Yp;
+        qk::k_vsum<<<(V_l * M + 255) / 256, 256, 0, s.st>>>(vs);
     }
     // argmax of the local vocab slice (one launch, AMAX_BLOCKS blocks)
     void argmax(Shard& s, const float* x, int idx_off, float* val, int* idx) {
@@ -815,14 +915,23 @@ struct Q4Engine::Impl {
     // fused one-token steps (k_ar_post, k_hc_upmix, the MoE activation in the down GEMV's staging): D 2048, 4 streams,
     // low rank 256, BF16 up matrices. Bitwise the same results as the separate kernels.
     bool fuse = false;
+    // fused path: the mixer's down projection (N1 = 260 rows over K = 8192: 33 row blocks underfill the GPU) with K split
+    // in lip_nsp parts; the partials LIP [nsp][M][N1] are summed by their consumers (k_hc_upmix, the combines)
+    int lip_nsp = 0, lip_sp = 0;
+    void hc_down(Shard& s, const Mixer& m, const float* xn, int M) {
+        const int N1 = m.down.rows, K = m.down.K;
+        lip_nsp = M <= 6 ? 4 : 8; lip_sp = M * N1;
+        q4k::GVM g{m.down.p, m.down.rb, N1, K, xn, K, s.LIP, N1, M, lip_nsp, (size_t) lip_sp};
+        if (M == 1) gvx_launch<q4k::WF_BF16, 1>(s, g); else gvx_m<q4k::WF_BF16>(s, g);
+    }
     // all-reduce of the sublayer output (nslot partial rows of D at part) + combine with mixer m's injection; with
     // gamma also the next mixer's norm into s.xn
     void post(int g, const float* part, int nslot, const float* gamma) {
         Shard& s = sh[g];
         Shard& p = sh[1 - g];
         if (fuse) {
-            ArPostArgs a{part, nslot, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, c.D, s.out, s.R, s.li, c.hc_lr, 1.f / (float) c.hc,
-                         gamma, s.xn, c.eps};
+            ArPostArgs a{part, nslot, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, c.D, s.out, s.R, s.LIP, c.hc_lr, lip_nsp, lip_sp,
+                         1.f / (float) c.hc, gamma, s.xn, c.eps};
             k_ar_post<<<1, 1024, 0, s.st>>>(a);
             return;
         }
@@ -838,11 +947,12 @@ struct Q4Engine::Impl {
     }
     void hc_pre_rest(Shard& s, const Mixer& m) {
         const int NS = c.hc, D = c.D;
-        mv(s, m.down, s.xn, s.li);
         if (fuse) {
-            q4k::k_hc_upmix<1><<<256, 256, 0, s.st>>>(m.up.p, s.li, 0, 1.f / (float) NS, s.xn, s.mixed, D, NS, 1);
+            hc_down(s, m, s.xn, 1);
+            q4k::k_hc_upmix<1><<<256, 256, 0, s.st>>>(m.up.p, s.LIP, 0, lip_nsp, lip_sp, 1.f / (float) NS, s.xn, s.mixed, D, NS, 1);
             return;
         }
+        mv(s, m.down, s.xn, s.li);
         const int per = c.hc_lr + (m.inject ? NS : 0);
         q4k::k_hc_lo<<<(per + 255) / 256, 256, 0, s.st>>>(s.li, c.hc_lr, per, NS, 1, m.inject);
         mv(s, m.up, s.li, s.gate);
@@ -854,7 +964,7 @@ struct Q4Engine::Impl {
     }
     void mixer_layer(Shard& s, Layer& L, float theta_scale) {
         if (L.attn_idx >= 0) {
-            mv(s, L.in[0], s.mixed, s.qg); mv(s, L.in[1], s.mixed, s.kk); mv(s, L.in[2], s.mixed, s.vv);
+            mv2(s, L.in[0], L.in[1], s.mixed, s.qg); mv(s, L.in[2], s.mixed, s.vv);
             if (&s == &sh[0]) { dbg_v("Qcur_full", s.qg, 512); dbg_v("Kcur", s.kk, 256); dbg_v("Vcur", s.vv, 256); }
             const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
             qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pos,
@@ -865,7 +975,7 @@ struct Q4Engine::Impl {
                            1.f / sqrtf((float) c.hd)};
             if (c.idx_nh > 0 && !dense_only) {
                 // indexer (replicated on both GPUs): which keys this token attends to
-                mv(s, L.iq, s.mixed, s.iqv); mv(s, L.ik, s.mixed, s.ikv);
+                mv2(s, L.iq, L.ik, s.mixed, s.iqv);
                 q4k::IdxPrepArgs ia{s.iqv, s.ikv, L.iqn, L.ikn, s.iqn, s.ring + (size_t) L.attn_idx * 4 * 128,
                                     s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.rdelta, c.idx_nh, c.n_rot, theta_scale, c.eps};
                 q4k::k_idx_prep<<<1, 512, 0, s.st>>>(ia);
@@ -884,7 +994,7 @@ struct Q4Engine::Impl {
             if (&s == &sh[0]) dbg_v("attn_gated", s.att_out, 256);
             mv(s, L.out, s.att_out, s.part);
         } else {
-            mv(s, L.in[0], s.mixed, s.qkv); mv(s, L.in[1], s.mixed, s.z); mv(s, L.in[2], s.mixed, s.ba);
+            mv2(s, L.in[0], L.in[1], s.mixed, s.qkv); mv(s, L.in[2], s.mixed, s.ba);
             float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
             qk::k_gdn_conv<<<(C_l + 255) / 256, 256, 0, s.st>>>(s.qkv, hist, L.conv_w, s.conv_out, C_l);
             qk::GdnArgs ga{s.conv_out, s.z, s.ba + nvh_l, s.ba, L.dt, L.A, L.ssm_norm, s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk,
@@ -894,11 +1004,14 @@ struct Q4Engine::Impl {
             mv(s, L.out, s.gdn_out, s.part);
         }
     }
+    bool route_w_only = std::getenv("Q4_ROUTE_W") != nullptr;
     void moe(Shard& s, Layer& L) {
         const int D = c.D, k = c.n_used, nslot = k + 1;
-        mv(s, L.router, s.mixed, s.rlog);
-        mv(s, L.shgate, s.mixed, s.sgl);
-        q4k::k_route_w<<<1, 32, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, s.sgl, s.sg);
+        const float* sgl = s.sgl;
+        if (L.rsg.p) { mv(s, L.rsg, s.mixed, s.rlog); sgl = s.rlog + c.n_expert; }   // router logits | shared gate logit
+        else { mv(s, L.router, s.mixed, s.rlog); mv(s, L.shgate, s.mixed, s.sgl); }
+        if (c.n_expert == 256 && k <= 16 && !route_w_only) q4k::k_route_r<<<1, 256, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, sgl, s.sg, c.n_expert + 1);
+        else q4k::k_route_w<<<1, 32, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, sgl, s.sg);
         if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) {
             // shared expert in its own launches
             q4k::GV a{};
@@ -982,7 +1095,7 @@ struct Q4Engine::Impl {
             QCK(cudaSetDevice(s.dev));
             hc_pre(s, s.mh, normed);
             if (g == 0) dbg("result_norm", s.mixed, D);
-            mv(s, s.head, s.mixed, s.logits);
+            head_mv(s, s.mixed, s.logits);
             argmax(s, s.logits, g * V_l, s.am_val, s.am_idx);
             if (mtp) mtp_catch_dec(s);
         }
@@ -1121,7 +1234,7 @@ struct Q4Engine::Impl {
             QCK(cudaSetDevice(s.dev));
             QCK(cudaMemcpyAsync(s.mh_in, s.R, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
             hc_pre(s, s.mhh, fuse);
-            mv(s, s.head, s.mixed, s.logits);
+            head_mv(s, s.mixed, s.logits);
             if (topk) qk::k_topk_chunk<<<tk_nch(), 256, 0, s.st>>>(s.logits, V_l, g * V_l, s.tkv, s.tki);
             else argmax(s, s.logits, g * V_l, s.am_val, s.am_idx);
         }
@@ -1184,9 +1297,14 @@ struct Q4Engine::Impl {
     void moe_v(Shard& s, Layer& L, int M) {
         const int D = c.D, k = c.n_used, nslot = k + 1;
         if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) throw std::runtime_error("mixed expert shapes not supported yet");
-        mm(s, L.router, s.MIX, D, s.RL, c.n_expert, M);
-        mm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
-        q4k::k_route_w<<<M, 32, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.SGL, s.SGM);
+        if (L.rsg.p && c.n_expert == 256 && k <= 16) {   // router | shared gate in one GEMV (row stride E + 1)
+            mm(s, L.rsg, s.MIX, D, s.RL, c.n_expert + 1, M);
+            q4k::k_route_r<<<M, 256, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.RL + c.n_expert, s.SGM, c.n_expert + 1);
+        } else {
+            mm(s, L.router, s.MIX, D, s.RL, c.n_expert, M);
+            mm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
+            q4k::k_route_w<<<M, 32, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.SGL, s.SGM);
+        }
         q4k::GV a{};
         a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.Wx = L.sgu; a.sel = s.SEL; a.nsel = k; a.nslot = nslot;
         a.rows = 2 * F_l; a.rows_a = 2 * F_l; a.K = D; a.x = s.MIX; a.xs_slot = 0; a.xs_m = D; a.y = s.GU; a.ys_m = nslot * 2 * F_l; a.M = M;
@@ -1258,7 +1376,7 @@ struct Q4Engine::Impl {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
             hc_pre_m(s, s.mh, M, normed);
-            mm(s, s.head, s.MIX, c.D, s.VL, V_l, M);
+            head_mm(s, s.MIX, c.D, s.VL, M);
             for (int m = 0; m < M; ++m) argmax(s, s.VL + (size_t) m * V_l, g * V_l, s.vam_val + m, s.vam_idx + m);
         }
     }
@@ -1605,21 +1723,22 @@ struct Q4Engine::Impl {
         const int NS = c.hc, D = c.D, N1 = m.down.rows;
         const float xs = 1.f / (float) NS;
         switch (M) {
-#define UPM(K) case K: q4k::k_hc_upmix<K><<<256, 256, 0, s.st>>>(m.up.p, s.LI, N1, xs, s.XN4, s.MIX, D, NS, M); break;
+#define UPM(K) case K: q4k::k_hc_upmix<K><<<256, 256, 0, s.st>>>(m.up.p, s.LIP, N1, lip_nsp, lip_sp, xs, s.XN4, s.MIX, D, NS, M); break;
             UPM(1) UPM(2) UPM(3) UPM(4) UPM(5) UPM(6) UPM(7)
-            default: q4k::k_hc_upmix<8><<<256, 256, 0, s.st>>>(m.up.p, s.LI, N1, xs, s.XN4, s.MIX, D, NS, M); break;
+            default: q4k::k_hc_upmix<8><<<256, 256, 0, s.st>>>(m.up.p, s.LIP, N1, lip_nsp, lip_sp, xs, s.XN4, s.MIX, D, NS, M); break;
 #undef UPM
         }
     }
     void hc_combine_norm(Shard& s, const Mixer& m, int M, const float* gamma) {
-        q4k::k_hc_combine_norm<<<M, 1024, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, 1.f / (float) c.hc, gamma, s.XN4, c.D, c.eps);
+        q4k::k_hc_combine_norm<<<M, 1024, 0, s.st>>>(s.R4, s.OUT, s.LIP, c.hc_lr, m.down.rows, lip_nsp, lip_sp, 1.f / (float) c.hc, gamma, s.XN4,
+                                                     c.D, c.eps);
     }
     void hc_pre_m(Shard& s, const Mixer& m, int M, bool normed = false) {
         const int NS = c.hc, D = c.D;
         const int N1 = m.down.rows;
         if (!normed) q4k::k_hc_norm<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
+        if (fuse && M <= 8) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
         mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
-        if (fuse && M <= 8) { upmix_m(s, m, M); return; }
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
         mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
         q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
@@ -1751,7 +1870,7 @@ struct Q4Engine::Impl {
             QCK(cudaSetDevice(s.dev));
             QCK(cudaMemcpyAsync(s.R, s.R4 + (size_t) (M - 1) * NS * D, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
             hc_pre(s, s.mh);
-            mv(s, s.head, s.mixed, s.logits);
+            head_mv(s, s.mixed, s.logits);
             argmax(s, s.logits, g * V_l, s.am_val, s.am_idx);
             if (mtp) mtp_catch_m(s, M, pos0);
         }

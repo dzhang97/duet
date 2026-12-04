@@ -383,6 +383,42 @@ __global__ void __launch_bounds__(32) k_route_w(const float* __restrict__ logits
         if (sg) sg[m] = 1.f / (1.f + expf(-sgl[m]));
     }
 }
+// k_route_r: as k_route_w (same softmax by warp 0, bitwise), the top k by ranks: 256 threads, thread e counts the
+// experts ahead of it (larger, or equal with a lower index); rank < k is picked at that position. grid M; logits row
+// stride ld (E + 1 when the shared gate logit follows: sgl may point into it).
+static __global__ void __launch_bounds__(256) k_route_r(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
+                                                     float* __restrict__ w, const float* __restrict__ sgl, float* __restrict__ sg, int ld) {
+    __shared__ float p[256], pv[16];
+    __shared__ int pi[16];
+    const int m = blockIdx.x, t = threadIdx.x, lane = t & 31;
+    if (t < 32) {
+        float v[8];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { const int e = lane + 32 * j; v[j] = e < E ? logits[(size_t) m * ld + e] : -INFINITY; mx = fmaxf(mx, v[j]); }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { v[j] = lane + 32 * j < E ? expf(v[j] - mx) : 0.f; sum += v[j]; }
+        sum = warp_sum(sum);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) p[lane + 32 * j] = lane + 32 * j < E ? v[j] / sum : -INFINITY;
+    }
+    __syncthreads();
+    const float me = p[t];
+    int rank = 0;
+    for (int j = 0; j < 256; ++j) { const float o = p[j]; rank += (o > me) | ((o == me) & (j < t)); }
+    if (rank < k) { pv[rank] = me; pi[rank] = t; }
+    __syncthreads();
+    if (t == 0) {
+        float ws = 0.f;
+        for (int r = 0; r < k; ++r) ws += pv[r];
+        ws = fmaxf(ws, 6.103515625e-5f);
+        for (int r = 0; r < k; ++r) { sel[(size_t) m * k + r] = pi[r]; w[(size_t) m * k + r] = pv[r] / ws; }
+        if (sg) sg[m] = 1.f / (1.f + expf(-sgl[(size_t) m * ld]));
+    }
+}
 // one block of 256 threads per token (E == 256). logits [M][E] -> sel [M][k], w [M][k]; shared-expert gate:
 // sg[m] = sigmoid(sgl[m]).
 static __global__ void __launch_bounds__(256) k_route(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
@@ -539,12 +575,13 @@ static __global__ void k_add(const float* __restrict__ a, const float* __restric
 
 // ---------------------------------------------------------------- fused hyper-connection steps (D = 2048, NS = 4)
 // Up-projection + mix: mixed[m][d] = mean_s xn[m][s][d] sigmoid(up[s D + d] . silu(li[m][0..LR) * xscale)), M <= MM rows,
+// li = the sum of nsp split-K partials (stride spstride),
 // NS = 4. A warp takes column d: the 4 up rows (BF16, K = LR = 256: one uint4 per lane) for all rows. The 4 MM per-lane
 // partial dots are reduced by a transposed butterfly (each step halves the values a lane holds), so lane j ends with
 // the sum of value j (= 4 m + s): ~4 MM shuffles instead of 20 MM, one sigmoid per lane. Grid D / 8, 256 threads.
 template <int MM>
-static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restrict__ up, const float* __restrict__ li, int lstride, float xscale,
-                                                       const float* __restrict__ xn, float* __restrict__ mixed, int D, int NS, int M) {
+static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restrict__ up, const float* __restrict__ li, int lstride, int nsp, int spstride,
+                                                       float xscale, const float* __restrict__ xn, float* __restrict__ mixed, int D, int NS, int M) {
     constexpr int LR = 256;
     constexpr int P = 4 * MM <= 4 ? 4 : 4 * MM <= 8 ? 8 : 4 * MM <= 16 ? 16 : 32;   // values per lane, a power of 2
     __shared__ __align__(16) float xs[MM * LR];
@@ -552,7 +589,10 @@ static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restri
     for (int i = threadIdx.x; i < MM * LR; i += blockDim.x) {
         const int m = i / LR, k = i % LR;
         float v = 0.f;
-        if (m < M) { v = li[(size_t) m * lstride + k] * xscale; v = v / (1.f + expf(-v)); }
+        if (m < M) {
+            for (int j = 0; j < nsp; ++j) v += li[(size_t) j * spstride + (size_t) m * lstride + k];   // split-K partials of the down GEMV
+            v *= xscale; v = v / (1.f + expf(-v));
+        }
         xs[i] = v;
     }
     __syncthreads();
@@ -604,12 +644,14 @@ static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restri
 // (gamma null: combine only). Grid M, 1024 threads = NS (4) x 256: thread (s, t) owns float4s t and t + 256 of stream
 // s (k_hc_norm's per-thread split, so the sums are bitwise the same).
 static __global__ void __launch_bounds__(1024) k_hc_combine_norm(float* __restrict__ R, const float* __restrict__ out, const float* __restrict__ li,
-                                                                int LR, int lstride, float xscale, const float* __restrict__ gamma,
-                                                                float* __restrict__ xn, int D, float eps) {
+                                                                int LR, int lstride, int nsp, int spstride, float xscale,
+                                                                const float* __restrict__ gamma, float* __restrict__ xn, int D, float eps) {
     __shared__ float red[32];
     const int m = blockIdx.x, st = threadIdx.x >> 8, t = threadIdx.x & 255, NS = 4;
     float* r = R + ((size_t) m * NS + st) * D;
-    const float w = 2.f / (1.f + expf(-(li[(size_t) m * lstride + LR + st] * xscale)));
+    float inj = 0.f;
+    for (int j = 0; j < nsp; ++j) inj += li[(size_t) j * spstride + (size_t) m * lstride + LR + st];
+    const float w = 2.f / (1.f + expf(-(inj * xscale)));
     float4 v[2];
     float ss = 0.f;
 #pragma unroll
