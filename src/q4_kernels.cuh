@@ -13,7 +13,12 @@ namespace q4k {
 using qk::warp_sum;
 using qk::block_sum;
 
-enum WFmt : int { WF_Q4K = 0, WF_Q6K = 1, WF_Q8_0 = 2, WF_BF16 = 3, WF_F32 = 4, WF_Q5K = 5 };
+enum WFmt : int { WF_Q4K = 0, WF_Q6K = 1, WF_Q8_0 = 2, WF_BF16 = 3, WF_F32 = 4, WF_Q5K = 5, WF_Q4R = 6, WF_P3 = 7 };
+// Repacked at load (within each row, so row pointers, expert strides and row views work unchanged):
+//   WF_Q4R: a Q4_K row as [qs of every 256-block (128 B each)][the blocks' headers d, dmin, scales (16 B each)]
+//   WF_P3:  a Q6_K row in the Qwen3.8 engine's p3 layout (qw_kernels.cuh): [A uint4 x nch][B uint2 x nch][S uint16 x nch]
+//           [D float x nb], padded to 16 bytes (nch = K / 32 chunks, nb = K / 256)
+__host__ __device__ inline size_t p3_row_bytes(int K) { const size_t b = (size_t) K / 32 * 26 + (size_t) K / 256 * 4; return (b + 15) & ~(size_t) 15; }
 
 __device__ __forceinline__ float bf(uint32_t w16) { return __uint_as_float(w16 << 16); }
 
@@ -168,6 +173,8 @@ __host__ __device__ inline size_t wf_row_bytes(int fmt, int K) {
         case WF_Q4K: return (size_t) K / 256 * 144;
         case WF_Q5K: return (size_t) K / 256 * 176;
         case WF_Q6K: return (size_t) K / 256 * 210;
+        case WF_Q4R: return (size_t) K / 256 * 144;
+        case WF_P3: return p3_row_bytes(K);
         case WF_Q8_0: return (size_t) K / 32 * 34;
         case WF_BF16: return (size_t) K * 2;
         default: return (size_t) K * 4;
@@ -341,6 +348,181 @@ static __global__ void __launch_bounds__(NT) k_gvx(GVM a) {
         for (int m = 0; m < MM; ++m) {
             const float v = warp_sum(acc[m]);
             if (lane == 0 && m < a.M) y[(size_t) m * a.ldy + r] = v;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- GEMV over the repacked formats (decode and verify)
+// y[m][slot][r] = W_slot[r] . x[m][slot] as k_gv (slots, sel, two parts, xform 0 / 2), but: lane = 32-weight chunk (LPR
+// lanes per row, RW = 32 / LPR rows per warp, NCL chunks per lane), x staged per chunk in the format's consumption
+// order, pre-scaled and rotated by (c & 7) * 4 (conflict-free float4 reads); quant fields read in place as mantissas
+// of 2^23 (exact products); the next row's weights are loaded before the current row is reduced.
+// MT == 1: one x row per block (blockIdx.z = token m; experts). MT > 1: MT rows (dense, a.M <= MT) sharing each
+// weight; ks > 1 splits K (blockIdx.y = part, partial sums at y + part * zs).
+// Q4R chunk c of a 256-block (cb = c & 7 = 2p + h) = qs bytes [32p + 16h, +16): 16 weights of sub-block 2p (low
+// nibbles) and 16 of 2p + 1 (high). Word i's fields: bits 0, 4, 8, 12 and (w >> 16) 0, 4, 8, 12 = byte k = 2 (f >> 2) +
+// ((f >> 1) & 1), high nibble f & 1 (f = field 0..7), x scaled 16^-(f & 3).
+__device__ __forceinline__ float fl23(uint32_t w, uint32_t mask) {
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(r) : "r"(w), "r"(mask), "r"(0x4B000000u));
+    return __uint_as_float(r) - 8388608.f;
+}
+__device__ __forceinline__ void q4r_word(uint32_t w, const float4 xa, const float4 xb, float& lo, float& hi) {
+    const uint32_t h = w >> 16;
+    lo = fmaf(fl23(w, 0xFu), xa.x, lo); hi = fmaf(fl23(w, 0xF0u), xa.y, hi); lo = fmaf(fl23(w, 0xF00u), xa.z, lo); hi = fmaf(fl23(w, 0xF000u), xa.w, hi);
+    lo = fmaf(fl23(h, 0xFu), xb.x, lo); hi = fmaf(fl23(h, 0xF0u), xb.y, hi); lo = fmaf(fl23(h, 0xF00u), xb.z, lo); hi = fmaf(fl23(h, 0xF000u), xb.w, hi);
+}
+// scale / min of sub-blocks 2p, 2p + 1 from a Q4_K header (branch-free)
+__device__ __forceinline__ void q4r_sm(const uint4& hd, int p, float& s0, float& m0, float& s1, float& m1) {
+    const uint32_t A = hd.y, B = hd.z, C = hd.w;
+    const uint32_t S = p < 2 ? (A & 0x3F3F3F3Fu) : ((C & 0x0F0F0F0Fu) | ((A >> 2) & 0x30303030u));
+    const uint32_t Mn = p < 2 ? (B & 0x3F3F3F3Fu) : (((C >> 4) & 0x0F0F0F0Fu) | ((B >> 2) & 0x30303030u));
+    const int sh = 16 * (p & 1);
+    s0 = (float) ((S >> sh) & 255); s1 = (float) ((S >> (sh + 8)) & 255);
+    m0 = (float) ((Mn >> sh) & 255); m1 = (float) ((Mn >> (sh + 8)) & 255);
+}
+// source index (within K) and scale of consumption slot s of chunk c
+template <int FMT>
+__device__ __forceinline__ int gq_src(int c, int s, float& sc) {
+    if (FMT == WF_Q4R) {
+        const int wi = s >> 3, f = s & 7, k = 2 * (f >> 2) + ((f >> 1) & 1), hi = f & 1, cb = c & 7;
+        sc = (f & 3) == 0 ? 1.f : (f & 3) == 1 ? 1.f / 16.f : (f & 3) == 2 ? 1.f / 256.f : 1.f / 4096.f;
+        return (c >> 3) * 256 + 64 * (cb >> 1) + 16 * (cb & 1) + 4 * wi + k + 32 * hi;
+    }
+    const float4 v = qk::c_slot4[(s >> 2) & 3];
+    sc = (&v.x)[s & 3];
+    return c * 32 + s;
+}
+struct GQRaw { uint4 a; uint4 b; uint32_t s; float d; };   // Q4R: a = qs, b = header; P3: a = A, b.xy = B, s = S, d = D
+template <int FMT>
+__device__ __forceinline__ void gq_load(const uint8_t* row, int c, int nch, GQRaw& r) {
+    if (FMT == WF_Q4R) {
+        r.a = __ldg((const uint4*) row + c);
+        r.b = __ldg((const uint4*) (row + (size_t) nch * 16) + (c >> 3));
+    } else {
+        r.a = __ldg((const uint4*) row + c);
+        const uint2 b = __ldg((const uint2*) (row + (size_t) nch * 16) + c);
+        r.b.x = b.x; r.b.y = b.y;
+        r.s = __ldg((const unsigned short*) (row + (size_t) nch * 24) + c);
+        r.d = __ldg((const float*) (row + (size_t) nch * 26) + (c >> 3));
+    }
+}
+template <int FMT, int MT, int LPR, int NCL>
+static __global__ void __launch_bounds__(256) k_gq(GV a, int ks, size_t zs) {
+    constexpr int RW = 32 / LPR;
+    constexpr int MTP = MT <= 1 ? 1 : MT <= 2 ? 2 : MT <= 4 ? 4 : 8;
+    extern __shared__ __align__(16) float xs[];
+    const int K = a.K, nch_all = K >> 5;
+    const int part = ks > 1 ? (int) blockIdx.y : 0, slot = ks > 1 ? 0 : (int) blockIdx.y, mz = blockIdx.z;
+    const int kp = K / ks, nch = kp >> 5, c0 = part * nch;
+    float* xsum = xs + MT * kp;   // Q4R: [MT][nch][2] (sub-block halves' sums of x, unscaled)
+    // ---- stage x: a warp per (row m, chunk), lane = consumption slot; Q4R also the chunk's two sub-block half sums
+    //      (unscaled; shuffles over lanes of one parity)
+    {
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        float sc;
+        for (int pc = warp; pc < MT * nch; pc += blockDim.x >> 5) {
+            const int m = pc / nch, cl = pc % nch, c = c0 + cl;
+            const int src = gq_src<FMT>(c, lane, sc);
+            const int mm = MT == 1 ? mz : m;
+            float v = 0.f;
+            if (MT == 1 || m < a.M) {
+                if (a.xform == 2) {
+                    const float* gu = a.x + ((size_t) mm * a.nslot + slot) * 2 * K;
+                    const float wt = slot < a.nsel ? a.xw[mm * a.nsel + slot] : a.xsg[mm];
+                    const float g = gu[src], u = gu[K + src];
+                    v = (g / (1.f + expf(-g))) * u * wt;
+                } else v = a.x[(size_t) mm * a.xs_m + (size_t) slot * a.xs_slot + src];
+            }
+            xs[(size_t) m * kp + cl * 32 + ((lane + (c & 7) * 4) & 31)] = v * sc;
+            if (FMT == WF_Q4R) {
+                float t = v;
+                t += __shfl_xor_sync(0xffffffffu, t, 2); t += __shfl_xor_sync(0xffffffffu, t, 4);
+                t += __shfl_xor_sync(0xffffffffu, t, 8); t += __shfl_xor_sync(0xffffffffu, t, 16);
+                if (lane < 2) xs[MT * kp + (size_t) pc * 2 + lane] = t;   // xsum [m][cl][lo, hi]
+            }
+        }
+    }
+    // ---- matrix and the first row's weights (in flight while x is staged)
+    const uint8_t* base; size_t boff;
+    if (slot < a.nsel) { base = a.W + (size_t) a.sel[mz * a.nsel + slot] * a.mstride; boff = a.boff; }
+    else { base = a.Wx; boff = a.xboff; }
+    const size_t rb = wf_row_bytes(FMT, K);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane / LPR, li = lane % LPR;
+    const int rstride = gridDim.x * 8 * RW;
+    auto rowp = [&](int r) { return r < a.rows_a ? base + (size_t) r * rb : base + boff + (size_t) (r - a.rows_a) * rb; };
+    GQRaw raw[NCL];
+    int rb0 = (blockIdx.x * 8 + warp) * RW;
+    auto load = [&](int r0) {
+        const int r = r0 + sub;
+        if (r < a.rows) {
+            const uint8_t* row = rowp(r);
+#pragma unroll
+            for (int q = 0; q < NCL; ++q) gq_load<FMT>(row, c0 + li + LPR * q, nch_all, raw[q]);
+        }
+    };
+    if (rb0 < a.rows) load(rb0);
+    __syncthreads();
+    float* y = a.y + (MT == 1 ? (size_t) mz * a.ys_m : 0) + (size_t) slot * a.rows + (size_t) part * zs;
+    for (; rb0 < a.rows; rb0 += rstride) {
+        GQRaw cur[NCL];
+#pragma unroll
+        for (int q = 0; q < NCL; ++q) cur[q] = raw[q];
+        if (rb0 + rstride < a.rows) load(rb0 + rstride);
+        float acc[MTP];
+#pragma unroll
+        for (int m = 0; m < MTP; ++m) acc[m] = 0.f;
+#pragma unroll
+        for (int q = 0; q < NCL; ++q) {
+            const int cl = li + LPR * q, c = c0 + cl, rot = (c & 7) * 4;
+            if (FMT == WF_Q4R) {
+                float s0, m0, s1, m1;
+                q4r_sm(cur[q].b, (c & 7) >> 1, s0, m0, s1, m1);
+                const float2 dm = __half22float2(*(const __half2*) &cur[q].b.x);
+                const uint32_t w[4] = {cur[q].a.x, cur[q].a.y, cur[q].a.z, cur[q].a.w};
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const float* xc = xs + (size_t) m * kp + cl * 32;
+                    float lo = 0.f, hi = 0.f;
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi)
+                        q4r_word(w[wi], *(const float4*) (xc + ((8 * wi + rot) & 31)), *(const float4*) (xc + ((8 * wi + 4 + rot) & 31)), lo, hi);
+                    const float* xsm = xsum + ((size_t) m * nch + cl) * 2;
+                    acc[m] += dm.x * (s0 * lo + s1 * hi) - dm.y * (m0 * xsm[0] + m1 * xsm[1]);
+                }
+            } else {
+                const float d0 = cur[q].d * (float) (int8_t) (cur[q].s & 0xFF), d1 = cur[q].d * (float) (int8_t) (cur[q].s >> 8);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const float* xc = xs + (size_t) m * kp + cl * 32;
+                    const float g0 = qk::grp_p3(cur[q].a.x, cur[q].a.y, cur[q].a.z, xc, rot);
+                    const float g1 = qk::grp_p3(cur[q].a.w, cur[q].b.x, cur[q].b.y, xc, rot + 16);
+                    acc[m] = fmaf(d0, g0, acc[m]);
+                    acc[m] = fmaf(d1, g1, acc[m]);
+                }
+            }
+        }
+        // reduce over the row's LPR lanes; MT > 1: transposed (lane group j ends with value idx)
+        int idx = 0, n = MTP;
+#pragma unroll
+        for (int o = LPR / 2; o >= 1; o >>= 1) {
+            if (n > 1) {
+                const bool hb = (lane & o) != 0;
+#pragma unroll
+                for (int i = 0; i < MTP / 2; ++i) {
+                    if (i < n / 2) {
+                        const float send = hb ? acc[i] : acc[i + n / 2], keep = hb ? acc[i + n / 2] : acc[i];
+                        acc[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+                    }
+                }
+                if (hb) idx += n / 2;
+                n >>= 1;
+            } else acc[0] += __shfl_xor_sync(0xffffffffu, acc[0], o);
+        }
+        const int r = rb0 + sub;
+        if (r < a.rows) {
+            if (MT == 1) { if (li == 0) y[r] = acc[0]; }
+            else if ((li & (LPR / MTP - 1)) == 0 && idx < a.M) y[(size_t) idx * a.ys_m + r] = acc[0];
         }
     }
 }

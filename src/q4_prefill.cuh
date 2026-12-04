@@ -11,8 +11,32 @@ namespace q4k {
 
 // 16 consecutive weights [16 h, 16 h + 16) of the 32-column sub-block `sb` (global column 32 sb) of a row -> out
 template <int FMT>
-__device__ __forceinline__ void deq16(const uint8_t* __restrict__ row, int sb, int h, float* out) {
-    if (FMT == WF_Q4K || FMT == WF_Q5K) {
+__device__ __forceinline__ void deq16(const uint8_t* __restrict__ row, int sb, int h, float* out, int K) {
+    if (FMT == WF_Q4R) {   // qs of block b at b * 128, its header at (K / 256) * 128 + b * 16
+        const int b = sb >> 3, j = sb & 7, p = j >> 1;
+        const uint8_t* H = row + (size_t) (K / 256) * 128 + (size_t) b * 16;
+        const float d = __half2float(*(const __half*) H), dmin = __half2float(*(const __half*) (H + 2));
+        float sc, m;
+        q4k_scale_min(H + 4, j, sc, m);
+        const float ds = d * sc, dm = dmin * m;
+        const uint8_t* q = row + (size_t) b * 128 + 32 * p + 16 * h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = ds * (float) ((j & 1) ? q[i] >> 4 : q[i] & 15) - dm;
+    } else if (FMT == WF_P3) {   // chunk sb: half h = words (A.x, A.y, A.z) or (A.w, B.x, B.y), sub-scale S byte h
+        const int nch = K / 32;
+        const uint32_t* A = (const uint32_t*) (row + (size_t) sb * 16);
+        const uint32_t* B = (const uint32_t*) (row + (size_t) nch * 16 + (size_t) sb * 8);
+        const uint32_t wa = h ? A[3] : A[0], wb = h ? B[0] : A[1], wc = h ? B[1] : A[2];
+        const unsigned short S = *(const unsigned short*) (row + (size_t) nch * 24 + (size_t) sb * 2);
+        const float d = *(const float*) (row + (size_t) nch * 26 + (size_t) (sb >> 3) * 4) * (float) (int8_t) (h ? S >> 8 : S & 0xFF);
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            out[k] = d * (float) ((int) ((wa >> (6 * k)) & 63) - 32);
+            out[5 + k] = d * (float) ((int) ((wb >> (6 * k)) & 63) - 32);
+            out[10 + k] = d * (float) ((int) ((wc >> (6 * k)) & 63) - 32);
+        }
+        out[15] = d * (float) ((int) ((wa >> 30) | ((wb >> 30) << 2) | ((wc >> 30) << 4)) - 32);
+    } else if (FMT == WF_Q4K || FMT == WF_Q5K) {
         const int b = sb >> 3, j = sb & 7, p = j >> 1;
         const uint8_t* B = row + (size_t) b * (FMT == WF_Q4K ? 144 : 176);
         const float d = __half2float(*(const __half*) B), dmin = __half2float(*(const __half*) (B + 2));
@@ -122,7 +146,7 @@ static __global__ void __launch_bounds__(256) k_gemm(GA a) {
         for (int i = t; i < BN * 2; i += 256) {
             const int r = i >> 1, h = i & 1;
             float w16[16];
-            if (n0 + r < a.N) deq16<FMT>(W + (size_t) (n0 + r) * a.rb, sb, h, w16);
+            if (n0 + r < a.N) deq16<FMT>(W + (size_t) (n0 + r) * a.rb, sb, h, w16, a.K);
             else {
 #pragma unroll
                 for (int k = 0; k < 16; ++k) w16[k] = 0.f;
@@ -193,7 +217,7 @@ static __global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
     auto load = [&](int st, int buf) {   // step st: columns [16 st, 16 st + 16) = half (st & 1) of sub-block st / 2
         if (t < 128) {
             float w16[16];
-            if (wok) deq16<FMT>(wrow, st >> 1, st & 1, w16);
+            if (wok) deq16<FMT>(wrow, st >> 1, st & 1, w16, a.K);
             else {
 #pragma unroll
                 for (int k = 0; k < 16; ++k) w16[k] = 0.f;

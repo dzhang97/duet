@@ -131,6 +131,35 @@ void q6k_to_p3(const uint8_t* rows, size_t rb, int nrows, int K, P3Host& o) {
         }
 }
 
+// rows of Q4_K / Q6_K (raw ggml, K columns) -> WF_Q4R / WF_P3 rows (q4_kernels.cuh)
+void repack_rows(int fmt, const std::vector<uint8_t>& in, int nrows, int K, std::vector<uint8_t>& out) {
+    const int nb = K / 256, nch = K / 32;
+    if (fmt == q4k::WF_Q4K) {
+        const size_t rb = (size_t) nb * 144;
+        out.resize((size_t) nrows * rb);
+        for (int r = 0; r < nrows; ++r) {
+            const uint8_t* src = in.data() + (size_t) r * rb;
+            uint8_t* dst = out.data() + (size_t) r * rb;
+            for (int b = 0; b < nb; ++b) {
+                std::memcpy(dst + (size_t) b * 128, src + (size_t) b * 144 + 16, 128);
+                std::memcpy(dst + (size_t) nb * 128 + (size_t) b * 16, src + (size_t) b * 144, 16);
+            }
+        }
+        return;
+    }
+    const size_t ib = (size_t) nb * 210, ob = q4k::p3_row_bytes(K);
+    out.assign((size_t) nrows * ob, 0);
+    P3Host h;
+    for (int r = 0; r < nrows; ++r) {
+        q6k_to_p3(in.data() + (size_t) r * ib, ib, 1, K, h);
+        uint8_t* dst = out.data() + (size_t) r * ob;
+        std::memcpy(dst, h.A.data(), (size_t) nch * 16);
+        std::memcpy(dst + (size_t) nch * 16, h.B.data(), (size_t) nch * 8);
+        std::memcpy(dst + (size_t) nch * 24, h.S.data(), (size_t) nch * 2);
+        std::memcpy(dst + (size_t) nch * 26, h.D.data(), (size_t) nb * 4);
+    }
+}
+
 // decode (one token, D = 2048, NS = 4): all-reduce of the sublayer output (the sum of nslot partial rows of n, the MoE
 // slots) fused with the hyper-connection combine R[s] += 2 sigmoid(inj_s) out and the next mixer's norm (gamma; null:
 // none). Thread (s, t) of the 1024 owns float4s t and t + 256 of stream s: the arithmetic of k_slot_sum + k_ar +
@@ -415,7 +444,10 @@ struct Q4Engine::Impl {
                 }
             }
     }
-    WMat load_mat(Shard& s, const GgufTensor& t, const std::vector<Run>& rows, const std::vector<Run>& cols, const std::vector<uint8_t>* raw = nullptr) {
+    // rp: repack (Q4R / P3) - for the large dense matrices and the experts; the small ones (2048-row output projections,
+    // attn_v) stay ggml blocks: k_gq's fixed cost per launch exceeds its gain there
+    WMat load_mat(Shard& s, const GgufTensor& t, const std::vector<Run>& rows, const std::vector<Run>& cols, const std::vector<uint8_t>* raw = nullptr,
+                  bool rp = false) {
         WMat m;
         m.fmt = wfmt(t.type);
         if (m.fmt < 0) throw std::runtime_error(std::string("unsupported weight type ") + ggml_type_name(t.type) + " for " + t.name);
@@ -427,8 +459,19 @@ struct Q4Engine::Impl {
         std::vector<uint8_t> out;
         out.reserve((size_t) m.rows * m.rb);
         slice(raw->data(), t.row_bytes(), m.fmt, rows, cols, out);
+        if (rp) repack(m.fmt, out, m.rows, m.K);
+        m.rb = q4k::wf_row_bytes(m.fmt, m.K);
         m.p = upload(out, s.bytes);
         return m;
+    }
+    // Q4_K -> WF_Q4R, Q6_K -> WF_P3 in place (K a multiple of 256; Q4_NO_REPACK=1 keeps the ggml blocks)
+    bool repack_on = std::getenv("Q4_NO_REPACK") == nullptr;
+    void repack(int& fmt, std::vector<uint8_t>& rows, int nrows, int K) {
+        if (!repack_on || K % 256 || (fmt != q4k::WF_Q4K && fmt != q4k::WF_Q6K)) return;
+        std::vector<uint8_t> o;
+        repack_rows(fmt, rows, nrows, K, o);
+        rows.swap(o);
+        fmt = fmt == q4k::WF_Q4K ? q4k::WF_Q4R : q4k::WF_P3;
     }
     WMat load_full(Shard& s, const GgufTensor& t) { return load_mat(s, t, {{0, t.rows()}}, {{0, t.ne[0]}}); }
     Mixer load_mixer(Shard& s, const std::string& pre, bool inject) {
@@ -650,8 +693,8 @@ struct Q4Engine::Impl {
                     if (!recurrent) {
                         L.attn_idx = ia;
                         L.q_norm = f32_dev(s, qn); L.k_norm = f32_dev(s, kn);
-                        L.in[0] = load_mat(s, T(bn(l, "attn_q.weight")), {{(int64_t) g * nqh_l * 2 * c.hd, (int64_t) nqh_l * 2 * c.hd}}, all_d);
-                        L.in[1] = load_mat(s, T(bn(l, "attn_k.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
+                        L.in[0] = load_mat(s, T(bn(l, "attn_q.weight")), {{(int64_t) g * nqh_l * 2 * c.hd, (int64_t) nqh_l * 2 * c.hd}}, all_d, nullptr, true);
+                        L.in[1] = load_mat(s, T(bn(l, "attn_k.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d, nullptr, true);
                         L.in[2] = load_mat(s, T(bn(l, "attn_v.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
                         L.nin = 3;
                         L.out = load_mat(s, T(bn(l, "attn_output.weight")), {{0, c.D}}, {{(int64_t) g * nqh_l * c.hd, (int64_t) nqh_l * c.hd}});
@@ -681,8 +724,8 @@ struct Q4Engine::Impl {
                         for (const Run& r : vh_runs) ba_rows.push_back({c.nvh + r.start, r.len});  // alpha
                         const GgufTensor& tq = T(bn(l, "attn_qkv_gate.weight"));
                         const std::vector<uint8_t> rq = read_all(tq);
-                        L.in[0] = load_mat(s, tq, qkv_rows, all_d, &rq);
-                        L.in[1] = load_mat(s, tq, z_rows, all_d, &rq);
+                        L.in[0] = load_mat(s, tq, qkv_rows, all_d, &rq, true);
+                        L.in[1] = load_mat(s, tq, z_rows, all_d, &rq, true);
                         L.in[2] = load_mat(s, T(bn(l, "ssm_beta_alpha.weight")), ba_rows, all_d);
                         L.nin = 3;
                         L.out = load_mat(s, T(bn(l, "ssm_out.weight")), {{0, c.D}}, v_cols);
@@ -718,16 +761,22 @@ struct Q4Engine::Impl {
                             slice(ru.data() + e * erg, tu.row_bytes(), fg, {{(int64_t) g * F_l, F_l}}, all_d, gu);
                             slice(rd.data() + e * erd, td.row_bytes(), fd, {{0, c.D}}, {{(int64_t) g * F_l, F_l}}, dn);
                         }
-                        L.gu = upload(gu, s.bytes); L.gu_fmt = fg; L.gu_rb = q4k::wf_row_bytes(fg, c.D);
-                        L.dn = upload(dn, s.bytes); L.dn_fmt = fd; L.dn_rb = q4k::wf_row_bytes(fd, F_l);
+                        int fg2 = fg, fd2 = fd;
+                        repack(fg2, gu, c.n_expert * 2 * F_l, c.D);
+                        repack(fd2, dn, c.n_expert * c.D, F_l);
+                        L.gu = upload(gu, s.bytes); L.gu_fmt = fg2; L.gu_rb = q4k::wf_row_bytes(fg2, c.D);
+                        L.dn = upload(dn, s.bytes); L.dn_fmt = fd2; L.dn_rb = q4k::wf_row_bytes(fd2, F_l);
                         const int sfg = wfmt(tsg.type), sfd = wfmt(tsd.type);
                         if (sfg < 0 || sfd < 0) throw std::runtime_error("unsupported shared expert type");
                         std::vector<uint8_t> sgu, sdn;
                         slice(rsg.data(), tsg.row_bytes(), sfg, {{(int64_t) g * Fs_l, Fs_l}}, all_d, sgu);
                         slice(rsu.data(), tsu.row_bytes(), sfg, {{(int64_t) g * Fs_l, Fs_l}}, all_d, sgu);
                         slice(rsd.data(), tsd.row_bytes(), sfd, {{0, c.D}}, {{(int64_t) g * Fs_l, Fs_l}}, sdn);
-                        L.sgu = upload(sgu, s.bytes); L.sgu_fmt = sfg;
-                        L.sdn = upload(sdn, s.bytes); L.sdn_fmt = sfd;
+                        int sfg2 = sfg, sfd2 = sfd;
+                        repack(sfg2, sgu, 2 * Fs_l, c.D);
+                        repack(sfd2, sdn, c.D, Fs_l);
+                        L.sgu = upload(sgu, s.bytes); L.sgu_fmt = sfg2;
+                        L.sdn = upload(sdn, s.bytes); L.sdn_fmt = sfd2;
                     }
                     if (l == c.ple_layer) {
                         s.ple_key = load_full(s, T(bn(l, "ple_key.weight")));
@@ -859,7 +908,40 @@ struct Q4Engine::Impl {
     template <int F> void gv_launch(Shard& s, const q4k::GV& a, int bx) {
         q4k::k_gv<F><<<dim3(bx, a.nslot, a.M), 256, (size_t) a.K * 4, s.st>>>(a);
     }
+    // repacked formats: k_gq with MT rows of x (MT > 1: dense, a.M <= MT; ks K parts with partials at a.y + part zs)
+    template <int F, int MT, int LPR, int NCL> void gq_go(Shard& s, const q4k::GV& a, int ks, size_t zs) {
+        constexpr int RW = 32 / LPR;
+        const int kp = a.K / ks;
+        const size_t smem = (size_t) MT * kp * 4 + (F == q4k::WF_Q4R ? (size_t) MT * (kp / 32) * 2 * 4 : 0);
+        const int per = (a.rows + 8 * RW - 1) / (8 * RW);
+        const int bx = std::max(1, std::min(per, gq_cap / std::max(1, a.nslot * ks)));
+        q4k::k_gq<F, MT, LPR, NCL><<<dim3(bx, ks > 1 ? ks : a.nslot, MT == 1 ? a.M : 1), 256, smem, s.st>>>(a, ks, zs);
+    }
+    int gq_cap = std::getenv("Q4_GQ_CAP") ? std::atoi(std::getenv("Q4_GQ_CAP")) : 112;
+    template <int F, int MT> void gq_mt(Shard& s, const q4k::GV& a, int ks, size_t zs) {
+        const int nch = a.K / ks / 32;
+        if (nch == 8) gq_go<F, MT, 8, 1>(s, a, ks, zs);
+        else if (nch == 16) gq_go<F, MT, 16, 1>(s, a, ks, zs);
+        else if (nch == 32) gq_go<F, MT, 32, 1>(s, a, ks, zs);
+        else if (nch == 64) gq_go<F, MT, 32, 2>(s, a, ks, zs);
+        else if (nch == 128) gq_go<F, MT, 32, 4>(s, a, ks, zs);
+        else throw std::runtime_error("k_gq: unsupported K " + std::to_string(a.K));
+    }
+    template <int F> void gq_f(Shard& s, const q4k::GV& a, int MT, int ks, size_t zs) {
+        switch (MT) {
+            case 1: gq_mt<F, 1>(s, a, ks, zs); break;
+            case 2: gq_mt<F, 2>(s, a, ks, zs); break;
+            case 3: gq_mt<F, 3>(s, a, ks, zs); break;
+            case 4: gq_mt<F, 4>(s, a, ks, zs); break;
+            default: gq_mt<F, 8>(s, a, ks, zs); break;
+        }
+    }
+    void gq(Shard& s, const q4k::GV& a, int MT = 1, int ks = 1, size_t zs = 0) {
+        if (a.xform == 1) throw std::runtime_error("k_gq: no hyper-connection staging");
+        if (a.fmt_ == q4k::WF_Q4R) gq_f<q4k::WF_Q4R>(s, a, MT, ks, zs); else gq_f<q4k::WF_P3>(s, a, MT, ks, zs);
+    }
     void gv(Shard& s, const q4k::GV& a) {
+        if (a.fmt_ == q4k::WF_Q4R || a.fmt_ == q4k::WF_P3) { gq(s, a); return; }
         const int bx = std::max(1, std::min((a.rows + 7) / 8, 448 / std::max(1, a.nslot)));
         switch (a.fmt_) {
             case q4k::WF_Q4K: gv_launch<q4k::WF_Q4K>(s, a, bx); break;
@@ -1145,6 +1227,20 @@ struct Q4Engine::Impl {
     void mm(Shard& s, const WMat& W, const float* X, int ldx, float* Y, int ldy, int M, int r0 = 0, int N = -1) {
         if (N < 0) N = W.rows - r0;
         if (M > 8) { gemm(s, W, X, ldx, Y, ldy, M, r0, N); return; }
+        if (M > 1 && (W.fmt == q4k::WF_Q4R || W.fmt == q4k::WF_P3)) {
+            q4k::GV a{};
+            a.Wx = W.p + (size_t) r0 * W.rb; a.nsel = 0; a.nslot = 1; a.rows = N; a.rows_a = N; a.K = W.K;
+            a.x = X; a.xs_m = ldx; a.y = Y; a.ys_m = ldy; a.M = M; a.fmt_ = W.fmt;
+            const int MT = M <= 4 ? M : 8;
+            int ks = 1;
+            while ((size_t) MT * (W.K / ks) * 4 > 40 * 1024 && (W.K / ks) % 512 == 0) ks *= 2;
+            if (ks > 1) {
+                if ((size_t) ks * M * ldy > split_cap) throw std::runtime_error("mm: split buffer too small");
+                a.y = s.SPL; gq(s, a, MT, ks, (size_t) M * ldy);
+                q4k::k_sum_splits<<<(M * N + 255) / 256, 256, 0, s.st>>>(s.SPL, Y, M, N, ldy, ks, (size_t) M * ldy);
+            } else gq(s, a, MT);
+            return;
+        }
         if (M > 1 && !gvm_off) {
             q4k::GVM g{W.p + (size_t) r0 * W.rb, W.rb, N, W.K, X, ldx, Y, ldy, M, 1, 0};
             // split K: staged rows <= 48 KB; long K over few rows (hyper-connection down: 260 x 8192). Not for short K: the
@@ -1712,6 +1808,8 @@ struct Q4Engine::Impl {
         (void) ks;
         switch (fmt) {
             case q4k::WF_Q4K: gemm_fmt<q4k::WF_Q4K>(s, a, grid_y, grouped); break;
+            case q4k::WF_Q4R: gemm_fmt<q4k::WF_Q4R>(s, a, grid_y, grouped); break;
+            case q4k::WF_P3: gemm_fmt<q4k::WF_P3>(s, a, grid_y, grouped); break;
             case q4k::WF_Q5K: gemm_fmt<q4k::WF_Q5K>(s, a, grid_y, grouped); break;
             case q4k::WF_Q6K: gemm_fmt<q4k::WF_Q6K>(s, a, grid_y, grouped); break;
             case q4k::WF_Q8_0: gemm_fmt<q4k::WF_Q8_0>(s, a, grid_y, grouped); break;
