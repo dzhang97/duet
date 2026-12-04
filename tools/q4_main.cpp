@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
     if (mode == "acc" && argc > 5) o.max_ctx = std::atoi(argv[5]);
     if (const char* e = std::getenv("Q4_GRAPHS")) o.graphs = std::atoi(e) != 0;
     if (const char* e = std::getenv("Q4_CTX")) o.max_ctx = std::atoi(e);
+    if (const char* e = std::getenv("Q4_BATCH")) o.max_batch = std::atoi(e);
     if (const char* e = std::getenv("Q4_MTP")) o.mtp_path = e;
     Q4Engine eng;
     std::string err;

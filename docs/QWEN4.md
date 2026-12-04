@@ -37,7 +37,8 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 
 | | llama.cpp (2026-12-03, best of `-sm layer` / `tensor`) | duet |
 | --- | --- | --- |
-| Decode | 41.6 t/s | 67 t/s (68 through the server) |
+| Decode | 41.6 t/s | 76 t/s |
+| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 86-88 t/s greedy with 1-2 drafts (`q4 spec`); ~77 t/s through the server's adaptive policy |
 | Prefill, 512 / 2112 / 4300 tokens | 598 t/s (pp512) | 520 / 630-640 / 639 t/s |
 
 Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
@@ -58,7 +59,17 @@ table's rows stay cached), chunked prefill (2048 tokens), checkpoints / parking 
 reproduces greedy output exactly), Qwen4 chat template (effort xhigh / high / low / off, XML tool calls, tool role),
 `qwen4` pre-tokenizer.
 
-Not yet: MTP drafting (the `mtp-*.gguf` file), picture input (`mmproj-Qwen4-35B-A3B-BF16.gguf`; also needs M-RoPE
+Speculative decoding (2026-12-04): the MTP block from the separate `mtp-*.gguf` drafts; verification of 2-8 tokens is
+a graph-captured decode with M rows, and commit replays only the kept rows from the state saved before the round.
+Greedy speculative output is identical to plain greedy decoding; MTP acceptance matches llama.cpp's (55 % vs 58 % per
+draft token with 3 drafts; the first draft alone ~94 % on code). Verifying 2 tokens costs ~21 ms against 13 ms for
+one decode step (experts read per token, hyper-connection GEMVs, 82 all-reduces), which caps the gain at +15 %.
+
+Context: 512k fits without MTP (0.5 GiB free per GPU; decode 70 t/s at the start, 57 at 131k, 40 near 500k: the
+indexer's top-512 selection is one GPU block over all pools). With MTP loaded 512k needs `--batch 1024` and leaves
+0.15 GiB, too tight; ~400k is the practical limit with speculation.
+
+Not yet: picture input (`mmproj-Qwen4-35B-A3B-BF16.gguf`; also needs M-RoPE
 positions in the indexer), decode tuning (hyper-connection norm 16 us x 81, router 19 us x 40, all-reduce 27 us x 80
 per token), fp16 GEMM for prefill. The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is
 the same engine with a dense FFN.
@@ -90,8 +101,8 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 
 ## Next
 
-1. MTP drafting (one HC attention + MoE block; verify of 2-8 tokens through the decode kernels with M rows).
-2. Decode: fuse the hyper-connection pre-mix (norm + down + lo + up + mix) and the router; fewer all-reduces.
+1. Long context: multi-block top-512 selection in the indexer (decode 40 t/s near 500k).
+2. Verify: one read per distinct expert across the M tokens; fuse the hyper-connection pre-mix; fewer all-reduces.
 3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
 4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
