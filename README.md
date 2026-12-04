@@ -153,7 +153,10 @@ sampling defaults (`general.sampling.*`) come from the same file:
   dequantises in registers, flash attention into its fp16 tiles), so 128k context fits both Qwen3.8-27B files (stock:
   0.67 GiB free per GPU). The 1 GB token embedding stays in pinned host memory (each lookup copies the 4 KB row over
   PCIe; no measurable cost). vs fp16 KV, mean KLD to llama.cpp (fp16 KV): 768 tokens 0.000022 -> 0.000048, 32k
-  0.000054 -> 0.000068 (PPL 1.4355 -> 1.4362, top-1 100 %).
+  0.000054 -> 0.000068 (PPL 1.4355 -> 1.4362, top-1 100 %). For comparison, llama.cpp fits 128k on these
+  cards only with a q4_0 KV cache (`-ctk q4_0 -ctv q4_0` in `~/start.sh`, ~4.5 bits); fp16 KV for 128k would be
+  4.25 GiB per GPU (17 attention layers incl. MTP x 4 KV heads x 256 x 2 bytes x 2), which does not fit beside the
+  11.1 GiB of weights and the prefill buffers.
 * Q8_0 / Q4_0: decode reads bytes / nibbles as float mantissas (`prmt` / `lop3`), prefill decodes them to fp16 scaled by a
   per-tensor power of two.
 * vs llama.cpp-p100 logits (same GGUF): abliterated Q6_K mean KLD 0.000031 (prefill) / 0.000033 (decode), top-1 99.6 %;
@@ -263,7 +266,8 @@ the server fetches no remote URLs) in user and tool messages:
 
 ## Media (images, video, speech)
 
-The daemon also serves OpenAI's media endpoints, each backed by a worker of its own (built from source next to duet):
+The daemon also serves OpenAI's media endpoints, each backed by a worker of its own (built from source next to duet).
+Every weight file, its source repository, size, licence notes and conversions: [docs/WEIGHTS.md](docs/WEIGHTS.md).
 
 | Endpoint | Models (`models.json`) | Worker | Where |
 | --- | --- | --- | --- |
@@ -346,6 +350,9 @@ Hermes has no setting for a custom video endpoint (its video providers are fal, 
 OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 
 ## Limitations / next
+
+* Qwen4: only Qwen4-35B-A3B is released (MoE, GGUF arch `qwen4exp`); duet does not run it yet. Architecture, what is
+  missing and the plan: [docs/QWEN4.md](docs/QWEN4.md).
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
   parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared
