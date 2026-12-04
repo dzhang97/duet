@@ -833,21 +833,40 @@ static __global__ void __launch_bounds__(256) k_idx_score(const float* __restric
     if (nvis <= topp) return;
     for (int i = threadIdx.x; i < nh * 128; i += blockDim.x) q[i] = qn[i];
     __syncthreads();
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    // 8 lanes per pool (4 pools a warp): lane j holds the 4-dim partials of "virtual lanes" j + 8 i (i < 4) of the
+    // one-warp-per-pool formulation and reduces them in the same xor-tree order (16, 8 in registers; 4, 2, 1 by
+    // shuffles inside the 8-lane group): the scores are bitwise those of a warp_sum over 32 lanes.
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5, j = lane & 7, grp = lane >> 3;
     const float sc = 1.f / sqrtf(128.f);
-    for (int b = blockIdx.x * nw + warp; b < nvis; b += gridDim.x * nw) {
-        const uint2 kr = *(const uint2*) (pooled + (size_t) b * 128 + lane * 4);
-        const __half2 k01 = *(const __half2*) &kr.x, k23 = *(const __half2*) &kr.y;
-        const float k0 = __low2float(k01), k1 = __high2float(k01), k2 = __low2float(k23), k3 = __high2float(k23);
+    for (int b0 = (blockIdx.x * nw + warp) * 4; b0 < nvis; b0 += gridDim.x * nw * 4) {
+        const int b = b0 + grp;
+        const bool ok = b < nvis;
+        float k[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint2 kr = make_uint2(0u, 0u);
+            if (ok) kr = *(const uint2*) (pooled + (size_t) b * 128 + 4 * (j + 8 * i));
+            const __half2 k01 = *(const __half2*) &kr.x, k23 = *(const __half2*) &kr.y;
+            k[i][0] = __low2float(k01); k[i][1] = __high2float(k01); k[i][2] = __low2float(k23); k[i][3] = __high2float(k23);
+        }
         float tot = 0.f;
         for (int h = 0; h < nh; ++h) {
-            const float* qq = q + h * 128 + lane * 4;
-            float dd = qq[0] * k0;
-            dd = fmaf(qq[1], k1, dd); dd = fmaf(qq[2], k2, dd); dd = fmaf(qq[3], k3, dd);
-            dd = warp_sum(dd);
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float* qq = q + h * 128 + 4 * (j + 8 * i);
+                float dd = qq[0] * k[i][0];
+                dd = fmaf(qq[1], k[i][1], dd); dd = fmaf(qq[2], k[i][2], dd); dd = fmaf(qq[3], k[i][3], dd);
+                v[i] = dd;
+            }
+            // xor 16 (i ^ 2), xor 8 (i ^ 1): lane L and L ^ o both form own + other, a + b == b + a
+            float dd = (v[0] + v[2]) + (v[1] + v[3]);
+            dd += __shfl_xor_sync(0xffffffffu, dd, 4);
+            dd += __shfl_xor_sync(0xffffffffu, dd, 2);
+            dd += __shfl_xor_sync(0xffffffffu, dd, 1);
             tot += fmaxf(dd, 0.f);
         }
-        if (lane == 0) score[b] = tot * sc;
+        if (j == 0 && ok) score[b] = tot * sc;
     }
 }
 // key list (one block of 1024): dense (all positions <= p) when nvis <= topp, else the topp best pools (ties: lower
@@ -924,6 +943,153 @@ static __global__ void __launch_bounds__(1024) k_idx_select(const float* __restr
     const int tail0 = 4 * nvis;
     for (int i = t; tail0 + i <= p; i += blockDim.x) keys[4 * nsel + i] = tail0 + i;
     if (t == 0) *nkeys = 4 * nsel + (p + 1 - tail0);
+}
+
+// ---------------------------------------------------------------- indexer top-k, multi-block (decode / verify)
+// The same key list as k_idx_select (topp best pools, ties: lower index first, in index order, then the incomplete
+// block), over grid (SEL_NB, M) blocks of 256 in five launches: three radix histogram passes (score bits 20-31, 8-19,
+// 0-7; the last block of each pass scans the histogram and stores the digit for the next), per-block counts of the
+// pools above / at the threshold, and the in-order write (which also clears the histograms for the next use).
+constexpr int SEL_NB = 112;
+struct SelArgs {
+    const float* score; const int* pos; int topp; int* keys; int* nkeys; int sstride; int kstride; int pos_add;
+    unsigned* h1; unsigned* h2; unsigned* h3;   // [M][4096], [M][4096], [M][256], zero between uses
+    int* cnt;                                   // [M][SEL_NB][2]: pools above / at the threshold per block
+    unsigned* thr;                              // [M][4]: digits so far (bits), number still to take, pass counter
+};
+__device__ __forceinline__ int sel_nvis(const SelArgs& a, int m, int& p) { p = (a.pos ? *a.pos : 0) + a.pos_add + m; return (p + 1) >> 2; }
+// digit of a histogram (nbins: 256 or 4096, descending) holding the need-th largest; need -= the counts above it.
+// 256 threads, a prefix sum over 256 groups (from the top); sm: 258 unsigned.
+__device__ void sel_scan(const unsigned* h, int nbins, unsigned& need, unsigned& dig, unsigned* sm) {
+    const int t = threadIdx.x, per = nbins / 256, g0 = (255 - t) * per;
+    unsigned own = 0;
+    for (int i = 0; i < per; ++i) own += *(volatile const unsigned*) &h[g0 + i];
+    sm[t] = own;
+    __syncthreads();
+    for (int o = 1; o < 256; o <<= 1) {
+        const unsigned v = t >= o ? sm[t - o] : 0u;
+        __syncthreads();
+        sm[t] += v;
+        __syncthreads();
+    }
+    const unsigned incl = sm[t], excl = incl - own;
+    if (excl < need && incl >= need) {
+        unsigned acc = excl; int bb = g0 + per - 1;
+        for (; bb > g0; --bb) { const unsigned hv = *(volatile const unsigned*) &h[bb]; if (acc + hv >= need) break; acc += hv; }
+        sm[256] = (unsigned) bb; sm[257] = need - acc;
+    }
+    __syncthreads();
+    dig = sm[256]; need = sm[257];
+    __syncthreads();
+}
+template <int PASS>   // 1, 2, 3: histogram passes
+static __global__ void __launch_bounds__(256) k_sel_hist(SelArgs a) {
+    __shared__ unsigned sh[4096 + 260];
+    __shared__ bool last;
+    const int m = blockIdx.y, t = threadIdx.x;
+    int p; const int nvis = sel_nvis(a, m, p);
+    if (nvis <= a.topp) return;
+    const float* sc = a.score + (size_t) m * a.sstride;
+    unsigned* st = a.thr + 4 * m;
+    const unsigned pre = PASS == 1 ? 0u : st[0];   // digits so far: d1 (pass 2), d1 << 12 | d2 (pass 3)
+    const int nb = PASS == 3 ? 256 : 4096;
+    for (int i = t; i < nb; i += 256) sh[i] = 0;
+    __syncthreads();
+    for (int b = blockIdx.x * 256 + t; b < nvis; b += gridDim.x * 256) {
+        const unsigned u = __float_as_uint(sc[b]);
+        if (PASS == 1) atomicAdd(&sh[u >> 20], 1u);
+        else if (PASS == 2) { if ((u >> 20) == pre) atomicAdd(&sh[(u >> 8) & 4095], 1u); }
+        else if ((u >> 8) == pre) atomicAdd(&sh[u & 255], 1u);
+    }
+    __syncthreads();
+    unsigned* g = PASS == 1 ? a.h1 + (size_t) m * 4096 : PASS == 2 ? a.h2 + (size_t) m * 4096 : a.h3 + (size_t) m * 256;
+    for (int i = t; i < nb; i += 256) if (sh[i]) atomicAdd(&g[i], sh[i]);
+    __threadfence();
+    __syncthreads();
+    if (t == 0) last = atomicInc(&st[3], gridDim.x - 1) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    unsigned need = PASS == 1 ? (unsigned) a.topp : st[1], dig;
+    sel_scan(g, nb, need, dig, sh + 4096);
+    if (t == 0) { st[0] = PASS == 1 ? dig : PASS == 2 ? (pre << 12) | dig : (pre << 8) | dig; st[1] = need; }
+}
+// block range of pools: contiguous, a multiple of 256
+__device__ __forceinline__ void sel_range(int nvis, int& b0, int& b1) {
+    const int chunk = ((nvis + gridDim.x - 1) / gridDim.x + 255) & ~255;
+    b0 = min(nvis, (int) blockIdx.x * chunk); b1 = min(nvis, b0 + chunk);
+}
+static __global__ void __launch_bounds__(256) k_sel_count(SelArgs a) {
+    __shared__ int wc[2][8];
+    const int m = blockIdx.y, t = threadIdx.x;
+    int p; const int nvis = sel_nvis(a, m, p);
+    if (nvis <= a.topp) return;
+    const unsigned thr = a.thr[4 * m];
+    const float* sc = a.score + (size_t) m * a.sstride;
+    int b0, b1; sel_range(nvis, b0, b1);
+    int gt = 0, eq = 0;
+    for (int b = b0 + t; b < b1; b += 256) { const unsigned u = __float_as_uint(sc[b]); gt += u > thr; eq += u == thr; }
+    for (int o = 16; o; o >>= 1) { gt += __shfl_xor_sync(0xffffffffu, gt, o); eq += __shfl_xor_sync(0xffffffffu, eq, o); }
+    if ((t & 31) == 0) { wc[0][t >> 5] = gt; wc[1][t >> 5] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int G = 0, E = 0;
+        for (int i = 0; i < 8; ++i) { G += wc[0][i]; E += wc[1][i]; }
+        a.cnt[((size_t) m * gridDim.x + blockIdx.x) * 2] = G; a.cnt[((size_t) m * gridDim.x + blockIdx.x) * 2 + 1] = E;
+    }
+}
+static __global__ void __launch_bounds__(256) k_sel_write(SelArgs a) {
+    __shared__ int wc[8], s_sel, s_eq;
+    const int m = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int p; const int nvis = sel_nvis(a, m, p);
+    int* keys = a.keys + (size_t) m * a.kstride;
+    // clear the histograms for the next use
+    for (int i = blockIdx.x * 256 + t; i < 4096; i += gridDim.x * 256) { a.h1[(size_t) m * 4096 + i] = 0; a.h2[(size_t) m * 4096 + i] = 0; }
+    if (blockIdx.x == 0) for (int i = t; i < 256; i += 256) a.h3[(size_t) m * 256 + i] = 0;
+    if (nvis <= a.topp) {   // dense: every position
+        for (int i = blockIdx.x * 256 + t; i <= p; i += gridDim.x * 256) keys[i] = i;
+        if (blockIdx.x == 0 && t == 0) a.nkeys[m] = p + 1;
+        return;
+    }
+    const unsigned thr = a.thr[4 * m], need = a.thr[4 * m + 1];
+    if (t == 0) {
+        int gb = 0, eb = 0;
+        for (int j = 0; j < (int) blockIdx.x; ++j) { gb += a.cnt[((size_t) m * gridDim.x + j) * 2]; eb += a.cnt[((size_t) m * gridDim.x + j) * 2 + 1]; }
+        s_sel = gb + min(eb, (int) need); s_eq = eb;
+    }
+    __syncthreads();
+    const float* sc = a.score + (size_t) m * a.sstride;
+    int b0, b1; sel_range(nvis, b0, b1);
+    for (int base = b0; base < b1; base += 256) {
+        const int b = base + t;
+        const unsigned u = b < b1 ? __float_as_uint(sc[b]) : 0u;
+        const bool gt = b < b1 && u > thr, eq = b < b1 && u == thr;
+        const unsigned em = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wc[w] = __popc(em);
+        __syncthreads();
+        int eqr = s_eq;
+        for (int i = 0; i < w; ++i) eqr += wc[i];
+        eqr += __popc(em & ((1u << lane) - 1));
+        const bool take = gt || (eq && eqr < (int) need);
+        __syncthreads();
+        if (t == 0) { int tot = 0; for (int i = 0; i < 8; ++i) tot += wc[i]; s_eq += tot; }
+        const unsigned tm = __ballot_sync(0xffffffffu, take);
+        __syncthreads();
+        if (lane == 0) wc[w] = __popc(tm);
+        __syncthreads();
+        int before = s_sel;
+        for (int i = 0; i < w; ++i) before += wc[i];
+        before += __popc(tm & ((1u << lane) - 1));
+        if (take) { keys[4 * before] = 4 * b; keys[4 * before + 1] = 4 * b + 1; keys[4 * before + 2] = 4 * b + 2; keys[4 * before + 3] = 4 * b + 3; }
+        __syncthreads();
+        if (t == 0) { int tot = 0; for (int i = 0; i < 8; ++i) tot += wc[i]; s_sel += tot; }
+        __syncthreads();
+    }
+    if (blockIdx.x == 0) {   // the incomplete block after the topp pools
+        const int tail0 = 4 * nvis;
+        for (int i = t; tail0 + i <= p; i += 256) keys[4 * a.topp + i] = tail0 + i;
+        if (t == 0) a.nkeys[m] = 4 * a.topp + (p + 1 - tail0);
+    }
 }
 
 // ---------------------------------------------------------------- MTP input

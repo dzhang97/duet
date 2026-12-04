@@ -274,6 +274,7 @@ struct Q4Engine::Impl {
         float* SPL = nullptr;   // split-K partials
         float* amx_part = nullptr; unsigned* amx_cnt = nullptr;   // k_argmax2 scratch
         float* LIP = nullptr;   // split-K partials of the hyper-connection down projection (fused path)
+        unsigned *selh1 = nullptr, *selh2 = nullptr, *selh3 = nullptr, *selthr = nullptr; int* selcnt = nullptr;   // multi-block top-k
         // LM head in the p3 layout (Q6_K heads): decode / draft / prefill via k_qgemv, verify via k_vgemv + k_vsum (Yp)
         uint4* h3A = nullptr; uint2* h3B = nullptr; uint16_t* h3S = nullptr; float* h3D = nullptr; float* Yp = nullptr;
         float* stbuf = nullptr; std::vector<float*> ck; int32_t* tail_dev = nullptr;
@@ -301,10 +302,14 @@ struct Q4Engine::Impl {
     bool snap_valid = false;           // st0 holds the state before the current draft / verify round
     bool vmode = false;                // the forward running is a verify (keeps per-layer rows for the commit replay)
     int v_pos = -1, v_M = 0;
-    cudaGraphExec_t mexec[2][NG] = {{nullptr, nullptr}, {nullptr, nullptr}};   // draft step graphs: argmax, top-k candidates
+    cudaGraphExec_t mexec_[2][2][NG] = {};   // draft step graphs [deep][argmax, top-k candidates]
     float* h_tk = nullptr;
     int tk_nch() const { return (V_l + qk::TKQ_CH - 1) / qk::TKQ_CH; }
-    cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
+    cudaGraphExec_t gexec_[2][NG] = {};      // decode graphs [deep]
+    // deep: positions past DEEP_POS use the multi-block indexer top-k (fewer launches pay off below that); graphs are
+    // captured per variant
+    const int DEEP_POS = std::getenv("Q4_DEEP_POS") ? std::atoi(std::getenv("Q4_DEEP_POS")) : 8192;
+    bool deep = false;
     bool graph_ready = false;
     int ar_idx = 0;
     // n-gram table: mmap of the GGUF file
@@ -782,6 +787,9 @@ struct Q4Engine::Impl {
                 s.iqv = dalloc<float>(c.idx_nh * 128 + 128, s.bytes); s.ikv = s.iqv + c.idx_nh * 128; s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
                 s.pooled = dalloc<__half>((size_t) n_attn_all() * (ctx / 4) * 128, s.bytes);
                 s.score = dalloc<float>(ctx / 4 + 1, s.bytes);
+                s.selh1 = dalloc<unsigned>((size_t) VMAX * 4096, s.bytes); s.selh2 = dalloc<unsigned>((size_t) VMAX * 4096, s.bytes);
+                s.selh3 = dalloc<unsigned>((size_t) VMAX * 256, s.bytes); s.selcnt = dalloc<int>((size_t) VMAX * q4k::SEL_NB * 2, s.bytes);
+                s.selthr = dalloc<unsigned>((size_t) VMAX * 4, s.bytes);
                 s.keys = dalloc<int>((size_t) std::max<size_t>(c.idx_topk + 4, ctx), s.bytes); s.nkeys = dalloc<int>(1, s.bytes);
             }
             if (mtp) {
@@ -902,6 +910,19 @@ struct Q4Engine::Impl {
         vs.y[0] = Y; vs.start[0] = 0; vs.start[1] = V_l; vs.nseg = 1; vs.total = V_l; vs.M = M; vs.ksplit = ks; vs.Yp = s.Yp;
         qk::k_vsum<<<(V_l * M + 255) / 256, 256, 0, s.st>>>(vs);
     }
+    // indexer key lists of M tokens at *pos + m (scores at score + m sstride): multi-block top-k when deep (Q4_SEL1: always
+    // the one-block kernel)
+    bool sel1 = std::getenv("Q4_SEL1") != nullptr;
+    void idx_select(Shard& s, const float* score, int sstride, int* keys, int kstride, int* nkeys, int M, int topp) {
+        if (sel1 || !deep) { q4k::k_idx_select<<<M, 1024, 0, s.st>>>(score, s.pos, topp, keys, nkeys, sstride, kstride, 0); return; }
+        q4k::SelArgs a{score, s.pos, topp, keys, nkeys, sstride, kstride, 0, s.selh1, s.selh2, s.selh3, s.selcnt, s.selthr};
+        const dim3 g(q4k::SEL_NB, M);
+        q4k::k_sel_hist<1><<<g, 256, 0, s.st>>>(a);
+        q4k::k_sel_hist<2><<<g, 256, 0, s.st>>>(a);
+        q4k::k_sel_hist<3><<<g, 256, 0, s.st>>>(a);
+        q4k::k_sel_count<<<g, 256, 0, s.st>>>(a);
+        q4k::k_sel_write<<<g, 256, 0, s.st>>>(a);
+    }
     // argmax of the local vocab slice (one launch, AMAX_BLOCKS blocks)
     void argmax(Shard& s, const float* x, int idx_off, float* val, int* idx) {
         q4k::k_argmax2<<<q4k::AMAX_BLOCKS, 256, 0, s.st>>>(x, V_l, idx_off, val, idx, s.amx_part, s.amx_cnt);
@@ -981,7 +1002,7 @@ struct Q4Engine::Impl {
                 q4k::k_idx_prep<<<1, 512, 0, s.st>>>(ia);
                 const int topp = c.idx_topk / c.idx_kp;
                 q4k::k_idx_score<<<112, 256, 0, s.st>>>(s.iqn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.score, c.idx_nh, topp, 0, 0);
-                q4k::k_idx_select<<<1, 1024, 0, s.st>>>(s.score, s.pos, topp, s.keys, s.nkeys, 0, 0);
+                idx_select(s, s.score, 0, s.keys, 0, s.nkeys, 1, topp);
                 aa.keys = s.keys; aa.nkeys = s.nkeys;
             }
             const int G = nqh_l / nkv_l;
@@ -1265,7 +1286,7 @@ struct Q4Engine::Impl {
                 q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, 0, M, s.pos);
                 const int topp = c.idx_topk / c.idx_kp, sstride = o.max_ctx / 4 + 1, kstride = c.idx_topk + 4;
                 q4k::k_idx_score<<<dim3(112, M), 256, 0, s.st>>>(s.IQN, s.pooled + pl_off, s.pos, s.SCM, c.idx_nh, topp, c.idx_nh * 128, sstride, 0);
-                q4k::k_idx_select<<<M, 1024, 0, s.st>>>(s.SCM, s.pos, topp, s.KEYS, s.NK, sstride, kstride, 0);
+                idx_select(s, s.SCM, sstride, s.KEYS, kstride, s.NK, M, topp);
                 aa.keys = s.KEYS; aa.nkeys = s.NK; aa.kstride = kstride;
             }
             const int G = nqh_l / nkv_l;
@@ -1380,7 +1401,7 @@ struct Q4Engine::Impl {
             for (int m = 0; m < M; ++m) argmax(s, s.VL + (size_t) m * V_l, g * V_l, s.vam_val + m, s.vam_idx + m);
         }
     }
-    cudaGraphExec_t vexec[VMAX + 1][NG] = {};
+    cudaGraphExec_t vexec_[2][VMAX + 1][NG] = {};
     void verify_launch(const int32_t* tk, int M, int pos) {
         for (int i = 0; i < M; ++i) toks[pos + i] = tk[i];
         if (c.ple_layer >= 0) {
@@ -1396,8 +1417,9 @@ struct Q4Engine::Impl {
             QCK(cudaMemcpyAsync(s.pos, &pos, 4, cudaMemcpyHostToDevice, s.st));
             if (c.ple_layer >= 0) QCK(cudaMemcpyAsync(s.PE, h_ple_m, (size_t) M * c.D * 4, cudaMemcpyHostToDevice, s.st));
         }
-        if (!o.graphs) { enqueue_verify(M); return; }
-        cudaGraphExec_t* ge = vexec[M];
+        if (!o.graphs) { deep = pos + M > DEEP_POS; enqueue_verify(M); return; }
+        deep = pos + M > DEEP_POS;
+        cudaGraphExec_t* ge = vexec_[deep][M];
         if (!ge[0]) capture(ge, [&] { enqueue_verify(M); });
         for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaGraphLaunch(ge[g], sh[g].st)); }
     }
@@ -1418,8 +1440,13 @@ struct Q4Engine::Impl {
     // all draft / verify graphs up front (the first rounds then cost what later ones do)
     void prepare_spec() {
         if (!mtp || !o.graphs) return;
-        for (int t = 0; t < 2; ++t) if (!mexec[t][0]) capture(mexec[t], [&] { enqueue_draft(t == 1); });
-        for (int m = 2; m <= VMAX; ++m) if (!vexec[m][0]) capture(vexec[m], [&] { enqueue_verify(m); });
+        const bool d0 = deep;
+        for (int dp = 0; dp < 2; ++dp) {
+            deep = dp;
+            for (int t = 0; t < 2; ++t) if (!mexec_[dp][t][0]) capture(mexec_[dp][t], [&] { enqueue_draft(t == 1); });
+            for (int m = 2; m <= VMAX; ++m) if (!vexec_[dp][m][0]) capture(vexec_[dp][m], [&] { enqueue_verify(m); });
+        }
+        deep = d0;
     }
     void snapshot() {
         if (snap_valid) return;
@@ -1437,7 +1464,8 @@ struct Q4Engine::Impl {
             QCK(cudaMemcpyAsync(s.mtok, &t, 4, cudaMemcpyHostToDevice, s.st));
             QCK(cudaMemcpyAsync(s.pos, &q, 4, cudaMemcpyHostToDevice, s.st));
         }
-        cudaGraphExec_t* ge = mexec[topk ? 1 : 0];
+        deep = q >= DEEP_POS;
+        cudaGraphExec_t* ge = mexec_[deep][topk ? 1 : 0];
         if (!ge[0]) capture(ge, [&] { enqueue_draft(topk); });
         for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaGraphLaunch(ge[g], sh[g].st)); }
     }
@@ -1619,8 +1647,10 @@ struct Q4Engine::Impl {
             QCK(cudaMemcpyAsync(s.pos, &pos, 4, cudaMemcpyHostToDevice, s.st));
             if (c.ple_layer >= 0) QCK(cudaMemcpyAsync(s.ple_emb, h_ple, (size_t) c.D * 4, cudaMemcpyHostToDevice, s.st));
         }
+        deep = pos >= DEEP_POS;
         if (o.graphs) {
-            if (!graph_ready) {
+            cudaGraphExec_t* gexec = gexec_[deep];
+            if (!gexec[0]) {
                 for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamBeginCapture(sh[g].st, cudaStreamCaptureModeRelaxed)); }
                 graph_capturing = true;
                 enqueue_token();

@@ -37,8 +37,8 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 
 | | llama.cpp (2026-12-03, best of `-sm layer` / `tensor`) | duet |
 | --- | --- | --- |
-| Decode | 41.6 t/s | 76 t/s |
-| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 103 t/s greedy with 1-2 drafts (`q4 spec`); through the server 98-100 t/s (greedy code), 92 (prose), 76-82 (temperature 1) |
+| Decode | 41.6 t/s | 92 t/s (82 at 131k context, 78 at 500k) |
+| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 110-112 t/s greedy with 1-2 drafts (`q4 spec`); through the server ~106 t/s (greedy code), 94 (prose), 86-88 (temperature 1) |
 | Prefill, 512 / 2112 / 4300 tokens | 598 t/s (pp512) | 520 / 630-640 / 639 t/s |
 
 Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
@@ -79,9 +79,21 @@ slower for Q4_K), branch-free scale decode, unrolled / software-pipelined block 
 each distinct expert once across the verify tokens (no gain even at full overlap: the expert GEMVs are not bandwidth
 bound). The P2P all-reduce itself is 8-10 us; the rest of its profiled 24-33 us is waiting for the other GPU.
 
-Context: 512k fits without MTP (0.5 GiB free per GPU; decode 70 t/s at the start, 57 at 131k, 40 near 500k: the
-indexer's top-512 selection is one GPU block over all pools). With MTP loaded 512k needs `--batch 1024` and leaves
-0.15 GiB, too tight; ~400k is the practical limit with speculation.
+Context: 512k fits without MTP (0.5 GiB free per GPU). With MTP loaded 512k needs `--batch 1024` and leaves 0.15 GiB,
+too tight; ~400k is the practical limit with speculation. Decode by position: 92 t/s at the start, 84 past 2k (the
+indexer engages), 82 at 131k, 78 at 500k (was 40: the top-512 selection ran in one block, ~1 ms per attention layer
+at 500k). Past 8k positions the selection runs over 112 blocks (k_sel_*: three radix histogram passes whose last
+block stores the digit, block counts, in-order write: the same key list, bitwise) and the scoring uses 8 lanes per
+pool in the same reduction order; shorter contexts keep the one-block kernel (graphs captured per variant).
+
+Decode fusions (2026-12-04): the all-reduce kernel also sums the MoE slots, applies the hyper-connection combine and
+the next mixer's RMS norm; one kernel for low-rank SiLU + up projection + stream mix; the MoE activation applied while
+staging the down projection's input; router + shared-expert gate in one GEMV with a rank-based top-k; GEMVs that
+share an input launched together; the 260 x 8192 mixer down projection split over K with the consumers summing the
+partials; one-launch argmax. ~1150 -> ~660 kernels per token. The LM head is converted at load to the Qwen3.8
+engine's p3 layout (k_qgemv / k_vgemv: ~450 GB/s against ~280). Q4_NO_FUSE=1 restores the separate kernels; the KLD
+between the two paths (0.029 on a 1050-token chat) equals that of changing only the prefill chunk size (0.032):
+rounding noise, which this model amplifies.
 
 Not yet: picture input (`mmproj-Qwen4-35B-A3B-BF16.gguf`; also needs M-RoPE
 positions in the indexer), decode tuning (hyper-connection norm 16 us x 81, router 19 us x 40, all-reduce 27 us x 80
@@ -116,8 +128,12 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 ## Next
 
 1. Long context: multi-block top-512 selection in the indexer (decode 40 t/s near 500k).
-2. GEMV issue efficiency (decode and verify): fewer instructions per weight; the drafter's LM head (~0.6 ms of a ~1.1 ms
-   draft step).
+2. GEMV efficiency: the Qwen3.8 engine's design (weights split into aligned streams, fields read in place as float
+   mantissas, a fixed column chunk per lane, x rotated in shared memory, next row prefetched) on a Q4_K prototype:
+   500 GB/s on a 75 MB matrix against 250 for k_gv, +40 % at expert size (5 MB), +8 % at 2.4 MB (fixed costs). Needs
+   a Q4_K repack (two streams, same bytes) read by decode, verify and the prefill GEMM, and p3 for the Q6_K experts.
+   A reduced draft vocabulary (EAGLE-3 style) was weighed and not done: ids < 64k cover ~97.5 % of the text, it would
+   save ~0.3 ms per draft step against a ~2.5 % acceptance loss.
 3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
 4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
