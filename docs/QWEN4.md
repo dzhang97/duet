@@ -147,14 +147,16 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 
 ## Next
 
-1. Long context: multi-block top-512 selection in the indexer (decode 40 t/s near 500k).
-2. Per-launch fixed cost, not bytes, is what is left: ~660 kernels per token, most 5-15 us. One-row k_gq launches cost
+1. Per-launch fixed cost, not bytes, is what is left: ~660 kernels per token, most 5-15 us. One-row k_gq launches cost
    ~8 us fixed (k_gv ~6.5), which keeps attn_v (256 rows) on ggml blocks. Tried 2026-12-04 and dropped: the
    hyper-connection matrices (BF16, ~680 MB per token on each GPU) as 8-bit rows (fp32 scale per 32): half the bytes,
    but the down projection (11.7 vs 10.4 us) and the up + mix kernel (11.7 vs 10.5) are no faster, decode unchanged,
    and KLD vs BF16 0.117 (top-1 89 %), 4x the rounding-noise floor. Splitting them over the GPUs needs two more
-   exchanges per mixer (~8 us each, 162 per token) for ~0.8 ms of reads. The lever is fewer, larger kernels.
-3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
+   exchanges per mixer (~8 us each, 162 per token) for ~0.8 ms of reads. Launches themselves are cheap (160 extra
+   empty kernels in the decode graph: +0.15 ms), so merging kernels buys little; the time is the dependency chain
+   inside each one (stage x, load weights, reduce). Levers: run independent GEMVs on parallel graph branches (a few %),
+   or a persistent decode kernel that prefetches the next step's weights (large rewrite).
+2. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
 
 Expert offload to system RAM (asked 2026-12-03): not useful for this model. Context is not VRAM-bound: only 10 of 40
 layers keep KV, 1 KV head per GPU, so a token costs ~6 KB per GPU (8-bit KV + pooled indexer keys); at 131072
