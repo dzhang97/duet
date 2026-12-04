@@ -746,7 +746,7 @@ __global__ void __launch_bounds__(512) k_gdn_scan2(GdnScan2Args a) {
 }
 // y = rmsnorm(o) * w * silu(z), grid (M, nvh), 128 threads; in place on o -> y allowed
 __global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w,
-                                                  float* __restrict__ y, int nvh, float eps) {
+                                                  float* __restrict__ y, int nvh, float eps, int sig_gate = 0) {
     __shared__ float red[32];
     const int m = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
     const size_t i = ((size_t) m * nvh + h) * 128 + j;
@@ -754,7 +754,7 @@ __global__ void __launch_bounds__(128) k_gdn_out_m(const float* __restrict__ o, 
     const float ss = block_sum(ov * ov, red);
     const float scale = 1.f / sqrtf(ss / 128.f + eps);
     const float zv = z[i];
-    y[i] = ((ov * scale) * w[j]) * (zv / (1.f + expf(-zv)));
+    y[i] = ((ov * scale) * w[j]) * (sig_gate ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv)));
 }
 
 // ---------------------------------------------------------------- attention over a chunk

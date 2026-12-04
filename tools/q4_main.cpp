@@ -72,8 +72,10 @@ int main(int argc, char** argv) {
         if (std::fread(hdr, 4, 3, f) != 3 || hdr[1] != V) { std::fprintf(stderr, "bad reference header\n"); return 1; }
         const int rows = hdr[0], first = hdr[2];
         const double t0 = now_s();
-        for (int p = 0; p < first; ++p)
-            if (!eng.decode(ids[p], p, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+        if (std::getenv("Q4_STEP")) {
+            for (int p = 0; p < first; ++p)
+                if (!eng.decode(ids[p], p, nullptr, err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+        } else if (first > 0 && !eng.prefill(ids.data(), first, 0, nullptr, err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
         const double t1 = now_s();
         std::vector<float> ref(V);
         std::vector<double> lr, lg;

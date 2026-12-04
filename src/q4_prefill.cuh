@@ -1,0 +1,253 @@
+// q4_prefill.cuh - Qwen4 MoE prefill kernels (sm_60, fp32 math): tiled GEMM over raw ggml rows (dequantised per
+// 32-column sub-block into shared memory), optionally grouped by expert, and the MoE token grouping.
+#pragma once
+#include <cstdint>
+#include <cuda_fp16.h>
+
+#include "q4_kernels.cuh"
+
+namespace duet {
+namespace q4k {
+
+// 16 consecutive weights [16 h, 16 h + 16) of the 32-column sub-block `sb` (global column 32 sb) of a row -> out
+template <int FMT>
+__device__ __forceinline__ void deq16(const uint8_t* __restrict__ row, int sb, int h, float* out) {
+    if (FMT == WF_Q4K || FMT == WF_Q5K) {
+        const int b = sb >> 3, j = sb & 7, p = j >> 1;
+        const uint8_t* B = row + (size_t) b * (FMT == WF_Q4K ? 144 : 176);
+        const float d = __half2float(*(const __half*) B), dmin = __half2float(*(const __half*) (B + 2));
+        float s, m;
+        q4k_scale_min(B + 4, j, s, m);
+        const float ds = d * s, dm = dmin * m;
+        if (FMT == WF_Q4K) {
+            const uint8_t* q = B + 16 + 32 * p + 16 * h;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) out[i] = ds * (float) ((j & 1) ? q[i] >> 4 : q[i] & 15) - dm;
+        } else {
+            const uint8_t* qh = B + 16 + 16 * h;
+            const uint8_t* q = B + 48 + 32 * p + 16 * h;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int v = ((j & 1) ? q[i] >> 4 : q[i] & 15) | (((qh[i] >> j) & 1) << 4);
+                out[i] = ds * (float) v - dm;
+            }
+        }
+    } else if (FMT == WF_Q6K) {
+        const int b = sb >> 3, j = sb & 7;
+        const uint8_t* B = row + (size_t) b * 210;
+        const float d = __half2float(*(const __half*) (B + 208));
+        const int n = j >> 2, quad = j & 3;
+        const uint8_t* ql = B + 64 * n + 32 * (quad & 1);
+        const uint8_t* qh = B + 128 + 32 * n;
+        const int8_t* sc = (const int8_t*) (B + 192);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int l = 16 * h + i;
+            const int q = ((ql[l] >> (4 * (quad >> 1))) & 15) | (((qh[l] >> (2 * quad)) & 3) << 4);
+            out[i] = d * (float) sc[8 * n + l / 16 + 2 * quad] * (float) (q - 32);
+        }
+    } else if (FMT == WF_Q8_0) {
+        const uint8_t* B = row + (size_t) sb * 34;
+        const float d = __half2float(*(const __half*) B);
+        const int8_t* q = (const int8_t*) (B + 2 + 16 * h);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = d * (float) q[i];
+    } else if (FMT == WF_BF16) {
+        const uint16_t* r = (const uint16_t*) row + 32 * sb + 16 * h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = bf(r[i]);
+    } else {
+        const float* r = (const float*) row + 32 * sb + 16 * h;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = r[i];
+    }
+}
+
+// Y[out(i)][n] = sum_k X[in(i)][k] W[n][k], rows i of a tile of BM, columns n of a tile of BN (256 threads: 16 x 16,
+// TM = BM / 16 rows x TN = BN / 16 columns each). Grouped (tiles != null): blockIdx.y indexes tiles[] = (expert,
+// first entry); entries list[off[e] + i] (pair ids) give out(i) = pair and in(i) = pair / in_div; W of expert e at
+// W + e mstride. Dense: in(i) = out(i) = blockIdx.y BM + i < M. accumulate: Y += instead of Y =.
+struct GA {
+    const uint8_t* W; size_t mstride; size_t rb; int N; int K;
+    const float* X; int ldx; float* Y; int ldy; int M;
+    const int2* tiles; const int* ntiles; const int* off; const int* list; int in_div;
+    int accumulate;
+};
+template <int FMT, int BM, int BN>
+__global__ void __launch_bounds__(256) k_gemm(GA a) {
+    constexpr int TM = BM / 16, TN = BN / 16, BK = 32;
+    __shared__ __align__(16) float Xs[BK][BM + 4];
+    __shared__ __align__(16) float Ws[BK][BN + 4];
+    __shared__ int in_r[BM], out_r[BM];
+    const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    const int n0 = blockIdx.x * BN;
+    const uint8_t* W = a.W;
+    int nrow;
+    if (a.tiles) {
+        if ((int) blockIdx.y >= *a.ntiles) return;
+        const int2 tl = a.tiles[blockIdx.y];
+        const int e = tl.x, st = tl.y;
+        const int cnt = a.off[e + 1] - a.off[e];
+        nrow = min(BM, cnt - st);
+        W += (size_t) e * a.mstride;
+        if (t < BM) {
+            const int pr = t < nrow ? a.list[a.off[e] + st + t] : -1;
+            out_r[t] = pr; in_r[t] = pr >= 0 ? pr / a.in_div : -1;
+        }
+    } else {
+        const int m0 = blockIdx.y * BM;
+        nrow = min(BM, a.M - m0);
+        if (t < BM) { in_r[t] = t < nrow ? m0 + t : -1; out_r[t] = in_r[t]; }
+    }
+    __syncthreads();
+    float acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
+    const int nsb = a.K / 32;
+    for (int sb = 0; sb < nsb; ++sb) {
+        // X tile: BM rows x 32 columns (transposed into Xs[k][m])
+        for (int i = t; i < BM * 8; i += 256) {
+            const int r = i >> 3, c4 = (i & 7) * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (in_r[r] >= 0) v = *(const float4*) (a.X + (size_t) in_r[r] * a.ldx + sb * 32 + c4);
+            Xs[c4][r] = v.x; Xs[c4 + 1][r] = v.y; Xs[c4 + 2][r] = v.z; Xs[c4 + 3][r] = v.w;
+        }
+        // W tile: BN rows x 32 columns, 16 weights per (row, half)
+        for (int i = t; i < BN * 2; i += 256) {
+            const int r = i >> 1, h = i & 1;
+            float w16[16];
+            if (n0 + r < a.N) deq16<FMT>(W + (size_t) (n0 + r) * a.rb, sb, h, w16);
+            else {
+#pragma unroll
+                for (int k = 0; k < 16; ++k) w16[k] = 0.f;
+            }
+#pragma unroll
+            for (int k = 0; k < 16; ++k) Ws[16 * h + k][r] = w16[k];
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < BK; ++k) {
+            float xv[TM], wv[TN];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) xv[i] = Xs[k][ty * TM + i];
+#pragma unroll
+            for (int j = 0; j < TN; j += 4) { const float4 w4 = *(const float4*) &Ws[k][tx * TN + j]; wv[j] = w4.x; wv[j + 1] = w4.y; wv[j + 2] = w4.z; wv[j + 3] = w4.w; }
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int r = ty * TM + i;
+        if (r >= nrow) continue;
+        float* y = a.Y + (size_t) out_r[r] * a.ldy + n0 + tx * TN;
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+            if (n0 + tx * TN + j < a.N) { if (a.accumulate) y[j] += acc[i][j]; else y[j] = acc[i][j]; }
+    }
+}
+
+// ---------------------------------------------------------------- MoE grouping
+// counts per expert of the (token, slot) pairs sel[M][k]
+__global__ void k_moe_count(const int* __restrict__ sel, int n, int* __restrict__ cnt) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(&cnt[sel[i]], 1);
+}
+// offsets, cursors, and the tile table (one block of 256 threads, E <= 256)
+__global__ void k_moe_scan(const int* __restrict__ cnt, int E, int BM, int* __restrict__ off, int* __restrict__ cur, int2* __restrict__ tiles,
+                           int* __restrict__ ntiles) {
+    __shared__ int c[256], tl[256];
+    const int t = threadIdx.x;
+    c[t] = t < E ? cnt[t] : 0;
+    tl[t] = (c[t] + BM - 1) / BM;
+    __syncthreads();
+    if (t == 0) {
+        int o = 0, nt = 0;
+        for (int e = 0; e < E; ++e) {
+            off[e] = o; cur[e] = o;
+            for (int s = 0; s < c[e]; s += BM) tiles[nt++] = make_int2(e, s);
+            o += c[e];
+        }
+        off[E] = o; *ntiles = nt;
+    }
+}
+__global__ void k_moe_scatter(const int* __restrict__ sel, int n, int* __restrict__ cur, int* __restrict__ list) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) list[atomicAdd(&cur[sel[i]], 1)] = i;
+}
+// pair activations: GU[pair][2F] -> H[pair][F] = silu(g) u w[pair]; n pairs. w null: weight wtok[pair] (shared expert)
+__global__ void k_pair_act(const float* __restrict__ gu, float* __restrict__ h, int F, int n, const float* __restrict__ w) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * F) return;
+    const int p = i / F, f = i % F;
+    const float g = gu[(size_t) p * 2 * F + f], u = gu[(size_t) p * 2 * F + F + f];
+    h[i] = (g / (1.f + expf(-g))) * u * w[p];
+}
+// P[m][d] = sum_j YE[m k + j][d] + YS[m][d]
+__global__ void k_moe_sum(const float* __restrict__ ye, const float* __restrict__ ys, float* __restrict__ out, int D, int k, int M) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M * D) return;
+    const int m = i / D, d = i % D;
+    float acc = 0.f;
+    for (int j = 0; j < k; ++j) acc += ye[((size_t) m * k + j) * D + d];
+    out[i] = acc + ys[i];
+}
+// out = a + b
+__global__ void k_add_m(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i];
+}
+
+// ---------------------------------------------------------------- indexer over a chunk
+// q heads (normed, rotated) per token: grid M, 512 threads. IQ [M][nh][128] -> QN
+__global__ void __launch_bounds__(512) k_idx_q_m(const float* __restrict__ iq, const float* __restrict__ qnw, float* __restrict__ qn, int nh, int pos0,
+                                                const int* __restrict__ rdelta, int n_rot, float theta_scale, float eps) {
+    __shared__ float qb[4][128], red[4][4];
+    const int m = blockIdx.x, t = threadIdx.x, h = t >> 7, d = t & 127, w = d >> 5, lane = t & 31;
+    const int pr = pos0 + m + (rdelta ? *rdelta : 0);
+    const float v = h < nh ? iq[((size_t) m * nh + h) * 128 + d] : 0.f;
+    float ss = warp_sum(v * v);
+    if (lane == 0) red[h][w] = ss;
+    __syncthreads();
+    ss = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
+    if (h < nh) qb[h][d] = (v * (1.f / sqrtf(ss / 128.f + eps))) * qnw[d];
+    __syncthreads();
+    if (h < nh) qn[((size_t) m * nh + h) * 128 + d] = rope_dim(qb[h], d, n_rot, theta_scale, pr);
+}
+// pools completed by the chunk (positions pos0 .. pos0 + M - 1): grid = number of such pools, 128 threads. Members before
+// pos0 come from the ring (raw keys of the previous incomplete block, slot p % 4), the others from IK [M][128].
+__global__ void __launch_bounds__(128) k_idx_pool_m(const float* __restrict__ ik, const float* __restrict__ ring, const float* __restrict__ knw,
+                                                   __half* __restrict__ pooled, int pos0, int M, const int* __restrict__ rdelta, int n_rot,
+                                                   float theta_scale, float eps) {
+    __shared__ float kb[128], red[4];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int b = (pos0 >> 2) + blockIdx.x;   // pools with 4 b + 3 >= pos0
+    float m = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int p = 4 * b + j;
+        m += p < pos0 ? ring[(p & 3) * 128 + t] : ik[(size_t) (p - pos0) * 128 + t];
+    }
+    m *= 0.25f;
+    const float s2 = warp_sum(m * m);
+    if (lane == 0) red[w] = s2;
+    __syncthreads();
+    const float ss = (red[0] + red[1]) + (red[2] + red[3]);
+    kb[t] = (m * (1.f / sqrtf(ss / 128.f + eps))) * knw[t];
+    __syncthreads();
+    const int pr = 4 * b + (rdelta ? *rdelta : 0);
+    pooled[(size_t) b * 128 + t] = __float2half(rope_dim(kb, t, n_rot, theta_scale, pr));
+}
+// ring <- raw keys of the chunk's trailing incomplete block (one block, 128 threads)
+__global__ void k_idx_ring_m(const float* __restrict__ ik, float* __restrict__ ring, int pos0, int M) {
+    const int end = pos0 + M, t = threadIdx.x;
+    for (int p = (end >> 2) << 2; p < end; ++p) if (p >= pos0) ring[(p & 3) * 128 + t] = ik[(size_t) (p - pos0) * 128 + t];
+}
+
+}  // namespace q4k
+}  // namespace duet

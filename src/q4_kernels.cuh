@@ -457,10 +457,13 @@ __global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
     if (t < 128) a.pooled[(size_t) (p >> 2) * 128 + t] = __float2half(rope_dim(kb, t, a.n_rot, a.theta_scale, pr - 3));
 }
 // scores of the visible pools (only when nvis > topp): one warp per pool, qn in shared memory
+// grid (blocks, tokens): token m (blockIdx.y) at *pos + m, its q at qn + m qstride, scores at score + m sstride
 __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn, const __half* __restrict__ pooled, const int* __restrict__ pos,
-                                                  float* __restrict__ score, int nh, int topp) {
+                                                  float* __restrict__ score, int nh, int topp, int qstride, int sstride, int pos_add = 0) {
     __shared__ float q[4 * 128];
-    const int nvis = (*pos + 1) >> 2;
+    const int m = blockIdx.y;
+    qn += (size_t) m * qstride; score += (size_t) m * sstride;
+    const int nvis = ((pos ? *pos : 0) + pos_add + m + 1) >> 2;
     if (nvis <= topp) return;
     for (int i = threadIdx.x; i < nh * 128; i += blockDim.x) q[i] = qn[i];
     __syncthreads();
@@ -483,13 +486,15 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn,
 }
 // key list (one block of 1024): dense (all positions <= p) when nvis <= topp, else the topp best pools (ties: lower
 // index first) and the incomplete block. keys [<= topp * 4 + 3], *nkeys.
+// grid = tokens: token m (blockIdx.x) at *pos + m, scores at score + m sstride, keys at keys + m kstride, count nkeys[m]
 __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ score, const int* __restrict__ pos, int topp,
-                                                    int* __restrict__ keys, int* __restrict__ nkeys) {
+                                                    int* __restrict__ keys, int* __restrict__ nkeys, int sstride, int kstride, int pos_add = 0) {
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_need;
     __shared__ int warp_cnt[32], s_base, s_eq_base;
     const int t = threadIdx.x;
-    const int p = *pos, nvis = (p + 1) >> 2;
+    score += (size_t) blockIdx.x * sstride; keys += (size_t) blockIdx.x * kstride; nkeys += blockIdx.x;
+    const int p = (pos ? *pos : 0) + pos_add + (int) blockIdx.x, nvis = (p + 1) >> 2;
     if (nvis <= topp) {
         for (int i = t; i <= p; i += blockDim.x) keys[i] = i;
         if (t == 0) *nkeys = p + 1;

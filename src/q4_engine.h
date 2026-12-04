@@ -38,6 +38,7 @@ struct Q4Config {
 
 struct Q4Opts {
     int max_ctx = 8192;
+    int max_batch = 512;      // prefill chunk (tokens)
     bool graphs = true;
     bool verbose = true;
 };
@@ -50,6 +51,8 @@ public:
     const Q4Config& config() const;
     // one token at `pos` (in order). logits (host, vocab floats) optional
     bool decode(int32_t token, int pos, float* logits, std::string& err);
+    // n tokens at [pos, pos + n) (chunks of max_batch); logits of the last one (optional)
+    bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err);
     int32_t last_argmax();
     void reset();
     // n-gram rows of token `tok` at `pos` given the tokens before it (host; exposed for tests)

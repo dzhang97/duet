@@ -16,6 +16,8 @@
 
 #include "gguf.h"
 #include "q4_kernels.cuh"
+#include "q4_prefill.cuh"
+#include "qw_prefill.cuh"
 
 namespace duet {
 
@@ -145,10 +147,24 @@ struct Q4Engine::Impl {
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
         float *iqv = nullptr, *ikv = nullptr, *iqn = nullptr, *ring = nullptr, *score = nullptr; __half* pooled = nullptr;
         int *keys = nullptr, *nkeys = nullptr;
+        // prefill (M = max_batch rows)
+        int32_t* tok_m = nullptr;
+        float *X = nullptr, *R4 = nullptr, *XN4 = nullptr, *LI = nullptr, *G4 = nullptr, *MIX = nullptr, *P = nullptr, *OUT = nullptr, *RB[2] = {nullptr, nullptr};
+        float *QG = nullptr, *KK = nullptr, *VV = nullptr, *Q = nullptr, *Y = nullptr;
+        float *QKV = nullptr, *CONV = nullptr, *Z = nullptr, *AL = nullptr, *BE = nullptr, *QN = nullptr, *KN = nullptr, *DB = nullptr;
+        float *IQ = nullptr, *IK = nullptr, *IQN = nullptr, *SCM = nullptr, *VPM = nullptr, *VPL = nullptr, *VPO = nullptr; int *KEYS = nullptr, *NK = nullptr;
+        float *RL = nullptr, *SGL = nullptr, *EW = nullptr, *SGM = nullptr; int *SEL = nullptr;
+        int *cnt = nullptr, *off = nullptr, *cur = nullptr, *list = nullptr, *ntiles = nullptr; int2* tiles = nullptr;
+        float *GU = nullptr, *H = nullptr, *YE = nullptr, *GUS = nullptr, *HS = nullptr, *YS = nullptr;
+        float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
+        cudaStream_t cst = nullptr; cudaEvent_t ev_comp = nullptr, ev_copy = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, Fs_l = 0, V_l = 0, C_l = 0, Z_l = 0;
-    float* h_logits = nullptr; float* h_am = nullptr; float* h_ple = nullptr;
+    float* h_logits = nullptr; float* h_am = nullptr; float* h_ple = nullptr; float* h_ple_m = nullptr;
+    static constexpr int IG = 64;    // prefill: tokens per sparse-attention group
+    static constexpr int GBM = 32;   // grouped expert GEMM: rows per tile
+    int ar_k = 0;                    // prefill all-reduce counter (receive buffer parity)
     int32_t last_am = -1;
     cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
     bool graph_ready = false;
@@ -549,6 +565,42 @@ struct Q4Engine::Impl {
                 s.ple_hist = dalloc<float>((size_t) (c.ple_kernel - 1) * c.ple_ngram * HD, s.bytes);
             }
         }
+        // prefill buffers
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            const size_t M = (size_t) o.max_batch, k = (size_t) c.n_used;
+            s.tok_m = dalloc<int32_t>(M, s.bytes);
+            s.X = dalloc<float>(M * D, s.bytes); s.R4 = dalloc<float>(M * HD, s.bytes); s.XN4 = dalloc<float>(M * HD, s.bytes);
+            s.LI = dalloc<float>(M * (c.hc_lr + NS), s.bytes); s.G4 = dalloc<float>(M * HD, s.bytes); s.MIX = dalloc<float>(M * D, s.bytes);
+            s.P = dalloc<float>(M * D, s.bytes); s.OUT = dalloc<float>(M * D, s.bytes);
+            s.RB[0] = dalloc<float>(M * D, s.bytes); s.RB[1] = dalloc<float>(M * D, s.bytes);
+            s.QG = dalloc<float>(M * nqh_l * 2 * c.hd, s.bytes); s.KK = dalloc<float>(M * nkv_l * c.hd, s.bytes); s.VV = dalloc<float>(M * nkv_l * c.hd, s.bytes);
+            s.Q = dalloc<float>(M * nqh_l * c.hd, s.bytes); s.Y = dalloc<float>(M * std::max(Z_l, nqh_l * c.hd), s.bytes);
+            s.QKV = dalloc<float>(M * C_l, s.bytes); s.CONV = dalloc<float>(M * C_l, s.bytes); s.Z = dalloc<float>(M * Z_l, s.bytes);
+            s.AL = dalloc<float>(M * nvh_l, s.bytes); s.BE = dalloc<float>(M * nvh_l, s.bytes);
+            s.QN = dalloc<float>(M * nkh_l * c.dk, s.bytes); s.KN = dalloc<float>(M * nkh_l * c.dk, s.bytes); s.DB = dalloc<float>(M * nvh_l * 2, s.bytes);
+            if (c.idx_nh > 0) {
+                s.IQ = dalloc<float>(M * c.idx_nh * 128, s.bytes); s.IK = dalloc<float>(M * 128, s.bytes); s.IQN = dalloc<float>(M * c.idx_nh * 128, s.bytes);
+                s.SCM = dalloc<float>((size_t) IG * (o.max_ctx / 4 + 1), s.bytes);
+                s.KEYS = dalloc<int>((size_t) IG * (c.idx_topk + 4), s.bytes); s.NK = dalloc<int>(IG, s.bytes);
+                s.VPM = dalloc<float>((size_t) IG * nqh_l * qk::ATT_NSPLIT, s.bytes); s.VPL = dalloc<float>((size_t) IG * nqh_l * qk::ATT_NSPLIT, s.bytes);
+                s.VPO = dalloc<float>((size_t) IG * nqh_l * qk::ATT_NSPLIT * c.hd, s.bytes);
+            }
+            s.RL = dalloc<float>(M * c.n_expert, s.bytes); s.SGL = dalloc<float>(M, s.bytes); s.EW = dalloc<float>(M * k, s.bytes);
+            s.SGM = dalloc<float>(M, s.bytes); s.SEL = dalloc<int>(M * k, s.bytes);
+            s.cnt = dalloc<int>(c.n_expert, s.bytes); s.off = dalloc<int>(c.n_expert + 1, s.bytes); s.cur = dalloc<int>(c.n_expert, s.bytes);
+            s.list = dalloc<int>(M * k, s.bytes); s.ntiles = dalloc<int>(1, s.bytes); s.tiles = dalloc<int2>(M * k / GBM + c.n_expert + 1, s.bytes);
+            s.GU = dalloc<float>(M * k * 2 * F_l, s.bytes); s.H = dalloc<float>(M * k * F_l, s.bytes); s.YE = dalloc<float>(M * k * D, s.bytes);
+            s.GUS = dalloc<float>(M * 2 * Fs_l, s.bytes); s.HS = dalloc<float>(M * Fs_l, s.bytes); s.YS = dalloc<float>(M * D, s.bytes);
+            if (c.ple_layer >= 0) {
+                s.PE = dalloc<float>(M * D, s.bytes); s.PK = dalloc<float>(M * HD, s.bytes); s.PV = dalloc<float>(M * D, s.bytes);
+                s.PG = dalloc<float>(M * HD, s.bytes); s.PN = dalloc<float>(M * HD, s.bytes);
+            }
+            QCK(cudaStreamCreateWithFlags(&s.cst, cudaStreamNonBlocking));
+            QCK(cudaEventCreateWithFlags(&s.ev_comp, cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_copy, cudaEventDisableTiming));
+        }
+        QCK(cudaMallocHost(&h_ple_m, (size_t) o.max_batch * c.D * 4));
         QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
         QCK(cudaMallocHost(&h_am, 16));
         QCK(cudaMallocHost(&h_ple, (size_t) c.D * 4));
@@ -615,8 +667,8 @@ struct Q4Engine::Impl {
                                     s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.rdelta, c.idx_nh, c.n_rot, theta_scale, c.eps};
                 q4k::k_idx_prep<<<1, 512, 0, s.st>>>(ia);
                 const int topp = c.idx_topk / c.idx_kp;
-                q4k::k_idx_score<<<112, 256, 0, s.st>>>(s.iqn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.score, c.idx_nh, topp);
-                q4k::k_idx_select<<<1, 1024, 0, s.st>>>(s.score, s.pos, topp, s.keys, s.nkeys);
+                q4k::k_idx_score<<<112, 256, 0, s.st>>>(s.iqn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.score, c.idx_nh, topp, 0, 0);
+                q4k::k_idx_select<<<1, 1024, 0, s.st>>>(s.score, s.pos, topp, s.keys, s.nkeys, 0, 0);
                 aa.keys = s.keys; aa.nkeys = s.nkeys;
             }
             const int G = nqh_l / nkv_l;
@@ -822,6 +874,216 @@ struct Q4Engine::Impl {
         last_am = v1 > v0 ? i1 : i0;
         if (logits) std::memcpy(logits, h_logits, (size_t) c.vocab * 4);
     }
+    // ---------------------------------------------------------------- prefill
+    template <int F> void gemm_fmt(Shard& s, const q4k::GA& a, int grid_y, bool grouped) {
+        if (grouped) q4k::k_gemm<F, 32, 128><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
+        else q4k::k_gemm<F, 64, 128><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
+    }
+    void gemm_launch(Shard& s, int fmt, const q4k::GA& a, int grid_y, bool grouped) {
+        switch (fmt) {
+            case q4k::WF_Q4K: gemm_fmt<q4k::WF_Q4K>(s, a, grid_y, grouped); break;
+            case q4k::WF_Q5K: gemm_fmt<q4k::WF_Q5K>(s, a, grid_y, grouped); break;
+            case q4k::WF_Q6K: gemm_fmt<q4k::WF_Q6K>(s, a, grid_y, grouped); break;
+            case q4k::WF_Q8_0: gemm_fmt<q4k::WF_Q8_0>(s, a, grid_y, grouped); break;
+            case q4k::WF_BF16: gemm_fmt<q4k::WF_BF16>(s, a, grid_y, grouped); break;
+            default: gemm_fmt<q4k::WF_F32>(s, a, grid_y, grouped); break;
+        }
+    }
+    // Y[M][N] (ldy) = X[M][K] (ldx) . W rows [r0, r0 + N)^T
+    void gemm(Shard& s, const WMat& W, const float* X, int ldx, float* Y, int ldy, int M, int r0 = 0, int N = -1) {
+        q4k::GA a{};
+        a.W = W.p + (size_t) r0 * W.rb; a.rb = W.rb; a.N = N < 0 ? W.rows : N; a.K = W.K;
+        a.X = X; a.ldx = ldx; a.Y = Y; a.ldy = ldy; a.M = M;
+        gemm_launch(s, W.fmt, a, (M + 63) / 64, false);
+    }
+    void ar_m(int M) {
+        // push this GPU's partial P into the peer's receive buffer (copy stream), then OUT = P + received
+        const int b = ar_k & 1;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g]; Shard& p = sh[1 - g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaEventRecord(s.ev_comp, s.st));
+            QCK(cudaStreamWaitEvent(s.cst, s.ev_comp, 0));
+            QCK(cudaMemcpyPeerAsync(p.RB[b], p.dev, s.P, s.dev, (size_t) M * c.D * 4, s.cst));
+            QCK(cudaEventRecord(s.ev_copy, s.cst));
+        }
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g]; Shard& p = sh[1 - g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaStreamWaitEvent(s.st, p.ev_copy, 0));
+            QCK(cudaStreamWaitEvent(s.st, s.ev_copy, 0));
+            const size_t n = (size_t) M * c.D;
+            q4k::k_add_m<<<(unsigned) ((n + 255) / 256), 256, 0, s.st>>>(s.P, s.RB[b], s.OUT, n);
+        }
+        ++ar_k;
+    }
+    void hc_pre_m(Shard& s, const Mixer& m, int M) {
+        const int NS = c.hc, D = c.D;
+        const int N1 = m.down.rows;
+        q4k::k_hc_norm<<<M, 1024, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
+        gemm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
+        q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
+        gemm(s, m.up, s.LI, N1, s.G4, NS * D, M);
+        q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
+    }
+    void hc_post_m(Shard& s, const Mixer& m, int M) {
+        const int NS = c.hc, D = c.D;
+        q4k::k_hc_combine<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, D, NS, M);
+    }
+    void mixer_m(Shard& s, Layer& L, int M, int pos0) {
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        const int D = c.D;
+        if (L.attn_idx >= 0) {
+            gemm(s, L.in[0], s.MIX, D, s.QG, nqh_l * 2 * c.hd, M);
+            gemm(s, L.in[1], s.MIX, D, s.KK, nkv_l * c.hd, M);
+            gemm(s, L.in[2], s.MIX, D, s.VV, nkv_l * c.hd, M);
+            const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+            qk::AttPrepMArgs pa{s.QG, s.KK, s.VV, L.q_norm, L.k_norm, s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, pos0, nqh_l, nkv_l,
+                                c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
+            pa.rdelta = s.rdelta;
+            qk::k_att_prep_m<<<dim3(M, nqh_l + nkv_l), 256, 0, s.st>>>(pa);
+            const int topp = c.idx_nh > 0 ? c.idx_topk / c.idx_kp : 1 << 30;
+            if (c.idx_nh > 0) {
+                const size_t pl_off = (size_t) L.attn_idx * (o.max_ctx / 4) * 128;
+                gemm(s, L.iq, s.MIX, D, s.IQ, c.idx_nh * 128, M);
+                gemm(s, L.ik, s.MIX, D, s.IK, 128, M);
+                q4k::k_idx_q_m<<<M, 512, 0, s.st>>>(s.IQ, L.iqn, s.IQN, c.idx_nh, pos0, s.rdelta, c.n_rot, theta_scale, c.eps);
+                const int npool = (pos0 + M) / 4 - pos0 / 4;
+                float* ring = s.ring + (size_t) L.attn_idx * 4 * 128;
+                if (npool > 0)
+                    q4k::k_idx_pool_m<<<npool, 128, 0, s.st>>>(s.IK, ring, L.ikn, s.pooled + pl_off, pos0, M, s.rdelta, c.n_rot, theta_scale, c.eps);
+                q4k::k_idx_ring_m<<<1, 128, 0, s.st>>>(s.IK, ring, pos0, M);
+            }
+            if ((pos0 + M) / 4 <= topp || dense_only) {
+                qk::FAttnArgs fa{s.Q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.QG, s.Y, pos0, M, nqh_l, nkv_l, o.max_ctx,
+                                 1.f / sqrtf((float) c.hd)};
+                qk::k_fattn<<<dim3((M + qk::FA_BQ - 1) / qk::FA_BQ, nqh_l), 128, 0, s.st>>>(fa);
+            } else {
+                const size_t pl_off = (size_t) L.attn_idx * (o.max_ctx / 4) * 128;
+                const int sstride = o.max_ctx / 4 + 1, kstride = c.idx_topk + 4;
+                for (int g0 = 0; g0 < M; g0 += IG) {
+                    const int mg = std::min(IG, M - g0);
+                    q4k::k_idx_score<<<dim3(112, mg), 256, 0, s.st>>>(s.IQN + (size_t) g0 * c.idx_nh * 128, s.pooled + pl_off, nullptr, s.SCM, c.idx_nh, topp,
+                                                                      c.idx_nh * 128, sstride, pos0 + g0);
+                    q4k::k_idx_select<<<mg, 1024, 0, s.st>>>(s.SCM, nullptr, topp, s.KEYS, s.NK, sstride, kstride, pos0 + g0);
+                    qk::AttArgs aa{s.Q + (size_t) g0 * nqh_l * c.hd, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL, s.VPO,
+                                   s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+                    aa.keys = s.KEYS; aa.nkeys = s.NK; aa.kstride = kstride;
+                    const int G = nqh_l / nkv_l;
+                    if (G == 8) qk::k_att<8><<<dim3(nkv_l, qk::ATT_NSPLIT, mg), 128, 0, s.st>>>(aa);
+                    else if (G == 4) qk::k_att<4><<<dim3(nkv_l, qk::ATT_NSPLIT, mg), 128, 0, s.st>>>(aa);
+                    else qk::k_att<6><<<dim3(nkv_l, qk::ATT_NSPLIT, mg), 128, 0, s.st>>>(aa);
+                    qk::k_att_merge<<<dim3(nqh_l, mg), 256, 0, s.st>>>(s.VPM, s.VPL, s.VPO, s.QG + (size_t) g0 * nqh_l * 2 * c.hd,
+                                                                      s.Y + (size_t) g0 * nqh_l * c.hd);
+                }
+            }
+            gemm(s, L.out, s.Y, nqh_l * c.hd, s.P, D, M);
+        } else {
+            gemm(s, L.in[0], s.MIX, D, s.QKV, C_l, M);
+            gemm(s, L.in[1], s.MIX, D, s.Z, Z_l, M);
+            gemm(s, L.in[2], s.MIX, D, s.BE, nvh_l, M, 0, nvh_l);
+            gemm(s, L.in[2], s.MIX, D, s.AL, nvh_l, M, nvh_l, nvh_l);
+            float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
+            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(s.QKV, hist, L.conv_w, s.CONV, C_l, M);
+            float* S = s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk;
+            qk::GdnPrepArgs gp{s.CONV, s.AL, s.BE, L.dt, L.A, s.QN, s.KN, (float2*) s.DB, nkh_l, nvh_l, C_l, c.eps};
+            qk::k_gdn_prep_m<<<dim3(M, nkh_l), 128, 0, s.st>>>(gp);
+            qk::GdnScan2Args g2{s.QN, s.KN, (const float2*) s.DB, s.CONV, S, s.Y, nkh_l, nvh_l, C_l, M, 0, nullptr};
+            qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
+            qk::k_gdn_out_m<<<dim3(M, nvh_l), 128, 0, s.st>>>(s.Y, s.Z, L.ssm_norm, s.Y, nvh_l, c.eps, 1);
+            gemm(s, L.out, s.Y, Z_l, s.P, D, M);
+        }
+    }
+    void moe_m(Shard& s, Layer& L, int M) {
+        const int D = c.D, k = c.n_used, E = c.n_expert;
+        gemm(s, L.router, s.MIX, D, s.RL, E, M);
+        gemm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
+        q4k::k_route<<<M, 256, 0, s.st>>>(s.RL, E, k, s.SEL, s.EW, s.SGL, s.SGM);
+        const int np = M * k;
+        QCK(cudaMemsetAsync(s.cnt, 0, (size_t) E * 4, s.st));
+        q4k::k_moe_count<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cnt);
+        q4k::k_moe_scan<<<1, 256, 0, s.st>>>(s.cnt, E, GBM, s.off, s.cur, s.tiles, s.ntiles);
+        q4k::k_moe_scatter<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cur, s.list);
+        const int max_tiles = np / GBM + E;
+        {
+            q4k::GA a{};
+            a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.rb = L.gu_rb; a.N = 2 * F_l; a.K = D;
+            a.X = s.MIX; a.ldx = D; a.Y = s.GU; a.ldy = 2 * F_l; a.M = M;
+            a.tiles = s.tiles; a.ntiles = s.ntiles; a.off = s.off; a.list = s.list; a.in_div = k;
+            gemm_launch(s, L.gu_fmt, a, max_tiles, true);
+        }
+        q4k::k_pair_act<<<(np * F_l + 255) / 256, 256, 0, s.st>>>(s.GU, s.H, F_l, np, s.EW);
+        {
+            q4k::GA a{};
+            a.W = L.dn; a.mstride = (size_t) D * L.dn_rb; a.rb = L.dn_rb; a.N = D; a.K = F_l;
+            a.X = s.H; a.ldx = F_l; a.Y = s.YE; a.ldy = D; a.M = M;
+            a.tiles = s.tiles; a.ntiles = s.ntiles; a.off = s.off; a.list = s.list; a.in_div = 1;
+            gemm_launch(s, L.dn_fmt, a, max_tiles, true);
+        }
+        // shared expert
+        {
+            q4k::GA a{};
+            a.W = L.sgu; a.rb = q4k::wf_row_bytes(L.sgu_fmt, D); a.N = 2 * Fs_l; a.K = D;
+            a.X = s.MIX; a.ldx = D; a.Y = s.GUS; a.ldy = 2 * Fs_l; a.M = M;
+            gemm_launch(s, L.sgu_fmt, a, (M + 63) / 64, false);
+        }
+        q4k::k_pair_act<<<(M * Fs_l + 255) / 256, 256, 0, s.st>>>(s.GUS, s.HS, Fs_l, M, s.SGM);
+        {
+            q4k::GA a{};
+            a.W = L.sdn; a.rb = q4k::wf_row_bytes(L.sdn_fmt, Fs_l); a.N = D; a.K = Fs_l;
+            a.X = s.HS; a.ldx = Fs_l; a.Y = s.YS; a.ldy = D; a.M = M;
+            gemm_launch(s, L.sdn_fmt, a, (M + 63) / 64, false);
+        }
+        q4k::k_moe_sum<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.YE, s.YS, s.P, D, k, M);
+    }
+    void prefill_chunk(const int32_t* tokens, int M, int pos0) {
+        const int NS = c.hc, D = c.D;
+        for (int i = 0; i < M; ++i) toks[pos0 + i] = tokens[i];
+        if (c.ple_layer >= 0) for (int i = 0; i < M; ++i) ple_gather(tokens[i], pos0 + i, h_ple_m + (size_t) i * D);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.tok_m, tokens, (size_t) M * 4, cudaMemcpyHostToDevice, s.st));
+            if (c.ple_layer >= 0) QCK(cudaMemcpyAsync(s.PE, h_ple_m, (size_t) M * D * 4, cudaMemcpyHostToDevice, s.st));
+            q4k::k_embed_q4k<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, D, s.X, img_rows, M);
+            q4k::k_hc_init<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.X, s.R4, D, NS, M);
+        }
+        for (int l = 0; l < c.n_layer; ++l) {
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                if (l == c.ple_layer) {
+                    gemm(s, s.ple_key, s.PE, D, s.PK, NS * D, M);
+                    gemm(s, s.ple_val, s.PE, D, s.PV, D, M);
+                    q4k::k_ple_gate<<<M, 1024, 0, s.st>>>(s.PK, s.PV, s.R4, s.ple_kn, s.ple_qn, s.ple_cn, s.PG, s.PN, D, NS, c.eps);
+                    q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.R4, NS * D, c.ple_kernel, c.ple_ngram, M);
+                }
+                hc_pre_m(s, s.L[l].ma, M);
+                mixer_m(s, s.L[l], M, pos0);
+            }
+            ar_m(M);
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                hc_post_m(s, s.L[l].ma, M);
+                hc_pre_m(s, s.L[l].mf, M);
+                moe_m(s, s.L[l], M);
+            }
+            ar_m(M);
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); hc_post_m(sh[g], sh[g].L[l].mf, M); }
+        }
+        // logits of the last row: the decode tail on its residual
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.R, s.R4 + (size_t) (M - 1) * NS * D, (size_t) NS * D * 4, cudaMemcpyDeviceToDevice, s.st));
+            hc_pre(s, s.mh);
+            mv(s, s.head, s.mixed, s.logits);
+            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+        }
+    }
+    const float* img_rows = nullptr;
+
     void dump_print() {
         for (const auto& e : dsum) std::fprintf(stderr, "[dump] %-24s sum = %.6f\n", e.first.c_str(), e.second);
     }
@@ -844,6 +1106,20 @@ const Q4Config& Q4Engine::config() const { return p_->c; }
 bool Q4Engine::decode(int32_t token, int pos, float* logits, std::string& err) {
     if (pos < 0 || pos >= p_->o.max_ctx) { err = "position out of range"; return false; }
     try { p_->run_token(token, pos); p_->fetch(logits); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err) {
+    if (n <= 0) { err = "empty prefill"; return false; }
+    if (pos < 0 || pos + n > p_->o.max_ctx) { err = "context full"; return false; }
+    try {
+        if (n == 1) { p_->run_token(tokens[0], pos); p_->fetch(logits); return true; }
+        for (int i = 0; i < n; i += p_->o.max_batch) {
+            const int m = std::min(p_->o.max_batch, n - i);
+            if (m == 1) p_->run_token(tokens[i], pos + i);
+            else p_->prefill_chunk(tokens + i, m, pos + i);
+        }
+        p_->fetch(logits);
+    } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
 int32_t Q4Engine::last_argmax() { return p_->last_am; }
