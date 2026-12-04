@@ -22,22 +22,49 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 * MoE: 256 experts, 8 routed + 1 shared (with a sigmoid gate), expert / shared intermediate 512.
 * Hyper-connections ("gated residual"): 4 residual branches, low-rank 256 (`hc_*` tensors per sublayer, `output_hc_*`).
 * N-gram embeddings (per-layer input at layer 1, `ple.*` keys): 16 hashed heads over bigrams / trigrams, ~10M rows
-  each, 128 wide; `per_layer_token_embd.weight` is 20.5 GB even at Q4_K_M. A lookup (a few rows per token), with a
-  short conv and key / value / query norms.
+  each, 128 wide; `per_layer_token_embd.weight` (160M rows, Q5_0, 88 bytes a row) is 14.1 GB in every GGUF. A lookup
+  (16 rows per token), with a short conv and key / value / query norms.
 * MTP: 1 layer (hybrid attention). Vision: the Qwen3-VL tower geometry duet already encodes (27 layers, 1152 wide,
   patch 16, 2x2 merge), output 2048. Tokenizer: GPT-2 BPE, pre-tokenizer `qwen4`; reasoning effort `xhigh` / `high`
   / `low` / `off`.
-* Without the n-gram table the Q4_K_M weights are ~21.5 GB (experts 19.5 GB): they fit the two P100s with KV room.
+* Q4_K_M by part: experts 19.5 GB, n-gram table 14.1 GB, attention / GDN / shared experts 1.0 GB, embedding + head
+  0.7 GB, hyper-connections 0.7 GB (BF16), indexer 0.03 GB. Without the table ~22 GB: it fits the two P100s.
 
-## Support today
+## Support today (2026-12-03)
 
-* **duet: none.** `qw_engine.cu` accepts only `qwen35`. Missing: MoE FFN over GGUF K-quants (the Inkling MoE
-  kernels are for .strata SF4 / MX8 experts), hyper-connections, the sparse-attention indexer, the n-gram table
-  (larger than the 15 GB of RAM: SSD-backed like the parked caches), the `qwen4` pre-tokenizer and chat template.
-* **llama.cpp**: all three local trees (`llama.cpp-p100` 2026-11-06, `-merge`, upstream) implement `qwen4exp` and
-  know every key of the released GGUF (`hyper_connection.*`, `attention.indexer.*`, `compress_ratios`, `ple.*`).
-  Not run yet.
-* **Scream-P100** implements `qwen4exp` (Qwen3.8-Flash-Next at 50-67 t/s on these cards). Not tried on Qwen4.
+**duet runs Qwen4-35B-A3B** (`src/q4_engine.cu`, `q4_kernels.cuh`, `q4_prefill.cuh`; served by `duet-server` for arch
+`qwen4exp`, daemon model `qwen4-35b-a3b`). Measured on 2x P100 with `Qwen4-35B-A3B-Q4_K_M.gguf`:
+
+| | llama.cpp (2026-12-03, best of `-sm layer` / `tensor`) | duet |
+| --- | --- | --- |
+| Decode | 41.6 t/s | 67 t/s (68 through the server) |
+| Prefill, 512 / 2112 / 4300 tokens | 598 t/s (pp512) | 520 / 630-640 / 639 t/s |
+
+Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
+far more than Qwen3.8, so llama.cpp's own split modes disagree with each other by a lot. duet sits inside that spread:
+
+| Prompt | llama.cpp tensor vs layer | duet vs llama.cpp tensor |
+| --- | --- | --- |
+| 450-token document | 0.034-0.039 (top-1 91-93 %) | 0.027 (top-1 91.1 %), PPL 7.236 vs 7.233 |
+| 1050-token chat (eval 512+) | 0.156 (85.9 %) | 0.115-0.128 (86-89 %) |
+| 4878-token chat (eval 4300+) | 0.241 (86.9 %) | 0.241 (86.7 %), PPL 58.1 vs 61.9 |
+
+The indexer matters beyond 2051 positions: with dense attention the 4878-token test drops to 84.2 % top-1, PPL 62.3.
+
+Done: hyper-connections, Gated DeltaNet (sigmoid output gate), gated attention with the sparse indexer (decode and
+prefill), MoE (256 experts + shared; each expert's rows split over the GPUs), n-gram block (table read from the
+mmapped GGUF, rows requested together with MADV_WILLNEED, weights dropped from the page cache after upload so the
+table's rows stay cached), chunked prefill (2048 tokens), checkpoints / parking / SSD prompt cache (restored state
+reproduces greedy output exactly), Qwen4 chat template (effort xhigh / high / low / off, XML tool calls, tool role),
+`qwen4` pre-tokenizer.
+
+Not yet: MTP drafting (the `mtp-*.gguf` file), picture input (`mmproj-Qwen4-35B-A3B-BF16.gguf`; also needs M-RoPE
+positions in the indexer), decode tuning (hyper-connection norm 16 us x 81, router 19 us x 40, all-reduce 27 us x 80
+per token), fp16 GEMM for prefill. The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is
+the same engine with a dense FFN.
+
+llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the released GGUF: unknown pre-tokenizer
+`qwen4`. Today's upstream is built in `~/lcpp/llama.cpp-qwen4` (worktree of `~/lcpp/llama.cpp`, CUDA sm_60).
 
 ## Reference semantics (llama.cpp `src/models/qwen4exp.cpp`, upstream 2026-11-23)
 
@@ -61,20 +88,17 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 * MTP: `[rms(embed(next)) repeated per stream ; rms(h) per stream] -> eh_proj` (4096 -> 2048 per stream), one HC
   attention + MoE block, its own head mixer, shared LM head; the next draft step reads its 4-stream residual.
 
-## Plan
+## Next
 
-1. Baseline: Q4_K_M + MTP in llama.cpp (decode / prefill / MTP speeds to beat) and reference logits for the KLD gate.
-2. Engine `q4` in duet (Qwen3.5 kernels reused where unchanged), in order: Q4_K GEMV + fp16 GEMM paths; MoE with
-   each expert's intermediate split 256 / 256 over the GPUs (balanced; partial sums join the existing all-reduce);
-   hyper-connection mixers (replicated vs split: measure); dense attention; PLE with the table memory-mapped and
-   rows fetched in parallel (prefetched for the next prefill chunk); checkpoints / parking with the PLE conv
-   history. Gate: KLD vs llama.cpp on short and 32k prompts, as for Qwen3.8.
-3. Then the indexer (contexts above 2048 tokens), MTP drafting, vision (the existing tower, output 2048), the `qwen4`
-   pre-tokenizer and chat template (reasoning `xhigh` / `high` / `low` / `off`).
-4. Qwen4 dense 27B: likely the same blocks without MoE; check when released.
+1. MTP drafting (one HC attention + MoE block; verify of 2-8 tokens through the decode kernels with M rows).
+2. Decode: fuse the hyper-connection pre-mix (norm + down + lo + up + mix) and the router; fewer all-reduces.
+3. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
+4. Pictures: the Qwen3-VL tower (output 2048) and M-RoPE positions for pooled indexer keys.
 
-Expert offload to system RAM (asked 2026-12-03): not useful here. The whole model minus the n-gram table is ~21.5 GB
-and fits the GPUs; the KV / indexer cache is ~12 KB per token at 8 bits, so the native 1M context fits (~6 GB per GPU).
-RAM (15 GB) is smaller than the experts (19.5 GB), so evicted experts would come back from the SSD (~3 ms each, 320
-expert uses per token); weights are read-only, so "moving" instead of copying would only save RAM, not VRAM. Worth it
-only for MoE models larger than 32 GB, with more RAM.
+Expert offload to system RAM (asked 2026-12-03): not useful for this model. Context is not VRAM-bound: only 10 of 40
+layers keep KV, 1 KV head per GPU, so a token costs ~6 KB per GPU (8-bit KV + pooled indexer keys); at 131072
+context each GPU has 12.5 GiB allocated and 2.75 GiB still free (room for ~550k tokens). Moving the experts out
+(19.5 GB) does not fit the 15 GB of RAM, so they would stream from the SSD; even from RAM, the 320 expert uses per
+token (~610 MB) over PCIe (~12 GB/s per GPU) cap decode near 30-40 t/s, vs 67 resident. Weights are read-only, so
+"moving" instead of copying saves RAM, never VRAM. Worth it only for MoE models larger than 32 GB (e.g. Qwen4 at Q8_0,
+59 GB) with a RAM upgrade, keeping the frequently routed experts resident.
