@@ -2,6 +2,7 @@
 //   q4 acc   <model.gguf> <ids.txt> <ref.bin> [ctx]   decode logits vs reference logits (llref): KLD, top-1, PPL
 //   q4 bench <model.gguf> [n_tokens]                  decode speed
 //   q4 gen   <model.gguf> <ids.txt> [n]               greedy continuation of the ids (prints ids)
+//   q4 dump  <model.gguf> <ids.txt> <out.bin> [first] decode logits of ids[first..] in the reference format (q4 acc / cmp)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -112,6 +113,21 @@ int main(int argc, char** argv) {
                     "prompt %.1f s (%.1f t/s), eval %.1f s\n",
                     first, n, kld_sum / n, p99, kld_max, 100.0 * top1 / n, std::exp(nll_ref / n), std::exp(nll_got / n), nonfinite,
                     t1 - t0, first / (t1 - t0), now_s() - t1);
+        return 0;
+    }
+    if (mode == "dump") {   // q4 dump model ids.txt out.bin first : prefill ids[0, first), decode the rest, logits as llref writes them
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        const int first = argc > 5 ? std::atoi(argv[5]) : 0, rows = (int) ids.size() - 1 - first;
+        FILE* f = std::fopen(argv[4], "wb");
+        if (!f || rows <= 0) { std::fprintf(stderr, "cannot write %s / no rows\n", argv[4]); return 1; }
+        const int hdr[3] = {rows, V, first};
+        std::fwrite(hdr, 4, 3, f);
+        if (first > 0 && !eng.prefill(ids.data(), first, 0, nullptr, err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
+        for (int p = first; p < first + rows; ++p) {
+            if (!eng.decode(ids[p], p, logits.data(), err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            std::fwrite(logits.data(), 4, V, f);
+        }
+        std::fclose(f);
         return 0;
     }
     if (mode == "bench") {

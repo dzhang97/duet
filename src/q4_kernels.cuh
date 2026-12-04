@@ -189,13 +189,24 @@ struct GV {
     float* y; int ys_m;
     int M;
     int fmt_;   // host: weight format (selects the kernel)
+    // x staging transform: 0 none; 1 hyper-connection low rank: silu(x * xscale); 2 MoE activation: x = gate / up pairs
+    // [m][slot][2K] -> silu(g) * u * (slot < nsel ? xw[m][slot] : xsg[m])  (the k_moe_act expression)
+    int xform; float xscale; const float* xw; const float* xsg;
 };
 template <int FMT>
 static __global__ void __launch_bounds__(256) k_gv(GV a) {
     extern __shared__ __align__(16) float xsh[];
     const int slot = blockIdx.y, m = blockIdx.z;
     const float* x = a.x + (size_t) m * a.xs_m + (size_t) slot * a.xs_slot;
-    for (int i = threadIdx.x * 4; i < a.K; i += blockDim.x * 4) *(float4*) (xsh + i) = *(const float4*) (x + i);
+    if (a.xform == 0) {
+        for (int i = threadIdx.x * 4; i < a.K; i += blockDim.x * 4) *(float4*) (xsh + i) = *(const float4*) (x + i);
+    } else if (a.xform == 1) {
+        for (int i = threadIdx.x; i < a.K; i += blockDim.x) { const float v = x[i] * a.xscale; xsh[i] = v / (1.f + expf(-v)); }
+    } else {
+        const float* src = a.x + ((size_t) m * a.nslot + slot) * 2 * a.K;
+        const float wt = slot < a.nsel ? a.xw[m * a.nsel + slot] : a.xsg[m];
+        for (int i = threadIdx.x; i < a.K; i += blockDim.x) { const float g = src[i], u = src[a.K + i]; xsh[i] = (g / (1.f + expf(-g))) * u * wt; }
+    }
     __syncthreads();
     const uint8_t* base;
     size_t boff;
@@ -524,6 +535,141 @@ static __global__ void k_hc_init(const float* __restrict__ x, float* __restrict_
 static __global__ void k_add(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + b[i];
+}
+
+// ---------------------------------------------------------------- fused hyper-connection steps (D = 2048, NS = 4)
+// Up-projection + mix: mixed[m][d] = mean_s xn[m][s][d] sigmoid(up[s D + d] . silu(li[m][0..LR) * xscale)), M <= MM rows,
+// NS = 4. A warp takes column d: the 4 up rows (BF16, K = LR = 256: one uint4 per lane) for all rows. The 4 MM per-lane
+// partial dots are reduced by a transposed butterfly (each step halves the values a lane holds), so lane j ends with
+// the sum of value j (= 4 m + s): ~4 MM shuffles instead of 20 MM, one sigmoid per lane. Grid D / 8, 256 threads.
+template <int MM>
+static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restrict__ up, const float* __restrict__ li, int lstride, float xscale,
+                                                       const float* __restrict__ xn, float* __restrict__ mixed, int D, int NS, int M) {
+    constexpr int LR = 256;
+    constexpr int P = 4 * MM <= 4 ? 4 : 4 * MM <= 8 ? 8 : 4 * MM <= 16 ? 16 : 32;   // values per lane, a power of 2
+    __shared__ __align__(16) float xs[MM * LR];
+    __shared__ float tw[8][32];
+    for (int i = threadIdx.x; i < MM * LR; i += blockDim.x) {
+        const int m = i / LR, k = i % LR;
+        float v = 0.f;
+        if (m < M) { v = li[(size_t) m * lstride + k] * xscale; v = v / (1.f + expf(-v)); }
+        xs[i] = v;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int d = blockIdx.x * 8 + warp; d < D; d += gridDim.x * 8) {
+        uint4 wv[4];
+#pragma unroll
+        for (int st = 0; st < 4; ++st) wv[st] = *(const uint4*) (up + ((size_t) st * D + d) * (LR * 2) + lane * 16);
+        // the normed stream this lane will weight (value index j = 4 m + s, see below)
+        float v[P];
+#pragma unroll
+        for (int j = 0; j < P; ++j) v[j] = 0.f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint4 w = wv[st];
+            const float f0 = bf(w.x & 0xFFFF), f1 = bf(w.x >> 16), f2 = bf(w.y & 0xFFFF), f3 = bf(w.y >> 16), f4 = bf(w.z & 0xFFFF), f5 = bf(w.z >> 16),
+                        f6 = bf(w.w & 0xFFFF), f7 = bf(w.w >> 16);
+#pragma unroll
+            for (int m = 0; m < MM; ++m) v[4 * m + st] = dot8(xs + m * LR + lane * 8, f0, f1, f2, f3, f4, f5, f6, f7);
+        }
+        // transposed butterfly: at offset o (16, 8, ...), lanes with bit o keep the upper half of their values
+        int idx = 0;
+#pragma unroll
+        for (int n = P, o = 16; n > 1; n >>= 1, o >>= 1) {
+            const bool hi = lane & o;
+#pragma unroll
+            for (int i = 0; i < n / 2; ++i) {
+                const float send = hi ? v[i] : v[i + n / 2], keep = hi ? v[i + n / 2] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+            if (hi) idx += n / 2;
+        }
+#pragma unroll
+        for (int o = 32 / P / 2; o >= 1; o >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+        // lanes with distinct idx (the first 32 / P lanes of each group share it): idx = 4 m + s
+        const int m = idx >> 2, st = idx & 3;
+        if ((lane & (32 / P - 1)) == 0 && m < M) tw[warp][idx] = xn[((size_t) m * NS + st) * D + d] * (1.f / (1.f + expf(-v[0])));
+        __syncwarp();
+        if (lane < M) {
+            float acc = 0.f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc += tw[warp][4 * lane + q];
+            mixed[(size_t) lane * D + d] = acc * (1.f / (float) NS);
+        }
+        __syncwarp();
+    }
+}
+// Combine + next norm for M rows (verify): R[m][s] += 2 sigmoid(li[m][LR + s] * xscale) out[m]; xn = rmsnorm(R[m][s]) gamma[s]
+// (gamma null: combine only). Grid M, 1024 threads = NS (4) x 256: thread (s, t) owns float4s t and t + 256 of stream
+// s (k_hc_norm's per-thread split, so the sums are bitwise the same).
+static __global__ void __launch_bounds__(1024) k_hc_combine_norm(float* __restrict__ R, const float* __restrict__ out, const float* __restrict__ li,
+                                                                int LR, int lstride, float xscale, const float* __restrict__ gamma,
+                                                                float* __restrict__ xn, int D, float eps) {
+    __shared__ float red[32];
+    const int m = blockIdx.x, st = threadIdx.x >> 8, t = threadIdx.x & 255, NS = 4;
+    float* r = R + ((size_t) m * NS + st) * D;
+    const float w = 2.f / (1.f + expf(-(li[(size_t) m * lstride + LR + st] * xscale)));
+    float4 v[2];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = 4 * (t + 256 * j);
+        const float4 o = *(const float4*) (out + (size_t) m * D + i);
+        float4 x = *(const float4*) (r + i);
+        x.x += w * o.x; x.y += w * o.y; x.z += w * o.z; x.w += w * o.w;
+        *(float4*) (r + i) = x;
+        v[j] = x;
+        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    }
+    if (!gamma) return;
+    // per-stream block_sum over 256 threads (8 warps), as k_hc_norm with 256 threads
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    float tt = lane < 8 ? red[st * 8 + lane] : 0.f;
+    tt = warp_sum(tt);
+    const float sc = 1.f / sqrtf(tt / (float) D + eps);
+    float* o = xn + ((size_t) m * NS + st) * D;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = 4 * (t + 256 * j);
+        const float4 g = *(const float4*) (gamma + (size_t) st * D + i);
+        *(float4*) (o + i) = make_float4((v[j].x * sc) * g.x, (v[j].y * sc) * g.y, (v[j].z * sc) * g.z, (v[j].w * sc) * g.w);
+    }
+}
+// argmax in one launch: blocks reduce chunks, the last block to finish reduces the block results (ties: lower index)
+__device__ __forceinline__ void amax_merge(float& v, int& id, float ov, int oi) { if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; } }
+__device__ __forceinline__ void amax_block(float& v, int& id, float* bv, int* bi) {
+    for (int o = 16; o; o >>= 1) amax_merge(v, id, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, id, o));
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if (lane == 0) { bv[w] = v; bi[w] = id; }
+    __syncthreads();
+    v = lane < nw ? bv[lane] : -INFINITY; id = lane < nw ? bi[lane] : 0x7fffffff;
+    for (int o = 16; o; o >>= 1) amax_merge(v, id, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, id, o));
+}
+// grid AMAX_BLOCKS x 256; part: 2 * AMAX_BLOCKS scratch floats; cnt: one zeroed unsigned (returns to 0)
+constexpr int AMAX_BLOCKS = 64;
+static __global__ void __launch_bounds__(256) k_argmax2(const float* __restrict__ x, int n, int idx_off, float* out_val, int* out_idx,
+                                                     float* part, unsigned* cnt) {
+    __shared__ float bv[32]; __shared__ int bi[32]; __shared__ bool last;
+    float v = -INFINITY; int id = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) { const float xv = x[i]; if (xv > v) { v = xv; id = i; } }
+    amax_block(v, id, bv, bi);
+    if (threadIdx.x == 0) {
+        part[2 * blockIdx.x] = v; ((int*) part)[2 * blockIdx.x + 1] = id;
+        __threadfence();
+        last = atomicInc(cnt, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = -INFINITY; id = 0x7fffffff;
+    for (int b = threadIdx.x; b < gridDim.x; b += blockDim.x) amax_merge(v, id, *(volatile float*) &part[2 * b], *(volatile int*) &((int*) part)[2 * b + 1]);
+    amax_block(v, id, bv, bi);
+    if (threadIdx.x == 0) { *out_val = v; *out_idx = id + idx_off; }
 }
 
 // ---------------------------------------------------------------- n-gram block (PLE)
