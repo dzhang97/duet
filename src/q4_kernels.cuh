@@ -407,8 +407,8 @@ __device__ __forceinline__ void gq_load(const uint8_t* row, int c, int nch, GQRa
         r.d = __ldg((const float*) (row + (size_t) nch * 26) + (c >> 3));
     }
 }
-template <int FMT, int MT, int LPR, int NCL>
-static __global__ void __launch_bounds__(256) k_gq(GV a, int ks, size_t zs) {
+template <int FMT, int MT, int LPR, int NCL, int NT = 256>
+static __global__ void __launch_bounds__(NT) k_gq(GV a, int ks, size_t zs) {
     constexpr int RW = 32 / LPR;
     constexpr int MTP = MT <= 1 ? 1 : MT <= 2 ? 2 : MT <= 4 ? 4 : 8;
     extern __shared__ __align__(16) float xs[];
@@ -416,31 +416,45 @@ static __global__ void __launch_bounds__(256) k_gq(GV a, int ks, size_t zs) {
     const int part = ks > 1 ? (int) blockIdx.y : 0, slot = ks > 1 ? 0 : (int) blockIdx.y, mz = blockIdx.z;
     const int kp = K / ks, nch = kp >> 5, c0 = part * nch;
     float* xsum = xs + MT * kp;   // Q4R: [MT][nch][2] (sub-block halves' sums of x, unscaled)
-    // ---- stage x: a warp per (row m, chunk), lane = consumption slot; Q4R also the chunk's two sub-block half sums
-    //      (unscaled; shuffles over lanes of one parity)
-    {
-        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-        float sc;
-        for (int pc = warp; pc < MT * nch; pc += blockDim.x >> 5) {
-            const int m = pc / nch, cl = pc % nch, c = c0 + cl;
-            const int src = gq_src<FMT>(c, lane, sc);
-            const int mm = MT == 1 ? mz : m;
-            float v = 0.f;
+    // ---- stage x: coalesced float4 loads (all in flight first), scattered into the chunks' consumption order
+    constexpr int SU = 2048 / NT;   // float4s per thread: MT * kp <= 8192 floats (MT 8 with kp 1024, MT 4 with 2048)
+    constexpr int NW = NT / 32;
+    float4 sv[SU];
+    const int n4 = MT * kp / 4, kp4 = kp / 4;
+#pragma unroll
+    for (int j = 0; j < SU; ++j) {
+        const int i4 = threadIdx.x + NT * j;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (i4 < n4) {
+            const int m = i4 / kp4, e = (i4 % kp4) * 4 + part * kp, mm = MT == 1 ? mz : m;
             if (MT == 1 || m < a.M) {
                 if (a.xform == 2) {
                     const float* gu = a.x + ((size_t) mm * a.nslot + slot) * 2 * K;
                     const float wt = slot < a.nsel ? a.xw[mm * a.nsel + slot] : a.xsg[mm];
-                    const float g = gu[src], u = gu[K + src];
-                    v = (g / (1.f + expf(-g))) * u * wt;
-                } else v = a.x[(size_t) mm * a.xs_m + (size_t) slot * a.xs_slot + src];
+                    const float4 g = *(const float4*) (gu + e), u = *(const float4*) (gu + K + e);
+                    v.x = (g.x / (1.f + expf(-g.x))) * u.x * wt; v.y = (g.y / (1.f + expf(-g.y))) * u.y * wt;
+                    v.z = (g.z / (1.f + expf(-g.z))) * u.z * wt; v.w = (g.w / (1.f + expf(-g.w))) * u.w * wt;
+                } else v = *(const float4*) (a.x + (size_t) mm * a.xs_m + (size_t) slot * a.xs_slot + e);
             }
-            xs[(size_t) m * kp + cl * 32 + ((lane + (c & 7) * 4) & 31)] = v * sc;
-            if (FMT == WF_Q4R) {
-                float t = v;
-                t += __shfl_xor_sync(0xffffffffu, t, 2); t += __shfl_xor_sync(0xffffffffu, t, 4);
-                t += __shfl_xor_sync(0xffffffffu, t, 8); t += __shfl_xor_sync(0xffffffffu, t, 16);
-                if (lane < 2) xs[MT * kp + (size_t) pc * 2 + lane] = t;   // xsum [m][cl][lo, hi]
-            }
+        }
+        sv[j] = v;
+    }
+#pragma unroll
+    for (int j = 0; j < SU; ++j) {
+        const int i4 = threadIdx.x + NT * j;
+        if (i4 >= n4) break;
+        const int m = i4 / kp4, e0 = (i4 % kp4) * 4 + part * kp;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int e = e0 + q;
+            int c, sl; float sc;
+            if (FMT == WF_Q4R) {   // inverse of gq_src: e = 256 blk + 64 p + 32 hi + 16 h + 4 wi + k
+                const int r = e & 255, p = r >> 6, hi = (r >> 5) & 1, h = (r >> 4) & 1, wi = (r >> 2) & 3, k = r & 3;
+                const int f = 4 * (k >> 1) + 2 * (k & 1) + hi;
+                c = (e >> 8) * 8 + 2 * p + h; sl = 8 * wi + f;
+                sc = (f & 3) == 0 ? 1.f : (f & 3) == 1 ? 1.f / 16.f : (f & 3) == 2 ? 1.f / 256.f : 1.f / 4096.f;
+            } else { c = e >> 5; sl = e & 31; sc = (&qk::c_slot4[(sl >> 2) & 3].x)[sl & 3]; }
+            xs[(size_t) m * kp + (c - c0) * 32 + ((sl + (c & 7) * 4) & 31)] = (&sv[j].x)[q] * sc;
         }
     }
     // ---- matrix and the first row's weights (in flight while x is staged)
@@ -449,10 +463,10 @@ static __global__ void __launch_bounds__(256) k_gq(GV a, int ks, size_t zs) {
     else { base = a.Wx; boff = a.xboff; }
     const size_t rb = wf_row_bytes(FMT, K);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane / LPR, li = lane % LPR;
-    const int rstride = gridDim.x * 8 * RW;
+    const int rstride = gridDim.x * NW * RW;
     auto rowp = [&](int r) { return r < a.rows_a ? base + (size_t) r * rb : base + boff + (size_t) (r - a.rows_a) * rb; };
     GQRaw raw[NCL];
-    int rb0 = (blockIdx.x * 8 + warp) * RW;
+    int rb0 = (blockIdx.x * NW + warp) * RW;
     auto load = [&](int r0) {
         const int r = r0 + sub;
         if (r < a.rows) {
@@ -463,6 +477,20 @@ static __global__ void __launch_bounds__(256) k_gq(GV a, int ks, size_t zs) {
     };
     if (rb0 < a.rows) load(rb0);
     __syncthreads();
+    if (FMT == WF_Q4R) {   // the chunks' sub-block half sums (unscaled): [m][cl][lo, hi]
+        for (int i = threadIdx.x; i < MT * nch * 2; i += blockDim.x) {
+            const int m = i / (nch * 2), cl = (i >> 1) % nch, hi = i & 1, c = c0 + cl, rot = (c & 7) * 4;
+            const float* xc = xs + (size_t) m * kp + cl * 32;
+            float sum = 0.f;
+#pragma unroll
+            for (int sl = hi; sl < 32; sl += 2) {
+                const int f = sl & 7;
+                sum += xc[(sl + rot) & 31] * ((f & 3) == 0 ? 1.f : (f & 3) == 1 ? 16.f : (f & 3) == 2 ? 256.f : 4096.f);
+            }
+            xsum[i] = sum;
+        }
+        __syncthreads();
+    }
     float* y = a.y + (MT == 1 ? (size_t) mz * a.ys_m : 0) + (size_t) slot * a.rows + (size_t) part * zs;
     for (; rb0 < a.rows; rb0 += rstride) {
         GQRaw cur[NCL];

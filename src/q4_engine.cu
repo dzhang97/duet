@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "gguf.h"
 #include "park_io.h"
@@ -131,33 +132,65 @@ void q6k_to_p3(const uint8_t* rows, size_t rb, int nrows, int K, P3Host& o) {
         }
 }
 
-// rows of Q4_K / Q6_K (raw ggml, K columns) -> WF_Q4R / WF_P3 rows (q4_kernels.cuh)
-void repack_rows(int fmt, const std::vector<uint8_t>& in, int nrows, int K, std::vector<uint8_t>& out) {
+// one Q6_K row (nb blocks) -> one WF_P3 row at dst (zero padded)
+void q6k_row_to_p3(const uint8_t* src, int K, uint8_t* dst) {
     const int nb = K / 256, nch = K / 32;
-    if (fmt == q4k::WF_Q4K) {
-        const size_t rb = (size_t) nb * 144;
-        out.resize((size_t) nrows * rb);
-        for (int r = 0; r < nrows; ++r) {
-            const uint8_t* src = in.data() + (size_t) r * rb;
-            uint8_t* dst = out.data() + (size_t) r * rb;
-            for (int b = 0; b < nb; ++b) {
-                std::memcpy(dst + (size_t) b * 128, src + (size_t) b * 144 + 16, 128);
-                std::memcpy(dst + (size_t) nb * 128 + (size_t) b * 16, src + (size_t) b * 144, 16);
+    uint4* A = (uint4*) dst; uint2* B = (uint2*) (dst + (size_t) nch * 16);
+    uint16_t* S = (uint16_t*) (dst + (size_t) nch * 24); float* D = (float*) (dst + (size_t) nch * 26);
+    int q[256];
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* Bk = src + (size_t) b * 210;
+        const uint8_t* ql = Bk; const uint8_t* qh = Bk + 128;
+        const int8_t* sc = (const int8_t*) (Bk + 192);
+        uint16_t dh; std::memcpy(&dh, Bk + 208, 2);
+        const float d = h2f_(dh);
+        std::memcpy(D + b, &d, 4);
+        for (int n = 0; n < 2; ++n)
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t* qln = ql + 64 * n; const uint8_t* qhn = qh + 32 * n; const int base = 128 * n;
+                q[base + l] = (qln[l] & 0xF) | (((qhn[l] >> 0) & 3) << 4);
+                q[base + l + 32] = (qln[l + 32] & 0xF) | (((qhn[l] >> 2) & 3) << 4);
+                q[base + l + 64] = (qln[l] >> 4) | (((qhn[l] >> 4) & 3) << 4);
+                q[base + l + 96] = (qln[l + 32] >> 4) | (((qhn[l] >> 6) & 3) << 4);
             }
+        for (int cc = 0; cc < 8; ++cc) {
+            uint32_t wd[6];
+            for (int g2 = 0; g2 < 2; ++g2) {
+                const int* w = q + cc * 32 + g2 * 16;
+                uint32_t a = 0, bb = 0, c3 = 0;
+                for (int k = 0; k < 5; ++k) { a |= (uint32_t) w[k] << (6 * k); bb |= (uint32_t) w[5 + k] << (6 * k); c3 |= (uint32_t) w[10 + k] << (6 * k); }
+                a |= (uint32_t) (w[15] & 3) << 30; bb |= (uint32_t) ((w[15] >> 2) & 3) << 30; c3 |= (uint32_t) (w[15] >> 4) << 30;
+                wd[3 * g2] = a; wd[3 * g2 + 1] = bb; wd[3 * g2 + 2] = c3;
+            }
+            const int ci = b * 8 + cc;
+            const uint4 av = make_uint4(wd[0], wd[1], wd[2], wd[3]); const uint2 bv = make_uint2(wd[4], wd[5]);
+            const uint16_t sv = (uint16_t) ((uint8_t) sc[cc * 2] | ((uint16_t) (uint8_t) sc[cc * 2 + 1] << 8));
+            std::memcpy(A + ci, &av, 16); std::memcpy(B + ci, &bv, 8); std::memcpy(S + ci, &sv, 2);
         }
-        return;
     }
-    const size_t ib = (size_t) nb * 210, ob = q4k::p3_row_bytes(K);
+}
+// rows of Q4_K / Q6_K (raw ggml, K columns) -> WF_Q4R / WF_P3 rows (q4_kernels.cuh), rows split over the host's cores
+void repack_rows(int fmt, const std::vector<uint8_t>& in, int nrows, int K, std::vector<uint8_t>& out) {
+    const int nb = K / 256;
+    const size_t ib = (size_t) nb * (fmt == q4k::WF_Q4K ? 144 : 210), ob = fmt == q4k::WF_Q4K ? ib : q4k::p3_row_bytes(K);
     out.assign((size_t) nrows * ob, 0);
-    P3Host h;
-    for (int r = 0; r < nrows; ++r) {
-        q6k_to_p3(in.data() + (size_t) r * ib, ib, 1, K, h);
-        uint8_t* dst = out.data() + (size_t) r * ob;
-        std::memcpy(dst, h.A.data(), (size_t) nch * 16);
-        std::memcpy(dst + (size_t) nch * 16, h.B.data(), (size_t) nch * 8);
-        std::memcpy(dst + (size_t) nch * 24, h.S.data(), (size_t) nch * 2);
-        std::memcpy(dst + (size_t) nch * 26, h.D.data(), (size_t) nb * 4);
-    }
+    auto work = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* src = in.data() + (size_t) r * ib;
+            uint8_t* dst = out.data() + (size_t) r * ob;
+            if (fmt == q4k::WF_Q4K) {
+                for (int b = 0; b < nb; ++b) {
+                    std::memcpy(dst + (size_t) b * 128, src + (size_t) b * 144 + 16, 128);
+                    std::memcpy(dst + (size_t) nb * 128 + (size_t) b * 16, src + (size_t) b * 144, 16);
+                }
+            } else q6k_row_to_p3(src, K, dst);
+        }
+    };
+    const int nt = nrows < 4096 ? 1 : std::max(1u, std::min(12u, std::thread::hardware_concurrency()));
+    if (nt == 1) { work(0, nrows); return; }
+    std::vector<std::thread> th;
+    for (int t = 0; t < nt; ++t) th.emplace_back(work, (int) ((int64_t) nrows * t / nt), (int) ((int64_t) nrows * (t + 1) / nt));
+    for (auto& t : th) t.join();
 }
 
 // decode (one token, D = 2048, NS = 4): all-reduce of the sublayer output (the sum of nslot partial rows of n, the MoE
@@ -444,8 +477,7 @@ struct Q4Engine::Impl {
                 }
             }
     }
-    // rp: repack (Q4R / P3) - for the large dense matrices and the experts; the small ones (2048-row output projections,
-    // attn_v) stay ggml blocks: k_gq's fixed cost per launch exceeds its gain there
+    // rp: repack (Q4R / P3) - everything but the tiny attn_v (256 rows: k_gq's fixed cost per launch exceeds its gain)
     WMat load_mat(Shard& s, const GgufTensor& t, const std::vector<Run>& rows, const std::vector<Run>& cols, const std::vector<uint8_t>* raw = nullptr,
                   bool rp = false) {
         WMat m;
@@ -697,7 +729,7 @@ struct Q4Engine::Impl {
                         L.in[1] = load_mat(s, T(bn(l, "attn_k.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d, nullptr, true);
                         L.in[2] = load_mat(s, T(bn(l, "attn_v.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
                         L.nin = 3;
-                        L.out = load_mat(s, T(bn(l, "attn_output.weight")), {{0, c.D}}, {{(int64_t) g * nqh_l * c.hd, (int64_t) nqh_l * c.hd}});
+                        L.out = load_mat(s, T(bn(l, "attn_output.weight")), {{0, c.D}}, {{(int64_t) g * nqh_l * c.hd, (int64_t) nqh_l * c.hd}}, nullptr, true);
                         if (c.idx_nh > 0) {
                             L.iq = load_full(s, T(bn(l, "indexer.q_proj.weight")));
                             L.ik = load_full(s, T(bn(l, "indexer.k_proj.weight")));
@@ -728,7 +760,7 @@ struct Q4Engine::Impl {
                         L.in[1] = load_mat(s, tq, z_rows, all_d, &rq, true);
                         L.in[2] = load_mat(s, T(bn(l, "ssm_beta_alpha.weight")), ba_rows, all_d);
                         L.nin = 3;
-                        L.out = load_mat(s, T(bn(l, "ssm_out.weight")), {{0, c.D}}, v_cols);
+                        L.out = load_mat(s, T(bn(l, "ssm_out.weight")), {{0, c.D}}, v_cols, nullptr, true);
                         L.conv_w = f32_dev(s, select(convw, conv_rows, c.conv));
                         L.dt = f32_dev(s, select(dt, vh_runs, 1));
                         L.A = f32_dev(s, select(Aw, vh_runs, 1));
@@ -913,9 +945,12 @@ struct Q4Engine::Impl {
         constexpr int RW = 32 / LPR;
         const int kp = a.K / ks;
         const size_t smem = (size_t) MT * kp * 4 + (F == q4k::WF_Q4R ? (size_t) MT * (kp / 32) * 2 * 4 : 0);
-        const int per = (a.rows + 8 * RW - 1) / (8 * RW);
-        const int bx = std::max(1, std::min(per, gq_cap / std::max(1, a.nslot * ks)));
-        q4k::k_gq<F, MT, LPR, NCL><<<dim3(bx, ks > 1 ? ks : a.nslot, MT == 1 ? a.M : 1), 256, smem, s.st>>>(a, ks, zs);
+        // Q4R rows of K >= 1024: 512-thread blocks (the staged x serves 16 warps; ~12 % faster), else 256
+        constexpr bool big = F == q4k::WF_Q4R && LPR == 32;
+        constexpr int NT = big ? 512 : 256;
+        const int per = (a.rows + (NT / 32) * RW - 1) / ((NT / 32) * RW);
+        const int bx = std::max(1, std::min(per, gq_cap * 256 / NT / std::max(1, a.nslot * ks)));
+        q4k::k_gq<F, MT, LPR, NCL, NT><<<dim3(bx, ks > 1 ? ks : a.nslot, MT == 1 ? a.M : 1), NT, smem, s.st>>>(a, ks, zs);
     }
     int gq_cap = std::getenv("Q4_GQ_CAP") ? std::atoi(std::getenv("Q4_GQ_CAP")) : 112;
     template <int F, int MT> void gq_mt(Shard& s, const q4k::GV& a, int ks, size_t zs) {
