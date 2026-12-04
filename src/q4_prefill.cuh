@@ -72,6 +72,7 @@ struct GA {
     const float* X; int ldx; float* Y; int ldy; int M;
     const int2* tiles; const int* ntiles; const int* off; const int* list; int in_div;
     int accumulate;
+    int ksplit; size_t zstride;   // split K (ksplit > 1): blockIdx.z covers K / ksplit columns, output at Y + z zstride
 };
 template <int FMT, int BM, int BN>
 __global__ void __launch_bounds__(256) k_gemm(GA a) {
@@ -105,8 +106,11 @@ __global__ void __launch_bounds__(256) k_gemm(GA a) {
     for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
-    const int nsb = a.K / 32;
-    for (int sb = 0; sb < nsb; ++sb) {
+    const int ks = a.ksplit > 1 ? a.ksplit : 1;
+    const int nsb_all = a.K / 32, per = nsb_all / ks;
+    const int sb0 = blockIdx.z * per, nsb = sb0 + per;
+    float* Yz = a.Y + (size_t) blockIdx.z * a.zstride;
+    for (int sb = sb0; sb < nsb; ++sb) {
         // X tile: BM rows x 32 columns (transposed into Xs[k][m])
         for (int i = t; i < BM * 8; i += 256) {
             const int r = i >> 3, c4 = (i & 7) * 4;
@@ -145,11 +149,113 @@ __global__ void __launch_bounds__(256) k_gemm(GA a) {
     for (int i = 0; i < TM; ++i) {
         const int r = ty * TM + i;
         if (r >= nrow) continue;
-        float* y = a.Y + (size_t) out_r[r] * a.ldy + n0 + tx * TN;
+        float* y = Yz + (size_t) out_r[r] * a.ldy + n0 + tx * TN;
 #pragma unroll
         for (int j = 0; j < TN; ++j)
             if (n0 + tx * TN + j < a.N) { if (a.accumulate) y[j] += acc[i][j]; else y[j] = acc[i][j]; }
     }
+}
+
+// v2: same contract, BM = 64 rows (TM = 4), BN = 128 columns (TN = 8, as two float4 groups 64 apart), K steps of 16
+// (half sub-blocks), two shared-memory stages: the next step's X and dequantised W are produced while the current one
+// is multiplied.
+template <int FMT, int BM>
+__global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
+    constexpr int BN = 128, TM = BM / 16, BK = 16;
+    __shared__ __align__(16) float Xs[2][BM][BK + 1];
+    __shared__ __align__(16) float Ws[2][BK][BN + 4];
+    __shared__ int in_r[BM], out_r[BM];
+    const int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    const int n0 = blockIdx.x * BN;
+    const uint8_t* W = a.W;
+    int nrow;
+    if (a.tiles) {
+        if ((int) blockIdx.y >= *a.ntiles) return;
+        const int2 tl = a.tiles[blockIdx.y];
+        const int e = tl.x, st = tl.y;
+        const int cnt = a.off[e + 1] - a.off[e];
+        nrow = min(BM, cnt - st);
+        W += (size_t) e * a.mstride;
+        if (t < BM) {
+            const int pr = t < nrow ? a.list[a.off[e] + st + t] : -1;
+            out_r[t] = pr; in_r[t] = pr >= 0 ? pr / a.in_div : -1;
+        }
+    } else {
+        const int m0 = blockIdx.y * BM;
+        nrow = min(BM, a.M - m0);
+        if (t < BM) { in_r[t] = t < nrow ? m0 + t : -1; out_r[t] = in_r[t]; }
+    }
+    __syncthreads();
+    // loader roles: threads 0..127 dequantise W row t (16 weights of the step), threads 128..255 load X (BM x 16)
+    const int wr = t & 127;
+    const bool wok = n0 + wr < a.N;
+    const uint8_t* wrow = W + (size_t) (wok ? n0 + wr : 0) * a.rb;
+    auto load = [&](int st, int buf) {   // step st: columns [16 st, 16 st + 16) = half (st & 1) of sub-block st / 2
+        if (t < 128) {
+            float w16[16];
+            if (wok) deq16<FMT>(wrow, st >> 1, st & 1, w16);
+            else {
+#pragma unroll
+                for (int k = 0; k < 16; ++k) w16[k] = 0.f;
+            }
+#pragma unroll
+            for (int k = 0; k < 16; ++k) Ws[buf][k][wr] = w16[k];
+        } else {
+            for (int i = t - 128; i < BM * 4; i += 128) {
+                const int r = i >> 2, c4 = (i & 3) * 4;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (in_r[r] >= 0) v = *(const float4*) (a.X + (size_t) in_r[r] * a.ldx + st * 16 + c4);
+                float* d = &Xs[buf][r][c4];
+                d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+            }
+        }
+    };
+    float acc[TM][8];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    const int nst = a.K / 16;
+    load(0, 0);
+    __syncthreads();
+    for (int st = 0; st < nst; ++st) {
+        const int buf = st & 1;
+        if (st + 1 < nst) load(st + 1, buf ^ 1);
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float xv[TM];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) xv[i] = Xs[buf][ty * TM + i][k];
+            const float4 w0 = *(const float4*) &Ws[buf][k][tx * 4], w1 = *(const float4*) &Ws[buf][k][64 + tx * 4];
+            const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int r = ty * TM + i;
+        if (r >= nrow) continue;
+        float* y = a.Y + (size_t) out_r[r] * a.ldy;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + j - 4);
+            if (n < a.N) { if (a.accumulate) y[n] += acc[i][j]; else y[n] = acc[i][j]; }
+        }
+    }
+}
+
+// sum of split-K partials: y[i] = sum_z part[z zs + i] over the M x N output (ld ldy)
+__global__ void k_sum_splits(const float* __restrict__ part, float* __restrict__ y, int M, int N, int ldy, int ks, size_t zs) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M * N) return;
+    const size_t o = (size_t) (i / N) * ldy + i % N;
+    float acc = 0.f;
+    for (int z = 0; z < ks; ++z) acc += part[z * zs + o];
+    y[o] = acc;
 }
 
 // ---------------------------------------------------------------- MoE grouping

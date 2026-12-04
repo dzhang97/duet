@@ -124,8 +124,12 @@ int main(int argc, char** argv) {
     if (mode == "gen") {
         const std::vector<int32_t> ids = read_ids(argv[3]);
         const int n = argc > 4 ? std::atoi(argv[4]) : 32;
-        int p = 0;
-        for (; p < (int) ids.size(); ++p) if (!eng.decode(ids[p], p, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int p = (int) ids.size();
+        const double tp = now_s();
+        if (std::getenv("Q4_STEP")) {
+            for (int q = 0; q < p; ++q) if (!eng.decode(ids[q], q, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        } else if (!eng.prefill(ids.data(), p, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "[q4 gen] prompt %d tokens in %.3f s (%.1f t/s)\n", p, now_s() - tp, p / (now_s() - tp));
         int32_t t = eng.last_argmax();
         for (int i = 0; i < n; ++i, ++p) {
             std::printf("%d ", t);

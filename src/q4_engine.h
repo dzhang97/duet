@@ -38,7 +38,7 @@ struct Q4Config {
 
 struct Q4Opts {
     int max_ctx = 8192;
-    int max_batch = 512;      // prefill chunk (tokens)
+    int max_batch = 2048;     // prefill chunk (tokens)
     bool graphs = true;
     bool verbose = true;
 };

@@ -157,6 +157,7 @@ struct Q4Engine::Impl {
         int *cnt = nullptr, *off = nullptr, *cur = nullptr, *list = nullptr, *ntiles = nullptr; int2* tiles = nullptr;
         float *GU = nullptr, *H = nullptr, *YE = nullptr, *GUS = nullptr, *HS = nullptr, *YS = nullptr;
         float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
+        float* SPL = nullptr;   // split-K partials
         cudaStream_t cst = nullptr; cudaEvent_t ev_comp = nullptr, ev_copy = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
@@ -219,6 +220,8 @@ struct Q4Engine::Impl {
         std::vector<uint8_t> b(t.nbytes);
         std::string err;
         if (!gg.read(t, 0, t.nbytes, b.data(), err)) throw std::runtime_error(err);
+        // the weights live in VRAM: drop them from the page cache so it keeps the n-gram table rows instead
+        if (map_fd >= 0) posix_fadvise(map_fd, (off_t) t.offset, (off_t) t.nbytes, POSIX_FADV_DONTNEED);
         return b;
     }
     std::vector<float> read_f32(const GgufTensor& t) {
@@ -597,6 +600,8 @@ struct Q4Engine::Impl {
                 s.PE = dalloc<float>(M * D, s.bytes); s.PK = dalloc<float>(M * HD, s.bytes); s.PV = dalloc<float>(M * D, s.bytes);
                 s.PG = dalloc<float>(M * HD, s.bytes); s.PN = dalloc<float>(M * HD, s.bytes);
             }
+            split_cap = (size_t) 8 * M * 512;
+            s.SPL = dalloc<float>(split_cap, s.bytes);
             QCK(cudaStreamCreateWithFlags(&s.cst, cudaStreamNonBlocking));
             QCK(cudaEventCreateWithFlags(&s.ev_comp, cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_copy, cudaEventDisableTiming));
         }
@@ -797,9 +802,18 @@ struct Q4Engine::Impl {
             }
         }
     }
-    void ple_gather(int32_t tok, int pos, float* out) {
+    // start the reads of the rows (asynchronous readahead), so a gather waits for the slowest read, not their sum
+    void ple_prefetch(const int32_t* rows, int n) {
+        for (int i = 0; i < n; ++i) {
+            const size_t off = (size_t) (ple_tab - map) + (size_t) rows[i] * ple_rb;
+            const size_t a0 = off & ~(size_t) 4095, a1 = (off + ple_rb + 4095) & ~(size_t) 4095;
+            madvise((void*) (map + a0), a1 - a0, MADV_WILLNEED);
+        }
+    }
+    void ple_gather(int32_t tok, int pos, float* out, bool prefetched = false) {
         int32_t rows[64];
         ple_rows(tok, pos, rows);
+        if (!prefetched) ple_prefetch(rows, c.ple_heads);
         const int W = c.ple_dim;
         for (int h = 0; h < c.ple_heads; ++h) {
             const uint8_t* r = ple_tab + (size_t) rows[h] * ple_rb;
@@ -875,11 +889,32 @@ struct Q4Engine::Impl {
         if (logits) std::memcpy(logits, h_logits, (size_t) c.vocab * 4);
     }
     // ---------------------------------------------------------------- prefill
+    bool gemm_v1 = std::getenv("Q4_GEMM2") == nullptr;
     template <int F> void gemm_fmt(Shard& s, const q4k::GA& a, int grid_y, bool grouped) {
-        if (grouped) q4k::k_gemm<F, 32, 128><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
-        else q4k::k_gemm<F, 64, 128><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
+        if (gemm_v1) {
+            const int z = a.ksplit > 1 ? a.ksplit : 1;
+            if (grouped) q4k::k_gemm<F, 32, 128><<<dim3((a.N + 127) / 128, grid_y, z), 256, 0, s.st>>>(a);
+            else q4k::k_gemm<F, 64, 128><<<dim3((a.N + 127) / 128, grid_y, z), 256, 0, s.st>>>(a);
+            return;
+        }
+        if (grouped) q4k::k_gemm2<F, 32><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
+        else q4k::k_gemm2<F, 64><<<dim3((a.N + 127) / 128, grid_y), 256, 0, s.st>>>(a);
     }
-    void gemm_launch(Shard& s, int fmt, const q4k::GA& a, int grid_y, bool grouped) {
+    void gemm_launch(Shard& s, int fmt, const q4k::GA& a0, int grid_y, bool grouped) {
+        q4k::GA a = a0;
+        // narrow outputs over long rows: split K so the grid fills the GPU, then sum the partials
+        int ks = 1;
+        if (!grouped && gemm_v1) {
+            const int blocks = ((a.N + 127) / 128) * grid_y;
+            while (ks < 16 && blocks * ks < 224 && (a.K / 32) % (ks * 2) == 0 && (size_t) (ks * 2) * a.M * a.ldy <= split_cap) ks *= 2;
+        }
+        if (ks > 1) { a.ksplit = ks; a.zstride = (size_t) a.M * a.ldy; a.Y = s.SPL; }
+        launch_fmt(s, fmt, a, grid_y, grouped, ks);
+        if (ks > 1) q4k::k_sum_splits<<<(a.M * a.N + 255) / 256, 256, 0, s.st>>>(s.SPL, a0.Y, a.M, a.N, a.ldy, ks, a.zstride);
+    }
+    size_t split_cap = 0;
+    void launch_fmt(Shard& s, int fmt, const q4k::GA& a, int grid_y, bool grouped, int ks) {
+        (void) ks;
         switch (fmt) {
             case q4k::WF_Q4K: gemm_fmt<q4k::WF_Q4K>(s, a, grid_y, grouped); break;
             case q4k::WF_Q5K: gemm_fmt<q4k::WF_Q5K>(s, a, grid_y, grouped); break;
@@ -1039,7 +1074,14 @@ struct Q4Engine::Impl {
     void prefill_chunk(const int32_t* tokens, int M, int pos0) {
         const int NS = c.hc, D = c.D;
         for (int i = 0; i < M; ++i) toks[pos0 + i] = tokens[i];
-        if (c.ple_layer >= 0) for (int i = 0; i < M; ++i) ple_gather(tokens[i], pos0 + i, h_ple_m + (size_t) i * D);
+        const double tg0 = now_s();
+        if (c.ple_layer >= 0) {
+            std::vector<int32_t> rows((size_t) M * c.ple_heads);
+            for (int i = 0; i < M; ++i) ple_rows(tokens[i], pos0 + i, rows.data() + (size_t) i * c.ple_heads);
+            ple_prefetch(rows.data(), (int) rows.size());
+            for (int i = 0; i < M; ++i) ple_gather(tokens[i], pos0 + i, h_ple_m + (size_t) i * D, true);
+        }
+        if (std::getenv("Q4_TIME")) std::fprintf(stderr, "[q4] chunk %d @%d: n-gram gather %.1f ms\n", M, pos0, 1e3 * (now_s() - tg0));
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
