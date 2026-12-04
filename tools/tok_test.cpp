@@ -20,8 +20,36 @@ int main(int argc, char** argv) {
     duet::Tokenizer tk;
     std::string err;
     if (!tk.load_gguf(argv[1], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-    if (std::string(argv[2]) == "--ids") {
-        const auto ids = tk.encode(slurp(argv[3]));
+    if (std::string(argv[2]) == "--text") {   // ids (whitespace separated) of a file -> text
+        std::vector<int32_t> ids;
+        std::stringstream in(slurp(argv[3]));
+        for (int v; in >> v;) ids.push_back(v);
+        std::printf("%s\n", tk.decode(ids).c_str());
+        return 0;
+    }
+    if (std::string(argv[2]) == "--ids" || std::string(argv[2]) == "--sids") {
+        // --sids: <|name|>, <think>, </think> spans that name special tokens become those tokens
+        const std::string text = slurp(argv[3]);
+        std::vector<int32_t> ids;
+        if (std::string(argv[2]) == "--ids") ids = tk.encode(text);
+        else {
+            size_t a = 0;
+            while (a < text.size()) {
+                size_t best = std::string::npos, blen = 0; int32_t bid = -1;
+                for (size_t i = a; i < text.size() && best == std::string::npos; ++i) {
+                    if (text[i] != '<') continue;
+                    const size_t e = text.find('>', i);
+                    if (e == std::string::npos) break;
+                    const int32_t id = tk.special(text.substr(i, e - i + 1));
+                    if (id >= 0) { best = i; blen = e - i + 1; bid = id; }
+                }
+                const size_t stop = best == std::string::npos ? text.size() : best;
+                if (stop > a) { const auto part = tk.encode(text.substr(a, stop - a)); ids.insert(ids.end(), part.begin(), part.end()); }
+                if (best == std::string::npos) break;
+                ids.push_back(bid);
+                a = best + blen;
+            }
+        }
         for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %d" : "%d", ids[i]);
         std::printf("\n");
         return 0;

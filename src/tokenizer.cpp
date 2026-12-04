@@ -147,8 +147,9 @@ bool Tokenizer::load_gguf(const std::string& path, std::string& err) {
     if (!r.ok) { err = "truncated GGUF metadata in " + path; return false; }
     if (model != "gpt2") { err = "unsupported tokenizer model '" + model + "' (need byte-level BPE)"; return false; }
     if (tokens_.empty() || types_.size() != tokens_.size()) { err = "tokenizer vocabulary missing"; return false; }
-    ignore_merges_ = pre == "inkling2" || pre == "llama3" || pre == "llama-bpe";
-    if (pre == "qwen35") pre_ = Pre::QWEN35;
+    // qwen4: the Qwen3.5 pre-tokenizer, whole-word vocabulary hits before merges (llama.cpp ignore_merges)
+    ignore_merges_ = pre == "inkling2" || pre == "llama3" || pre == "llama-bpe" || pre == "qwen4";
+    if (pre == "qwen35" || pre == "qwen4") pre_ = Pre::QWEN35;
     else if (pre != "inkling2" && pre != "o200k" && pre != "gpt-4o" && !pre.empty()) {
         err = "unsupported pre-tokenizer '" + pre + "'"; return false;
     }

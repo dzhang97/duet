@@ -468,7 +468,8 @@ __global__ void k_gdn_conv(const float* __restrict__ x, float* __restrict__ hist
 // qkv: conv outputs [q (nkh x 128) | k (nkh x 128) | v (nvh x 128)]; value head h uses key head h % nkh.
 // State S[i][j] (i: key dim, j: value dim) row-major per head. Then y = rmsnorm(o) * norm_w * silu(z).
 struct GdnArgs { const float* qkv; const float* z; const float* alpha; const float* beta; const float* dt; const float* A;
-                 const float* norm_w; float* S; float* y; int nkh; int nvh; float eps; };
+                 const float* norm_w; float* S; float* y; int nkh; int nvh; float eps;
+                 int sig_gate; };   // output gate: silu(z) (Qwen3.5) or sigmoid(z) (sig_gate, Qwen4)
 __global__ void __launch_bounds__(512) k_gdn_step(GdnArgs a) {
     __shared__ float q[128], k[128], part[4][128], red[32];
     const int h = blockIdx.x, t = threadIdx.x, j = t & 127, qq = t >> 7;
@@ -524,7 +525,7 @@ __global__ void __launch_bounds__(512) k_gdn_step(GdnArgs a) {
     if (t < 128) {
         const float scale = 1.f / sqrtf(ss / 128.f + a.eps);
         const float zv = a.z[h * 128 + j];
-        a.y[h * 128 + j] = ((ov * scale) * a.norm_w[j]) * (zv / (1.f + expf(-zv)));
+        a.y[h * 128 + j] = ((ov * scale) * a.norm_w[j]) * (a.sig_gate ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv)));
     }
 }
 

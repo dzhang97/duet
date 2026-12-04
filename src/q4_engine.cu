@@ -1,0 +1,820 @@
+// q4_engine.cu - see q4_engine.h
+#include "q4_engine.h"
+
+#include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+#include "gguf.h"
+#include "q4_kernels.cuh"
+
+namespace duet {
+
+namespace {
+
+#define QCK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    throw std::runtime_error(std::string("CUDA error ") + cudaGetErrorString(e_) + " at " __FILE__ ":" + std::to_string(__LINE__)); } } while (0)
+
+constexpr int NG = 2;
+
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+float h2f(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    uint32_t f;
+    if (e == 0) {
+        if (m == 0) f = s << 31;
+        else { int ee = -1; uint32_t mm = m; do { ++ee; mm <<= 1; } while (!(mm & 0x400)); f = (s << 31) | ((uint32_t) (127 - 15 - ee) << 23) | ((mm & 0x3FF) << 13); }
+    } else if (e == 31) f = (s << 31) | 0x7F800000u | (m << 13);
+    else f = (s << 31) | ((e + 112) << 23) | (m << 13);
+    float r; std::memcpy(&r, &f, 4); return r;
+}
+float bf2f(uint16_t b) { uint32_t f = (uint32_t) b << 16; float r; std::memcpy(&r, &f, 4); return r; }
+
+struct Run { int64_t start, len; };
+
+template <class T> T* dalloc(size_t n, size_t& total) {
+    T* p; QCK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T))); QCK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+    total += n * sizeof(T); return p;
+}
+template <class T> T* upload(const T* h, size_t n, size_t& total) {
+    T* p = dalloc<T>(n, total);
+    if (n) QCK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice));
+    return p;
+}
+template <class T> T* upload(const std::vector<T>& h, size_t& total) { return upload(h.data(), h.size(), total); }
+
+int wfmt(uint32_t t) {
+    switch (t) {
+        case GT_Q4_K: return q4k::WF_Q4K; case GT_Q5_K: return q4k::WF_Q5K; case GT_Q6_K: return q4k::WF_Q6K;
+        case GT_Q8_0: return q4k::WF_Q8_0; case GT_BF16: return q4k::WF_BF16; case GT_F32: return q4k::WF_F32;
+        default: return -1;
+    }
+}
+int fmt_block(int f) { return f == q4k::WF_Q8_0 ? 32 : (f == q4k::WF_BF16 || f == q4k::WF_F32) ? 1 : 256; }
+
+// all-reduce of n floats between the two GPUs: out = own part + peer part (same sum on both)
+struct ArArgs { const float* part; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
+                const unsigned* base; int idx; int n; float* out; };
+__global__ void __launch_bounds__(1024) k_ar(ArArgs a) {
+    const unsigned seq = (*a.base) * 1024u + (unsigned) a.idx + 1u;
+    const int buf = a.idx & 1;
+    float* pr = a.peer_recv + (size_t) buf * a.n;
+    const float* orc = a.own_recv + (size_t) buf * a.n;
+    for (int i = threadIdx.x * 4; i < a.n; i += blockDim.x * 4) {
+        const float4 v = *(const float4*) (a.part + i);
+        asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(pr + i), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile unsigned*) (a.peer_flag + buf) = seq;
+        unsigned v;
+        do { v = *(volatile unsigned*) (a.own_flag + buf); } while (v < seq);
+        __threadfence();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < a.n; i += blockDim.x) a.out[i] = a.part[i] + *(volatile const float*) (orc + i);
+}
+
+}  // namespace
+
+// device matrix: rows of raw ggml blocks (row_bytes each)
+struct WMat {
+    const uint8_t* p = nullptr;
+    int fmt = -1, rows = 0, K = 0;
+    size_t rb = 0;
+};
+
+struct Q4Engine::Impl {
+    Q4Config c;
+    Q4Opts o;
+    Gguf gg;
+
+    struct Mixer { WMat down, up; float* norm = nullptr; bool inject = false; };
+    struct Layer {
+        Mixer ma, mf;
+        // attention: in[0] q|gate (local heads), in[1] k, in[2] v; GDN: in[0] q|k|v (local), in[1] z, in[2] beta, in[3] alpha
+        WMat in[4]; int nin = 0;
+        WMat out;
+        float *q_norm = nullptr, *k_norm = nullptr;
+        int attn_idx = -1;
+        float *conv_w = nullptr, *dt = nullptr, *A = nullptr, *ssm_norm = nullptr;
+        int rec_idx = -1;
+        // MoE
+        WMat router, shgate;                 // replicated f32
+        const uint8_t* gu = nullptr;         // [n_expert][2 F_l rows] (gate local rows, then up local rows)
+        int gu_fmt = -1; size_t gu_rb = 0;
+        const uint8_t* dn = nullptr;         // [n_expert][D rows] of the local F_l columns
+        int dn_fmt = -1; size_t dn_rb = 0;
+        const uint8_t* sgu = nullptr; const uint8_t* sdn = nullptr;   // shared expert, same layouts
+        int sgu_fmt = -1, sdn_fmt = -1;
+    };
+    struct Shard {
+        int dev = 0;
+        cudaStream_t st = nullptr;
+        size_t bytes = 0;
+        std::vector<Layer> L;
+        Mixer mh;                            // final mixer (before the LM head)
+        const uint8_t* embed = nullptr;      // Q4_K rows
+        WMat head;
+        // n-gram block (replicated)
+        WMat ple_key, ple_val;
+        float *ple_kn = nullptr, *ple_qn = nullptr, *ple_cn = nullptr, *ple_cw = nullptr;
+        float *ple_emb = nullptr, *ple_k = nullptr, *ple_v = nullptr, *ple_g = nullptr, *ple_n = nullptr, *ple_hist = nullptr;
+        // caches / state
+        uint8_t *kc = nullptr, *vc = nullptr; __half *ksc = nullptr, *vsc = nullptr;
+        float *conv_hist = nullptr, *ssm = nullptr;
+        // activations
+        float *R = nullptr, *xn = nullptr, *li = nullptr, *gate = nullptr, *mixed = nullptr, *part = nullptr, *out = nullptr, *x0 = nullptr;
+        float *qg = nullptr, *kk = nullptr, *vv = nullptr, *q = nullptr, *att_out = nullptr, *pm = nullptr, *pl = nullptr, *po = nullptr;
+        float *qkv = nullptr, *conv_out = nullptr, *z = nullptr, *ba = nullptr, *gdn_out = nullptr;
+        float *rlog = nullptr, *sgl = nullptr, *ew = nullptr, *sg = nullptr; int* sel = nullptr;
+        float *egu = nullptr, *eh = nullptr, *ey = nullptr;
+        float* logits = nullptr; float* am_val = nullptr; int* am_idx = nullptr;
+        float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
+        int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
+    } sh[NG];
+    int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, Fs_l = 0, V_l = 0, C_l = 0, Z_l = 0;
+    float* h_logits = nullptr; float* h_am = nullptr; float* h_ple = nullptr;
+    int32_t last_am = -1;
+    cudaGraphExec_t gexec[NG] = {nullptr, nullptr};
+    bool graph_ready = false;
+    int ar_idx = 0;
+    // n-gram table: mmap of the GGUF file
+    int map_fd = -1; const uint8_t* map = nullptr; size_t map_len = 0; const uint8_t* ple_tab = nullptr; uint32_t ple_type = 0;
+    size_t ple_rb = 0;
+    std::vector<int32_t> toks;   // tokens by position (for the n-gram hash)
+    // Q4_DUMP (no graphs): sums of named intermediate vectors (GPU0), accumulated over tokens, printed by dump_print()
+    bool dump = std::getenv("Q4_DUMP") != nullptr;
+    std::vector<std::pair<std::string, double>> dsum;
+    void dbg(const std::string& name, const float* d, int n) {
+        if (!dump || graph_capturing) return;
+        std::vector<float> h(n);
+        QCK(cudaStreamSynchronize(sh[0].st));
+        QCK(cudaMemcpy(h.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        double sm = 0; for (float v : h) sm += v;
+        for (auto& e : dsum) if (e.first == name) { e.second += sm; return; }
+        dsum.push_back({name, sm});
+    }
+    void dbg_i(const std::string& name, const int* d, int n) {
+        if (!dump || graph_capturing) return;
+        std::vector<int> h(n);
+        QCK(cudaStreamSynchronize(sh[0].st));
+        QCK(cudaMemcpy(h.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        std::string v; for (int x : h) v += std::to_string(x) + " ";
+        std::fprintf(stderr, "[dump] %s: %s\n", name.c_str(), v.c_str());
+    }
+    bool graph_capturing = false;
+    void dbg_v(const std::string& name, const float* d, int n, int off = 0) {   // first values (and the last 3)
+        if (!dump || graph_capturing) return;
+        std::vector<float> h(n);
+        QCK(cudaStreamSynchronize(sh[0].st));
+        QCK(cudaMemcpy(h.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        std::fprintf(stderr, "[dump] %s: %.4f %.4f %.4f ... %.4f %.4f %.4f\n", name.c_str(), h[off], h[off + 1], h[off + 2], h[n - 3], h[n - 2], h[n - 1]);
+    }
+
+    ~Impl() {
+        if (map) munmap((void*) map, map_len);
+        if (map_fd >= 0) ::close(map_fd);
+    }
+
+    // ---------------------------------------------------------------- loading
+    const GgufTensor& T(const std::string& name) {
+        const GgufTensor* t = gg.tensor(name);
+        if (!t) throw std::runtime_error("missing tensor " + name);
+        return *t;
+    }
+    std::string bn(int l, const char* what) { return "blk." + std::to_string(l) + "." + what; }
+    std::vector<uint8_t> read_all(const GgufTensor& t) {
+        std::vector<uint8_t> b(t.nbytes);
+        std::string err;
+        if (!gg.read(t, 0, t.nbytes, b.data(), err)) throw std::runtime_error(err);
+        return b;
+    }
+    std::vector<float> read_f32(const GgufTensor& t) {
+        int64_t n = 1; for (int64_t d : t.ne) n *= d;
+        std::vector<uint8_t> b = read_all(t);
+        std::vector<float> out((size_t) n);
+        if (t.type == GT_F32) std::memcpy(out.data(), b.data(), (size_t) n * 4);
+        else if (t.type == GT_F16 || t.type == GT_BF16)
+            for (int64_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, b.data() + 2 * i, 2); out[i] = t.type == GT_F16 ? h2f(h) : bf2f(h); }
+        else throw std::runtime_error("expected a float tensor: " + t.name);
+        return out;
+    }
+    float* f32_dev(Shard& s, const std::vector<float>& v) { return upload(v, s.bytes); }
+    static std::vector<float> select(const std::vector<float>& v, const std::vector<Run>& runs, int64_t stride) {
+        std::vector<float> out;
+        for (const Run& r : runs) out.insert(out.end(), v.begin() + r.start * stride, v.begin() + (r.start + r.len) * stride);
+        return out;
+    }
+    // host bytes of the selected rows / column runs of a 2-D slice (row bytes rb of K columns, format f) -> appended to out
+    static void slice(const uint8_t* src, size_t rb, int f, const std::vector<Run>& rows, const std::vector<Run>& cols,
+                      std::vector<uint8_t>& out) {
+        const int bk = fmt_block(f);
+        const size_t bb = f == q4k::WF_F32 ? 4 : f == q4k::WF_BF16 ? 2 : q4k::wf_row_bytes(f, bk);
+        for (const Run& rr : rows)
+            for (int64_t r = rr.start; r < rr.start + rr.len; ++r) {
+                const uint8_t* row = src + (size_t) r * rb;
+                for (const Run& cr : cols) {
+                    if (cr.start % bk || cr.len % bk) throw std::runtime_error("column slice not block aligned");
+                    out.insert(out.end(), row + cr.start / bk * bb, row + (cr.start + cr.len) / bk * bb);
+                }
+            }
+    }
+    WMat load_mat(Shard& s, const GgufTensor& t, const std::vector<Run>& rows, const std::vector<Run>& cols, const std::vector<uint8_t>* raw = nullptr) {
+        WMat m;
+        m.fmt = wfmt(t.type);
+        if (m.fmt < 0) throw std::runtime_error(std::string("unsupported weight type ") + ggml_type_name(t.type) + " for " + t.name);
+        std::vector<uint8_t> tmp;
+        if (!raw) { tmp = read_all(t); raw = &tmp; }
+        for (const Run& r : rows) m.rows += (int) r.len;
+        for (const Run& r : cols) m.K += (int) r.len;
+        m.rb = q4k::wf_row_bytes(m.fmt, m.K);
+        std::vector<uint8_t> out;
+        out.reserve((size_t) m.rows * m.rb);
+        slice(raw->data(), t.row_bytes(), m.fmt, rows, cols, out);
+        m.p = upload(out, s.bytes);
+        return m;
+    }
+    WMat load_full(Shard& s, const GgufTensor& t) { return load_mat(s, t, {{0, t.rows()}}, {{0, t.ne[0]}}); }
+    Mixer load_mixer(Shard& s, const std::string& pre, bool inject) {
+        Mixer m;
+        m.inject = inject;
+        m.down = load_full(s, T(pre + (inject ? "_down_inject.weight" : "_down.weight")));
+        m.up = load_full(s, T(pre + "_up.weight"));
+        m.norm = f32_dev(s, read_f32(T(pre + "_norm.weight")));
+        return m;
+    }
+
+    bool load(const std::string& path, const Q4Opts& opts, std::string& err) {
+        o = opts;
+        if (!gg.open(path, err)) return false;
+        c.arch = gg.get_str("general.architecture");
+        if (c.arch != "qwen4exp") { err = "unsupported architecture '" + c.arch + "' (need qwen4exp)"; return false; }
+        c.name = gg.get_str("general.name");
+        const std::string A = c.arch + ".";
+        const int blocks = (int) gg.get_int(A + "block_count", 0);
+        c.nextn = (int) gg.get_int(A + "nextn_predict_layers", 0);
+        c.n_layer = blocks - c.nextn;
+        c.D = (int) gg.get_int(A + "embedding_length", 0);
+        c.nqh = (int) gg.get_int(A + "attention.head_count", 0);
+        c.nkv = (int) gg.get_int(A + "attention.head_count_kv", 0);
+        c.hd = (int) gg.get_int(A + "attention.key_length", 0);
+        c.n_rot = (int) gg.get_int(A + "rope.dimension_count", c.hd);
+        c.rope_base = (float) gg.get_float(A + "rope.freq_base", 1e7);
+        if (const GgufValue* rs = gg.get(A + "rope.dimension_sections"); rs && rs->ai.size() >= 3)
+            for (int k = 0; k < 3; ++k) c.rope_sec[k] = (int) rs->ai[k];
+        c.eps = (float) gg.get_float(A + "attention.layer_norm_rms_epsilon", 1e-6);
+        c.conv = (int) gg.get_int(A + "ssm.conv_kernel", 4);
+        c.dk = (int) gg.get_int(A + "ssm.state_size", 128);
+        c.nkh = (int) gg.get_int(A + "ssm.group_count", 0);
+        c.nvh = (int) gg.get_int(A + "ssm.time_step_rank", 0);
+        c.d_inner = (int) gg.get_int(A + "ssm.inner_size", 0);
+        c.n_expert = (int) gg.get_int(A + "expert_count", 0);
+        c.n_used = (int) gg.get_int(A + "expert_used_count", 0);
+        c.F_exp = (int) gg.get_int(A + "expert_feed_forward_length", 0);
+        c.F_sh = (int) gg.get_int(A + "expert_shared_feed_forward_length", 0);
+        c.hc = (int) gg.get_int(A + "hyper_connection.count", 0);
+        c.hc_lr = (int) gg.get_int(A + "hyper_connection.low_rank", 0);
+        const GgufTensor& emb = T("token_embd.weight");
+        c.vocab = (int) emb.ne[1];
+        c.recurrent.assign(c.n_layer, 0);
+        if (const GgufValue* rl = gg.get(A + "attention.recurrent_layers"); rl && rl->is_array && (int) rl->ai.size() >= c.n_layer) {
+            for (int l = 0; l < c.n_layer; ++l) c.recurrent[l] = rl->ai[l] != 0;
+        } else {
+            const int iv = (int) gg.get_int(A + "full_attention_interval", 4);
+            for (int l = 0; l < c.n_layer; ++l) c.recurrent[l] = (l + 1) % iv != 0;
+        }
+        for (int l = 0; l < c.n_layer; ++l) (c.recurrent[l] ? c.n_rec : c.n_attn)++;
+        // n-gram embeddings
+        if (const GgufValue* pl = gg.get(A + "ple.layers"); pl && pl->is_array) {
+            if (pl->ai.size() != 1) { err = "only one n-gram layer supported"; return false; }
+            c.ple_layer = (int) pl->ai[0];
+            c.ple_ngram = (int) gg.get_int(A + "ple.ngram_size", 0);
+            c.ple_per = (int) gg.get_int(A + "ple.heads_per_ngram", 0);
+            c.ple_kernel = (int) gg.get_int(A + "ple.conv_kernel", 0);
+            c.ple_eos = (int32_t) gg.get_int(A + "ple.eos_token_id", 0);
+            c.ple_img = (int32_t) gg.get_int(A + "ple.image_token_id", c.ple_eos);
+            c.ple_dim = (int) gg.get_int(A + "embedding_length_per_layer_input", 0);
+            auto arr = [&](const char* k, std::vector<uint64_t>& v) {
+                const GgufValue* x = gg.get(A + k);
+                if (!x || !x->is_array) throw std::runtime_error(std::string("missing ") + k);
+                v.clear(); for (int64_t e : x->ai) v.push_back((uint64_t) e);
+            };
+            try { arr("ple.layer_multipliers", c.ple_mult); arr("ple.head_vocab_sizes", c.ple_vocab); arr("ple.head_offsets", c.ple_off); }
+            catch (const std::exception& e) { err = e.what(); return false; }
+            c.ple_heads = (int) c.ple_vocab.size();
+            if (c.ple_heads != (c.ple_ngram - 1) * c.ple_per || (int) c.ple_mult.size() < c.ple_ngram || c.ple_heads * c.ple_dim != c.D ||
+                (c.ple_kernel - 1) * c.ple_ngram > 16 || c.ple_kernel > 8) {
+                err = "unsupported n-gram configuration"; return false;
+            }
+        }
+        if (c.conv != 4 || c.dk != 128 || c.hd != 256 || c.d_inner != c.nvh * c.dk || c.nqh % (2 * c.nkv) || c.nkv % 2 || c.nkh % 2 ||
+            c.nvh % c.nkh || c.F_exp % 512 || c.F_sh % 512 || c.vocab % 2 || c.D % 1024 || c.hc != 4 || c.n_expert > 256 ||
+            c.n_used > 16 || emb.type != GT_Q4_K) {
+            err = "unsupported shape for the 2-GPU split"; return false;
+        }
+        nqh_l = c.nqh / 2; nkv_l = c.nkv / 2; nkh_l = c.nkh / 2; nvh_l = c.nvh / 2; F_l = c.F_exp / 2; Fs_l = c.F_sh / 2; V_l = c.vocab / 2;
+        C_l = 2 * nkh_l * c.dk + nvh_l * c.dk; Z_l = nvh_l * c.dk;
+        if (o.verbose)
+            std::fprintf(stderr, "[q4] %s: %d layers (%d GDN, %d attention), D %d, heads %d/%d x %d, GDN %d/%d, experts %d (top %d) x %d + "
+                         "shared %d, hc %d x %d, n-gram layer %d (%d heads x %d), vocab %d, mtp %d\n",
+                         c.name.c_str(), c.n_layer, c.n_rec, c.n_attn, c.D, c.nqh, c.nkv, c.hd, c.nkh, c.nvh, c.n_expert, c.n_used, c.F_exp,
+                         c.F_sh, c.hc, c.hc_lr, c.ple_layer, c.ple_heads, c.ple_dim, c.vocab, c.nextn);
+        try {
+            int ndev = 0; QCK(cudaGetDeviceCount(&ndev));
+            if (ndev < 2) { err = "need 2 GPUs"; return false; }
+            for (int g = 0; g < NG; ++g) {
+                sh[g].dev = g;
+                QCK(cudaSetDevice(g));
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(1 - g, 0);
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) { err = "peer access failed"; return false; }
+                cudaGetLastError();
+                QCK(cudaStreamCreateWithFlags(&sh[g].st, cudaStreamNonBlocking));
+            }
+            const double t0 = now_s();
+            // n-gram table: mapped from the file
+            if (c.ple_layer >= 0) {
+                const GgufTensor& pt = T("per_layer_token_embd.weight");
+                if (pt.type != GT_Q5_0 && pt.type != GT_Q8_0 && pt.type != GT_F16) { err = "n-gram table type not supported"; return false; }
+                map_fd = ::open(path.c_str(), O_RDONLY);
+                if (map_fd < 0) { err = "cannot open " + path; return false; }
+                map_len = (size_t) lseek(map_fd, 0, SEEK_END);
+                void* mp = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, map_fd, 0);
+                if (mp == MAP_FAILED) { err = "mmap failed"; return false; }
+                map = (const uint8_t*) mp;
+                ple_tab = map + pt.offset;
+                madvise((void*) (map + (pt.offset & ~(size_t) 4095)), pt.nbytes + 4096, MADV_RANDOM);
+                ple_type = pt.type; ple_rb = pt.row_bytes();
+            }
+            {
+                std::vector<uint8_t> e = read_all(emb);
+                for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(g)); sh[g].embed = upload(e, sh[g].bytes); }
+            }
+            for (int g = 0; g < NG; ++g) sh[g].L.resize(c.n_layer);
+            const std::vector<Run> all_d = {{0, c.D}};
+            int ia = 0, ir = 0;
+            for (int l = 0; l < c.n_layer; ++l) {
+                std::vector<float> qn, kn, convw, dt, Aw, sn;
+                if (!c.recurrent[l]) { qn = read_f32(T(bn(l, "attn_q_norm.weight"))); kn = read_f32(T(bn(l, "attn_k_norm.weight"))); }
+                else {
+                    convw = read_f32(T(bn(l, "ssm_conv1d.weight")));
+                    dt = read_f32(T(bn(l, "ssm_dt.bias")));
+                    Aw = read_f32(T(bn(l, "ssm_a")));
+                    sn = read_f32(T(bn(l, "ssm_norm.weight")));
+                }
+                // experts: whole tensors once, sliced per GPU
+                const GgufTensor& tg = T(bn(l, "ffn_gate_exps.weight"));
+                const GgufTensor& tu = T(bn(l, "ffn_up_exps.weight"));
+                const GgufTensor& td = T(bn(l, "ffn_down_exps.weight"));
+                if (tg.type != tu.type) throw std::runtime_error("gate / up expert types differ");
+                const std::vector<uint8_t> rg = read_all(tg), ru = read_all(tu), rd = read_all(td);
+                const GgufTensor& tsg = T(bn(l, "ffn_gate_shexp.weight"));
+                const GgufTensor& tsu = T(bn(l, "ffn_up_shexp.weight"));
+                const GgufTensor& tsd = T(bn(l, "ffn_down_shexp.weight"));
+                if (tsg.type != tsu.type) throw std::runtime_error("shared gate / up types differ");
+                const std::vector<uint8_t> rsg = read_all(tsg), rsu = read_all(tsu), rsd = read_all(tsd);
+                for (int g = 0; g < NG; ++g) {
+                    Shard& s = sh[g];
+                    QCK(cudaSetDevice(s.dev));
+                    Layer& L = s.L[l];
+                    L.ma = load_mixer(s, bn(l, "hc_attn"), true);
+                    L.mf = load_mixer(s, bn(l, "hc_ffn"), true);
+                    if (!c.recurrent[l]) {
+                        L.attn_idx = ia;
+                        L.q_norm = f32_dev(s, qn); L.k_norm = f32_dev(s, kn);
+                        L.in[0] = load_mat(s, T(bn(l, "attn_q.weight")), {{(int64_t) g * nqh_l * 2 * c.hd, (int64_t) nqh_l * 2 * c.hd}}, all_d);
+                        L.in[1] = load_mat(s, T(bn(l, "attn_k.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
+                        L.in[2] = load_mat(s, T(bn(l, "attn_v.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
+                        L.nin = 3;
+                        L.out = load_mat(s, T(bn(l, "attn_output.weight")), {{0, c.D}}, {{(int64_t) g * nqh_l * c.hd, (int64_t) nqh_l * c.hd}});
+                    } else {
+                        L.rec_idx = ir;
+                        const int rep = c.nvh / c.nkh;
+                        std::vector<Run> vh_runs;
+                        for (int t2 = 0; t2 < rep; ++t2) vh_runs.push_back({(int64_t) t2 * c.nkh + (int64_t) g * nkh_l, nkh_l});
+                        // attn_qkv_gate rows: [q nkh x dk | k nkh x dk | v nvh x dk | z nvh x dk]
+                        const int64_t KD = (int64_t) c.nkh * c.dk, VD = (int64_t) c.nvh * c.dk;
+                        std::vector<Run> qkv_rows = {{(int64_t) g * nkh_l * c.dk, (int64_t) nkh_l * c.dk},
+                                                     {KD + (int64_t) g * nkh_l * c.dk, (int64_t) nkh_l * c.dk}};
+                        std::vector<Run> z_rows, v_cols, conv_rows = qkv_rows, ba_rows;
+                        for (const Run& r : vh_runs) {
+                            qkv_rows.push_back({2 * KD + r.start * c.dk, r.len * c.dk});
+                            conv_rows.push_back({2 * KD + r.start * c.dk, r.len * c.dk});
+                            z_rows.push_back({2 * KD + VD + r.start * c.dk, r.len * c.dk});
+                            v_cols.push_back({r.start * c.dk, r.len * c.dk});
+                        }
+                        for (const Run& r : vh_runs) ba_rows.push_back(r);                         // beta
+                        for (const Run& r : vh_runs) ba_rows.push_back({c.nvh + r.start, r.len});  // alpha
+                        const GgufTensor& tq = T(bn(l, "attn_qkv_gate.weight"));
+                        const std::vector<uint8_t> rq = read_all(tq);
+                        L.in[0] = load_mat(s, tq, qkv_rows, all_d, &rq);
+                        L.in[1] = load_mat(s, tq, z_rows, all_d, &rq);
+                        L.in[2] = load_mat(s, T(bn(l, "ssm_beta_alpha.weight")), ba_rows, all_d);
+                        L.nin = 3;
+                        L.out = load_mat(s, T(bn(l, "ssm_out.weight")), {{0, c.D}}, v_cols);
+                        L.conv_w = f32_dev(s, select(convw, conv_rows, c.conv));
+                        L.dt = f32_dev(s, select(dt, vh_runs, 1));
+                        L.A = f32_dev(s, select(Aw, vh_runs, 1));
+                        L.ssm_norm = f32_dev(s, sn);
+                    }
+                    // MoE
+                    L.router = load_full(s, T(bn(l, "ffn_gate_inp.weight")));
+                    L.shgate = load_mat(s, T(bn(l, "ffn_gate_inp_shexp.weight")), {{0, 1}}, all_d);
+                    {
+                        const int fg = wfmt(tg.type), fd = wfmt(td.type);
+                        if (fg < 0 || fd < 0) throw std::runtime_error("unsupported expert type");
+                        const size_t erg = (size_t) c.F_exp * tg.row_bytes(), erd = (size_t) c.D * td.row_bytes();
+                        std::vector<uint8_t> gu, dn;
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            slice(rg.data() + e * erg, tg.row_bytes(), fg, {{(int64_t) g * F_l, F_l}}, all_d, gu);
+                            slice(ru.data() + e * erg, tu.row_bytes(), fg, {{(int64_t) g * F_l, F_l}}, all_d, gu);
+                            slice(rd.data() + e * erd, td.row_bytes(), fd, {{0, c.D}}, {{(int64_t) g * F_l, F_l}}, dn);
+                        }
+                        L.gu = upload(gu, s.bytes); L.gu_fmt = fg; L.gu_rb = q4k::wf_row_bytes(fg, c.D);
+                        L.dn = upload(dn, s.bytes); L.dn_fmt = fd; L.dn_rb = q4k::wf_row_bytes(fd, F_l);
+                        const int sfg = wfmt(tsg.type), sfd = wfmt(tsd.type);
+                        if (sfg < 0 || sfd < 0) throw std::runtime_error("unsupported shared expert type");
+                        std::vector<uint8_t> sgu, sdn;
+                        slice(rsg.data(), tsg.row_bytes(), sfg, {{(int64_t) g * Fs_l, Fs_l}}, all_d, sgu);
+                        slice(rsu.data(), tsu.row_bytes(), sfg, {{(int64_t) g * Fs_l, Fs_l}}, all_d, sgu);
+                        slice(rsd.data(), tsd.row_bytes(), sfd, {{0, c.D}}, {{(int64_t) g * Fs_l, Fs_l}}, sdn);
+                        L.sgu = upload(sgu, s.bytes); L.sgu_fmt = sfg;
+                        L.sdn = upload(sdn, s.bytes); L.sdn_fmt = sfd;
+                    }
+                    if (l == c.ple_layer) {
+                        s.ple_key = load_full(s, T(bn(l, "ple_key.weight")));
+                        s.ple_val = load_full(s, T(bn(l, "ple_value.weight")));
+                        s.ple_kn = f32_dev(s, read_f32(T(bn(l, "ple_norm_key.weight"))));
+                        s.ple_qn = f32_dev(s, read_f32(T(bn(l, "ple_norm_query.weight"))));
+                        s.ple_cn = f32_dev(s, read_f32(T(bn(l, "ple_norm_conv.weight"))));
+                        s.ple_cw = f32_dev(s, read_f32(T(bn(l, "ple_conv1d.weight"))));   // [C][KW]
+                    }
+                }
+                if (c.recurrent[l]) ++ir; else ++ia;
+                if (o.verbose) std::fprintf(stderr, "\r[q4] layer %d/%d (%.1f s)   ", l + 1, c.n_layer, now_s() - t0);
+            }
+            if (o.verbose) std::fprintf(stderr, "\n");
+            {
+                const GgufTensor& ow = T("output.weight");
+                const std::vector<uint8_t> raw = read_all(ow);
+                for (int g = 0; g < NG; ++g) {
+                    Shard& s = sh[g];
+                    QCK(cudaSetDevice(s.dev));
+                    s.head = load_mat(s, ow, {{(int64_t) g * V_l, V_l}}, all_d, &raw);
+                    s.mh = load_mixer(s, "output_hc", false);
+                }
+            }
+            alloc_state();
+            if (o.verbose) {
+                for (int g = 0; g < NG; ++g) {
+                    size_t fr, tot; QCK(cudaSetDevice(g)); QCK(cudaMemGetInfo(&fr, &tot));
+                    std::fprintf(stderr, "[q4] GPU%d: %.2f GiB allocated, %.2f GiB free\n", g, sh[g].bytes / 1073741824.0, fr / 1073741824.0);
+                }
+                std::fprintf(stderr, "[q4] loaded in %.1f s\n", now_s() - t0);
+            }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+        return true;
+    }
+
+    void alloc_state() {
+        const int NS = c.hc, D = c.D, HD = NS * D;
+        const int nslot = c.n_used + 1;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            const size_t ctx = (size_t) o.max_ctx;
+            s.kc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
+            s.vc = dalloc<uint8_t>((size_t) c.n_attn * nkv_l * ctx * c.hd, s.bytes);
+            s.ksc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
+            s.vsc = dalloc<__half>((size_t) c.n_attn * nkv_l * ctx * c.hd / 32, s.bytes);
+            s.conv_hist = dalloc<float>((size_t) c.n_rec * 3 * C_l, s.bytes);
+            s.ssm = dalloc<float>((size_t) c.n_rec * nvh_l * c.dk * c.dk, s.bytes);
+            s.R = dalloc<float>(HD, s.bytes); s.xn = dalloc<float>(HD, s.bytes); s.gate = dalloc<float>(HD, s.bytes);
+            s.li = dalloc<float>(c.hc_lr + NS, s.bytes);
+            s.mixed = dalloc<float>(D, s.bytes); s.part = dalloc<float>(D, s.bytes); s.out = dalloc<float>(D, s.bytes); s.x0 = dalloc<float>(D, s.bytes);
+            s.qg = dalloc<float>((size_t) nqh_l * 2 * c.hd, s.bytes); s.kk = dalloc<float>(nkv_l * c.hd, s.bytes);
+            s.vv = dalloc<float>(nkv_l * c.hd, s.bytes); s.q = dalloc<float>(nqh_l * c.hd, s.bytes);
+            s.att_out = dalloc<float>(nqh_l * c.hd, s.bytes);
+            s.pm = dalloc<float>(nqh_l * qk::ATT_NSPLIT, s.bytes); s.pl = dalloc<float>(nqh_l * qk::ATT_NSPLIT, s.bytes);
+            s.po = dalloc<float>((size_t) nqh_l * qk::ATT_NSPLIT * c.hd, s.bytes);
+            s.qkv = dalloc<float>(C_l, s.bytes); s.conv_out = dalloc<float>(C_l, s.bytes); s.z = dalloc<float>(Z_l, s.bytes);
+            s.ba = dalloc<float>(2 * nvh_l, s.bytes); s.gdn_out = dalloc<float>(Z_l, s.bytes);
+            s.rlog = dalloc<float>(c.n_expert, s.bytes); s.sgl = dalloc<float>(1, s.bytes); s.ew = dalloc<float>(c.n_used, s.bytes);
+            s.sg = dalloc<float>(1, s.bytes); s.sel = dalloc<int>(c.n_used, s.bytes);
+            s.egu = dalloc<float>((size_t) nslot * 2 * std::max(F_l, Fs_l), s.bytes);
+            s.eh = dalloc<float>((size_t) nslot * std::max(F_l, Fs_l), s.bytes);
+            s.ey = dalloc<float>((size_t) nslot * D, s.bytes);
+            s.logits = dalloc<float>(V_l, s.bytes);
+            s.am_val = dalloc<float>(1, s.bytes); s.am_idx = dalloc<int>(1, s.bytes);
+            s.recv = dalloc<float>(2 * D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
+            s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
+            if (c.ple_layer >= 0) {
+                s.ple_emb = dalloc<float>(D, s.bytes);
+                s.ple_k = dalloc<float>(HD, s.bytes); s.ple_v = dalloc<float>(D, s.bytes);
+                s.ple_g = dalloc<float>(HD, s.bytes); s.ple_n = dalloc<float>(HD, s.bytes);
+                s.ple_hist = dalloc<float>((size_t) (c.ple_kernel - 1) * c.ple_ngram * HD, s.bytes);
+            }
+        }
+        QCK(cudaMallocHost(&h_logits, (size_t) c.vocab * 4));
+        QCK(cudaMallocHost(&h_am, 16));
+        QCK(cudaMallocHost(&h_ple, (size_t) c.D * 4));
+        toks.assign(o.max_ctx, 0);
+    }
+
+    // ---------------------------------------------------------------- forward pieces
+    template <int F> void gv_launch(Shard& s, const q4k::GV& a, int bx) {
+        q4k::k_gv<F><<<dim3(bx, a.nslot, a.M), 256, (size_t) a.K * 4, s.st>>>(a);
+    }
+    void gv(Shard& s, const q4k::GV& a) {
+        const int bx = std::max(1, std::min((a.rows + 7) / 8, 448 / std::max(1, a.nslot)));
+        switch (a.fmt_) {
+            case q4k::WF_Q4K: gv_launch<q4k::WF_Q4K>(s, a, bx); break;
+            case q4k::WF_Q5K: gv_launch<q4k::WF_Q5K>(s, a, bx); break;
+            case q4k::WF_Q6K: gv_launch<q4k::WF_Q6K>(s, a, bx); break;
+            case q4k::WF_Q8_0: gv_launch<q4k::WF_Q8_0>(s, a, bx); break;
+            case q4k::WF_BF16: gv_launch<q4k::WF_BF16>(s, a, bx); break;
+            default: gv_launch<q4k::WF_F32>(s, a, bx); break;
+        }
+    }
+    // y = W x (one matrix)
+    void mv(Shard& s, const WMat& W, const float* x, float* y) {
+        q4k::GV a{};
+        a.W = nullptr; a.Wx = W.p; a.nsel = 0; a.nslot = 1;
+        a.rows = W.rows; a.rows_a = W.rows; a.K = W.K; a.x = x; a.y = y; a.M = 1; a.fmt_ = W.fmt;
+        gv(s, a);
+    }
+    void allreduce(int g, int n, float* out) {
+        Shard& s = sh[g];
+        Shard& p = sh[1 - g];
+        ArArgs a{s.part, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, n, out};
+        k_ar<<<1, 1024, 0, s.st>>>(a);
+    }
+    // hyper-connection pre-mix: s.xn (normed streams), s.li (lo | inject), s.mixed
+    void hc_pre(Shard& s, const Mixer& m) {
+        const int NS = c.hc, D = c.D;
+        q4k::k_hc_norm<<<1, 1024, 0, s.st>>>(s.R, m.norm, s.xn, D, NS, c.eps);
+        mv(s, m.down, s.xn, s.li);
+        const int per = c.hc_lr + (m.inject ? NS : 0);
+        q4k::k_hc_lo<<<(per + 255) / 256, 256, 0, s.st>>>(s.li, c.hc_lr, per, NS, 1, m.inject);
+        mv(s, m.up, s.li, s.gate);
+        q4k::k_hc_mix<<<(D + 255) / 256, 256, 0, s.st>>>(s.xn, s.gate, s.mixed, D, NS, 1);
+    }
+    void hc_post(Shard& s) {
+        const int NS = c.hc, D = c.D;
+        q4k::k_hc_combine<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.R, s.out, s.li, c.hc_lr, c.hc_lr + NS, D, NS, 1);
+    }
+    void mixer_layer(Shard& s, Layer& L, float theta_scale) {
+        if (!c.recurrent[(size_t) (&L - s.L.data())]) {
+            mv(s, L.in[0], s.mixed, s.qg); mv(s, L.in[1], s.mixed, s.kk); mv(s, L.in[2], s.mixed, s.vv);
+            if (&s == &sh[0]) { dbg_v("Qcur_full", s.qg, 512); dbg_v("Kcur", s.kk, 256); dbg_v("Vcur", s.vv, 256); }
+            const size_t lay = (size_t) L.attn_idx * nkv_l * o.max_ctx * c.hd;
+            qk::AttPrepArgs pa{s.qg, s.kk, s.vv, L.q_norm, L.k_norm, s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pos,
+                               nqh_l, nkv_l, c.hd, c.n_rot, theta_scale, c.eps, o.max_ctx};
+            pa.rdelta = s.rdelta;
+            qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
+            qk::AttArgs aa{s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx,
+                           1.f / sqrtf((float) c.hd)};
+            const int G = nqh_l / nkv_l;
+            if (G == 8) qk::k_att<8><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
+            else if (G == 4) qk::k_att<4><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
+            else if (G == 6) qk::k_att<6><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
+            else throw std::runtime_error("unsupported GQA group");
+            if (&s == &sh[0]) dbg_v("Qcur", s.q, 256);
+            qk::k_att_merge<<<nqh_l, 256, 0, s.st>>>(s.pm, s.pl, s.po, s.qg, s.att_out);
+            if (&s == &sh[0]) dbg_v("attn_gated", s.att_out, 256);
+            mv(s, L.out, s.att_out, s.part);
+        } else {
+            mv(s, L.in[0], s.mixed, s.qkv); mv(s, L.in[1], s.mixed, s.z); mv(s, L.in[2], s.mixed, s.ba);
+            float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
+            qk::k_gdn_conv<<<(C_l + 255) / 256, 256, 0, s.st>>>(s.qkv, hist, L.conv_w, s.conv_out, C_l);
+            qk::GdnArgs ga{s.conv_out, s.z, s.ba + nvh_l, s.ba, L.dt, L.A, L.ssm_norm, s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk,
+                           s.gdn_out, nkh_l, nvh_l, c.eps};
+            ga.sig_gate = 1;
+            qk::k_gdn_step<<<nvh_l, 512, 0, s.st>>>(ga);
+            mv(s, L.out, s.gdn_out, s.part);
+        }
+    }
+    void moe(Shard& s, Layer& L) {
+        const int D = c.D, k = c.n_used, nslot = k + 1;
+        mv(s, L.router, s.mixed, s.rlog);
+        mv(s, L.shgate, s.mixed, s.sgl);
+        q4k::k_route<<<1, 256, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, s.sgl, s.sg);
+        if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) {
+            // shared expert in its own launches
+            q4k::GV a{};
+            a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.sel = s.sel; a.nsel = k; a.nslot = k;
+            a.rows = 2 * F_l; a.rows_a = 2 * F_l; a.K = D; a.x = s.mixed; a.y = s.egu; a.M = 1; a.fmt_ = L.gu_fmt;
+            gv(s, a);
+            q4k::GV b{};
+            b.Wx = L.sgu; b.nsel = 0; b.nslot = 1; b.rows = 2 * Fs_l; b.rows_a = 2 * Fs_l; b.K = D; b.x = s.mixed;
+            b.y = s.egu + (size_t) k * 2 * F_l; b.M = 1; b.fmt_ = L.sgu_fmt;
+            gv(s, b);
+            throw std::runtime_error("mixed expert shapes not supported yet");
+        }
+        q4k::GV a{};
+        a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.Wx = L.sgu; a.sel = s.sel; a.nsel = k; a.nslot = nslot;
+        a.rows = 2 * F_l; a.rows_a = 2 * F_l; a.K = D; a.x = s.mixed; a.xs_slot = 0; a.y = s.egu; a.M = 1; a.fmt_ = L.gu_fmt;
+        gv(s, a);
+        q4k::k_moe_act<<<(nslot * F_l + 255) / 256, 256, 0, s.st>>>(s.egu, s.eh, F_l, k, nslot, s.ew, s.sg, 1);
+        q4k::GV d{};
+        d.W = L.dn; d.mstride = (size_t) D * L.dn_rb; d.Wx = L.sdn; d.sel = s.sel; d.nsel = k; d.nslot = nslot;
+        d.rows = D; d.rows_a = D; d.K = F_l; d.x = s.eh; d.xs_slot = F_l; d.y = s.ey; d.M = 1; d.fmt_ = L.dn_fmt;
+        gv(s, d);
+        q4k::k_slot_sum<<<(D + 255) / 256, 256, 0, s.st>>>(s.ey, s.part, D, nslot, 1);
+    }
+    void ple_block(Shard& s) {
+        const int NS = c.hc, D = c.D;
+        mv(s, s.ple_key, s.ple_emb, s.ple_k);
+        mv(s, s.ple_val, s.ple_emb, s.ple_v);
+        q4k::k_ple_gate<<<1, 1024, 0, s.st>>>(s.ple_k, s.ple_v, s.R, s.ple_kn, s.ple_qn, s.ple_cn, s.ple_g, s.ple_n, D, NS, c.eps);
+        q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.ple_n, s.ple_g, s.ple_hist, s.ple_cw, s.R, NS * D, c.ple_kernel, c.ple_ngram, 1);
+    }
+    void enqueue_token() {
+        const int NS = c.hc, D = c.D;
+        const float theta_scale = powf(c.rope_base, -2.0f / (float) c.n_rot);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            qk::k_step_begin<<<1, 32, 0, s.st>>>(s.step_base);
+            q4k::k_embed_q4k<<<1, 256, 0, s.st>>>(s.embed, s.tok, D, s.x0, nullptr, 1);
+            q4k::k_hc_init<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.x0, s.R, D, NS, 1);
+        }
+        dbg("model.input_embed", sh[0].x0, D);
+        if (c.ple_layer >= 0) dbg("ple_embd", sh[0].ple_emb, D);
+        ar_idx = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                if (l == c.ple_layer) { ple_block(s); if (g == 0) dbg("ple_out", s.R, NS * D); }
+                hc_pre(s, s.L[l].ma);
+                if (g == 0) dbg("hc_mixed_a-" + std::to_string(l), s.mixed, D);
+                mixer_layer(s, s.L[l], theta_scale);
+            }
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); allreduce(g, D, sh[g].out); hc_post(sh[g]); }
+            dbg("mixer_out-" + std::to_string(l), sh[0].out, D);
+            dbg("hc_combine_a-" + std::to_string(l), sh[0].R, NS * D);
+            ++ar_idx;
+            for (int g = 0; g < NG; ++g) {
+                Shard& s = sh[g];
+                QCK(cudaSetDevice(s.dev));
+                hc_pre(s, s.L[l].mf);
+                if (g == 0) dbg("hc_mixed_f-" + std::to_string(l), s.mixed, D);
+                moe(s, s.L[l]);
+                if (g == 0 && l < 2) { dbg_i("topk-" + std::to_string(l), s.sel, c.n_used); dbg("moe_w-" + std::to_string(l), s.ew, c.n_used); dbg("router-" + std::to_string(l), s.rlog, c.n_expert); }
+            }
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); allreduce(g, D, sh[g].out); hc_post(sh[g]); }
+            dbg("ffn_out-" + std::to_string(l), sh[0].out, D);
+            dbg("l_last-" + std::to_string(l), sh[0].R, NS * D);
+            ++ar_idx;
+        }
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            hc_pre(s, s.mh);
+            if (g == 0) dbg("result_norm", s.mixed, D);
+            mv(s, s.head, s.mixed, s.logits);
+            qk::k_argmax<<<1, 1024, 0, s.st>>>(s.logits, V_l, g * V_l, s.am_val, s.am_idx);
+        }
+    }
+
+    // ---------------------------------------------------------------- n-gram rows (host)
+    void ple_rows(int32_t tok, int pos, int32_t* rows) const {
+        const int n_gram = c.ple_ngram;
+        int64_t ctx[8];
+        ctx[0] = tok < 0 ? c.ple_img : tok;
+        bool cut = false;
+        for (int s = 1; s < n_gram; ++s) {
+            const int p = pos - s;
+            int64_t t = -1;
+            if (!cut && p >= 0) { t = toks[p]; if (t < 0) t = c.ple_img; }
+            cut = cut || t < 0 || t == c.ple_eos;
+            ctx[s] = cut ? c.ple_eos : t;
+        }
+        for (int n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * c.ple_mult[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * c.ple_mult[j];
+            for (int gq = 0; gq < c.ple_per; ++gq) {
+                const int h = (n - 2) * c.ple_per + gq;
+                rows[h] = (int32_t) (mixed % c.ple_vocab[h] + c.ple_off[h]);
+            }
+        }
+    }
+    void ple_gather(int32_t tok, int pos, float* out) {
+        int32_t rows[64];
+        ple_rows(tok, pos, rows);
+        const int W = c.ple_dim;
+        for (int h = 0; h < c.ple_heads; ++h) {
+            const uint8_t* r = ple_tab + (size_t) rows[h] * ple_rb;
+            float* o = out + (size_t) h * W;
+            if (ple_type == GT_Q5_0) {
+                for (int b = 0; b < W / 32; ++b) {
+                    const uint8_t* B = r + b * 22;
+                    uint16_t dh; std::memcpy(&dh, B, 2);
+                    uint32_t qh; std::memcpy(&qh, B + 2, 4);
+                    const float d = h2f(dh);
+                    for (int j = 0; j < 16; ++j) {
+                        const int lo = (B[6 + j] & 15) | (((qh >> j) & 1) << 4);
+                        const int hi = (B[6 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4);
+                        o[b * 32 + j] = d * (float) (lo - 16);
+                        o[b * 32 + j + 16] = d * (float) (hi - 16);
+                    }
+                }
+            } else if (ple_type == GT_Q8_0) {
+                for (int b = 0; b < W / 32; ++b) {
+                    const uint8_t* B = r + b * 34;
+                    uint16_t dh; std::memcpy(&dh, B, 2);
+                    const float d = h2f(dh);
+                    for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) B[2 + j];
+                }
+            } else {
+                for (int j = 0; j < W; ++j) { uint16_t hv; std::memcpy(&hv, r + 2 * j, 2); o[j] = h2f(hv); }
+            }
+        }
+    }
+
+    void run_token(int32_t token, int pos) {
+        toks[pos] = token;
+        if (c.ple_layer >= 0) ple_gather(token, pos, h_ple);
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(s.tok, &token, 4, cudaMemcpyHostToDevice, s.st));
+            QCK(cudaMemcpyAsync(s.pos, &pos, 4, cudaMemcpyHostToDevice, s.st));
+            if (c.ple_layer >= 0) QCK(cudaMemcpyAsync(s.ple_emb, h_ple, (size_t) c.D * 4, cudaMemcpyHostToDevice, s.st));
+        }
+        if (o.graphs) {
+            if (!graph_ready) {
+                for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamBeginCapture(sh[g].st, cudaStreamCaptureModeRelaxed)); }
+                graph_capturing = true;
+                enqueue_token();
+                graph_capturing = false;
+                for (int g = 0; g < NG; ++g) {
+                    QCK(cudaSetDevice(sh[g].dev));
+                    cudaGraph_t gr;
+                    QCK(cudaStreamEndCapture(sh[g].st, &gr));
+                    QCK(cudaGraphInstantiate(&gexec[g], gr, 0));
+                    QCK(cudaGraphDestroy(gr));
+                }
+                graph_ready = true;
+            }
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaGraphLaunch(gexec[g], sh[g].st)); }
+        } else {
+            enqueue_token();
+        }
+    }
+    void fetch(float* logits) {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemcpyAsync(h_am + 2 * g, s.am_val, 4, cudaMemcpyDeviceToHost, s.st));
+            QCK(cudaMemcpyAsync(h_am + 2 * g + 1, s.am_idx, 4, cudaMemcpyDeviceToHost, s.st));
+            if (logits) QCK(cudaMemcpyAsync(h_logits + (size_t) g * V_l, s.logits, (size_t) V_l * 4, cudaMemcpyDeviceToHost, s.st));
+        }
+        for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamSynchronize(sh[g].st)); }
+        float v0, v1; int i0, i1;
+        std::memcpy(&v0, h_am, 4); std::memcpy(&i0, h_am + 1, 4); std::memcpy(&v1, h_am + 2, 4); std::memcpy(&i1, h_am + 3, 4);
+        last_am = v1 > v0 ? i1 : i0;
+        if (logits) std::memcpy(logits, h_logits, (size_t) c.vocab * 4);
+    }
+    void dump_print() {
+        for (const auto& e : dsum) std::fprintf(stderr, "[dump] %-24s sum = %.6f\n", e.first.c_str(), e.second);
+    }
+    void reset() {
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaMemsetAsync(s.conv_hist, 0, (size_t) c.n_rec * 3 * C_l * 4, s.st));
+            QCK(cudaMemsetAsync(s.ssm, 0, (size_t) c.n_rec * nvh_l * c.dk * c.dk * 4, s.st));
+            if (s.ple_hist) QCK(cudaMemsetAsync(s.ple_hist, 0, (size_t) (c.ple_kernel - 1) * c.ple_ngram * c.hc * c.D * 4, s.st));
+            QCK(cudaStreamSynchronize(s.st));
+        }
+    }
+};
+
+Q4Engine::Q4Engine() : p_(new Impl) {}
+Q4Engine::~Q4Engine() = default;
+bool Q4Engine::load(const std::string& path, const Q4Opts& opts, std::string& err) { return p_->load(path, opts, err); }
+const Q4Config& Q4Engine::config() const { return p_->c; }
+bool Q4Engine::decode(int32_t token, int pos, float* logits, std::string& err) {
+    if (pos < 0 || pos >= p_->o.max_ctx) { err = "position out of range"; return false; }
+    try { p_->run_token(token, pos); p_->fetch(logits); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+int32_t Q4Engine::last_argmax() { return p_->last_am; }
+void Q4Engine::reset() { p_->reset(); }
+void Q4Engine::dump_print() { p_->dump_print(); }
+void Q4Engine::ple_rows(int32_t tok, int pos, int32_t* rows) const { p_->ple_rows(tok, pos, rows); }
+
+}  // namespace duet

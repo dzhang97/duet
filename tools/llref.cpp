@@ -18,11 +18,11 @@ int main(int argc, char** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
-    mp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    mp.split_mode = std::getenv("LLREF_LAYER") ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_TENSOR;
     llama_model* model = llama_model_load_from_file(argv[1], mp);
     if (!model) { std::fprintf(stderr, "load failed\n"); return 1; }
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = n_ctx; cp.n_batch = n; cp.n_ubatch = std::min(n, 2048);
+    cp.n_ctx = n_ctx; cp.n_batch = n; cp.n_ubatch = std::min(n, std::getenv("LLREF_UBATCH") ? std::atoi(std::getenv("LLREF_UBATCH")) : 2048);
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.type_k = GGML_TYPE_F16; cp.type_v = GGML_TYPE_F16;
     llama_context* ctx = llama_init_from_model(model, cp);
