@@ -23,6 +23,7 @@ struct Q4Config {
     int conv = 4, dk = 128, nkh = 0, nvh = 0, d_inner = 0;
     int n_expert = 0, n_used = 0, F_exp = 0, F_sh = 0;
     int hc = 0, hc_lr = 0;
+    int idx_nh = 0, idx_dim = 0, idx_topk = 0, idx_kp = 0;   // sparse attention indexer (0 heads: dense attention)
     int vocab = 0, nextn = 0;
     float eps = 1e-6f, rope_base = 1e7f;
     int rope_sec[3] = {0, 0, 0};

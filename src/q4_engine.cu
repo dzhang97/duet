@@ -108,6 +108,7 @@ struct Q4Engine::Impl {
         WMat out;
         float *q_norm = nullptr, *k_norm = nullptr;
         int attn_idx = -1;
+        WMat iq, ik; float *iqn = nullptr, *ikn = nullptr;   // indexer
         float *conv_w = nullptr, *dt = nullptr, *A = nullptr, *ssm_norm = nullptr;
         int rec_idx = -1;
         // MoE
@@ -142,6 +143,8 @@ struct Q4Engine::Impl {
         float *egu = nullptr, *eh = nullptr, *ey = nullptr;
         float* logits = nullptr; float* am_val = nullptr; int* am_idx = nullptr;
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
+        float *iqv = nullptr, *ikv = nullptr, *iqn = nullptr, *ring = nullptr, *score = nullptr; __half* pooled = nullptr;
+        int *keys = nullptr, *nkeys = nullptr;
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, Fs_l = 0, V_l = 0, C_l = 0, Z_l = 0;
@@ -175,6 +178,7 @@ struct Q4Engine::Impl {
         std::fprintf(stderr, "[dump] %s: %s\n", name.c_str(), v.c_str());
     }
     bool graph_capturing = false;
+    bool dense_only = std::getenv("Q4_DENSE") != nullptr;   // test: attend to every key (no indexer)
     void dbg_v(const std::string& name, const float* d, int n, int off = 0) {   // first values (and the last 3)
         if (!dump || graph_capturing) return;
         std::vector<float> h(n);
@@ -286,6 +290,12 @@ struct Q4Engine::Impl {
         c.F_sh = (int) gg.get_int(A + "expert_shared_feed_forward_length", 0);
         c.hc = (int) gg.get_int(A + "hyper_connection.count", 0);
         c.hc_lr = (int) gg.get_int(A + "hyper_connection.low_rank", 0);
+        c.idx_nh = (int) gg.get_int(A + "attention.indexer.head_count", 0);
+        c.idx_dim = (int) gg.get_int(A + "attention.indexer.key_length", 0);
+        c.idx_topk = (int) gg.get_int(A + "attention.indexer.top_k", 0);
+        if (const GgufValue* cr = gg.get(A + "attention.compress_ratios"); cr && cr->is_array)
+            for (int64_t r : cr->ai) if (r > 0) c.idx_kp = (int) r;
+        if (c.idx_nh > 0 && (c.idx_nh > 4 || c.idx_dim != 128 || c.idx_kp != 4 || c.idx_topk % 4)) { err = "unsupported indexer shape"; return false; }
         const GgufTensor& emb = T("token_embd.weight");
         c.vocab = (int) emb.ne[1];
         c.recurrent.assign(c.n_layer, 0);
@@ -398,6 +408,12 @@ struct Q4Engine::Impl {
                         L.in[2] = load_mat(s, T(bn(l, "attn_v.weight")), {{(int64_t) g * nkv_l * c.hd, (int64_t) nkv_l * c.hd}}, all_d);
                         L.nin = 3;
                         L.out = load_mat(s, T(bn(l, "attn_output.weight")), {{0, c.D}}, {{(int64_t) g * nqh_l * c.hd, (int64_t) nqh_l * c.hd}});
+                        if (c.idx_nh > 0) {
+                            L.iq = load_full(s, T(bn(l, "indexer.q_proj.weight")));
+                            L.ik = load_full(s, T(bn(l, "indexer.k_proj.weight")));
+                            L.iqn = f32_dev(s, read_f32(T(bn(l, "indexer.q_norm.weight"))));
+                            L.ikn = f32_dev(s, read_f32(T(bn(l, "indexer.k_norm.weight"))));
+                        }
                     } else {
                         L.rec_idx = ir;
                         const int rep = c.nvh / c.nkh;
@@ -519,6 +535,13 @@ struct Q4Engine::Impl {
             s.am_val = dalloc<float>(1, s.bytes); s.am_idx = dalloc<int>(1, s.bytes);
             s.recv = dalloc<float>(2 * D, s.bytes); s.flag = dalloc<unsigned>(2, s.bytes); s.step_base = dalloc<unsigned>(1, s.bytes);
             s.tok = dalloc<int32_t>(1, s.bytes); s.pos = dalloc<int>(1, s.bytes); s.rdelta = dalloc<int>(1, s.bytes);
+            if (c.idx_nh > 0) {
+                s.iqv = dalloc<float>(c.idx_nh * 128, s.bytes); s.ikv = dalloc<float>(128, s.bytes); s.iqn = dalloc<float>(c.idx_nh * 128, s.bytes);
+                s.ring = dalloc<float>((size_t) c.n_attn * 4 * 128, s.bytes);
+                s.pooled = dalloc<__half>((size_t) c.n_attn * (ctx / 4) * 128, s.bytes);
+                s.score = dalloc<float>(ctx / 4 + 1, s.bytes);
+                s.keys = dalloc<int>((size_t) std::max<size_t>(c.idx_topk + 4, ctx), s.bytes); s.nkeys = dalloc<int>(1, s.bytes);
+            }
             if (c.ple_layer >= 0) {
                 s.ple_emb = dalloc<float>(D, s.bytes);
                 s.ple_k = dalloc<float>(HD, s.bytes); s.ple_v = dalloc<float>(D, s.bytes);
@@ -585,6 +608,17 @@ struct Q4Engine::Impl {
             qk::k_att_prep<<<nqh_l + nkv_l, 256, 0, s.st>>>(pa);
             qk::AttArgs aa{s.q, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.pm, s.pl, s.po, s.pos, nqh_l, nkv_l, o.max_ctx,
                            1.f / sqrtf((float) c.hd)};
+            if (c.idx_nh > 0 && !dense_only) {
+                // indexer (replicated on both GPUs): which keys this token attends to
+                mv(s, L.iq, s.mixed, s.iqv); mv(s, L.ik, s.mixed, s.ikv);
+                q4k::IdxPrepArgs ia{s.iqv, s.ikv, L.iqn, L.ikn, s.iqn, s.ring + (size_t) L.attn_idx * 4 * 128,
+                                    s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.rdelta, c.idx_nh, c.n_rot, theta_scale, c.eps};
+                q4k::k_idx_prep<<<1, 512, 0, s.st>>>(ia);
+                const int topp = c.idx_topk / c.idx_kp;
+                q4k::k_idx_score<<<112, 256, 0, s.st>>>(s.iqn, s.pooled + (size_t) L.attn_idx * (o.max_ctx / 4) * 128, s.pos, s.score, c.idx_nh, topp);
+                q4k::k_idx_select<<<1, 1024, 0, s.st>>>(s.score, s.pos, topp, s.keys, s.nkeys);
+                aa.keys = s.keys; aa.nkeys = s.nkeys;
+            }
             const int G = nqh_l / nkv_l;
             if (G == 8) qk::k_att<8><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);
             else if (G == 4) qk::k_att<4><<<dim3(nkv_l, qk::ATT_NSPLIT), 128, 0, s.st>>>(aa);

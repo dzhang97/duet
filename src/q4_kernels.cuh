@@ -408,6 +408,153 @@ __global__ void k_ple_conv(const float* __restrict__ N, const float* __restrict_
     for (int j = 0; j < H; ++j) hist[(size_t) j * C + c] = h[j];
 }
 
+// ---------------------------------------------------------------- sparse attention indexer (QSA), decode
+// Blocks ("pools") of KP = 4 consecutive positions. A pool's key: mean of its members' raw indexer keys, rmsnorm * k_norm,
+// rotated (NeoX, first n_rot dims) to the rope position of its first member. A token at p sees the complete pools ending
+// at or before p (nvis = (p + 1) / KP); score_b = sum_h relu(q_h . k_b) / sqrt(dim); it attends to the keys of the
+// TOPP best pools plus its incomplete block (positions KP nvis .. p). With nvis <= TOPP that is every key (dense).
+// prep (one block of 512 threads): q heads normed + rotated -> qn [NH][128]; raw key -> ring[p % KP]; on the last member
+// of a pool the pooled key -> pooled[p / KP] (fp16).
+struct IdxPrepArgs { const float* iq; const float* ik; const float* qnw; const float* knw; float* qn; float* ring; __half* pooled;
+                     const int* pos; const int* rdelta; int nh; int n_rot; float theta_scale; float eps; };
+__device__ __forceinline__ float rope_dim(const float* v, int t, int n_rot, float theta_scale, int pr) {
+    // NeoX rotation of dim t (< 128) of a 128-dim vector v (smem), position pr
+    const int half = n_rot / 2;
+    if (t >= n_rot) return v[t];
+    const int i = t < half ? t : t - half;
+    const float theta = (float) pr * powf(theta_scale, (float) i);
+    const float c = cosf(theta), sn = sinf(theta);
+    return t < half ? v[i] * c - v[i + half] * sn : v[i] * sn + v[i + half] * c;
+}
+__global__ void __launch_bounds__(512) k_idx_prep(IdxPrepArgs a) {
+    __shared__ float qb[4][128], kb[128], red[4][4];
+    const int t = threadIdx.x, h = t >> 7, d = t & 127, w = (t & 127) >> 5, lane = t & 31;
+    const int p = *a.pos, pr = p + (a.rdelta ? *a.rdelta : 0);
+    // q: per head rmsnorm over 128 (4 warps per head)
+    float v = h < a.nh ? a.iq[h * 128 + d] : 0.f;
+    float ss = warp_sum(v * v);
+    if (lane == 0) red[h][w] = ss;
+    __syncthreads();
+    ss = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
+    if (h < a.nh) qb[h][d] = (v * (1.f / sqrtf(ss / 128.f + a.eps))) * a.qnw[d];
+    // raw key into the ring
+    if (t < 128) a.ring[(p & 3) * 128 + t] = a.ik[t];
+    __syncthreads();
+    if (h < a.nh) a.qn[h * 128 + d] = rope_dim(qb[h], d, a.n_rot, a.theta_scale, pr);
+    if ((p & 3) != 3) return;
+    // pool complete: mean, rmsnorm * k_norm, rotate to the first member's position
+    float m = 0.f;
+    if (t < 128) m = 0.25f * ((a.ring[t] + a.ring[128 + t]) + (a.ring[256 + t] + a.ring[384 + t]));
+    float s2 = t < 128 ? warp_sum(m * m) : 0.f;
+    __syncthreads();
+    if (t < 128 && lane == 0) red[0][w] = s2;
+    __syncthreads();
+    if (t < 128) {
+        s2 = (red[0][0] + red[0][1]) + (red[0][2] + red[0][3]);
+        kb[t] = (m * (1.f / sqrtf(s2 / 128.f + a.eps))) * a.knw[t];
+    }
+    __syncthreads();
+    if (t < 128) a.pooled[(size_t) (p >> 2) * 128 + t] = __float2half(rope_dim(kb, t, a.n_rot, a.theta_scale, pr - 3));
+}
+// scores of the visible pools (only when nvis > topp): one warp per pool, qn in shared memory
+__global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ qn, const __half* __restrict__ pooled, const int* __restrict__ pos,
+                                                  float* __restrict__ score, int nh, int topp) {
+    __shared__ float q[4 * 128];
+    const int nvis = (*pos + 1) >> 2;
+    if (nvis <= topp) return;
+    for (int i = threadIdx.x; i < nh * 128; i += blockDim.x) q[i] = qn[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const float sc = 1.f / sqrtf(128.f);
+    for (int b = blockIdx.x * nw + warp; b < nvis; b += gridDim.x * nw) {
+        const uint2 kr = *(const uint2*) (pooled + (size_t) b * 128 + lane * 4);
+        const __half2 k01 = *(const __half2*) &kr.x, k23 = *(const __half2*) &kr.y;
+        const float k0 = __low2float(k01), k1 = __high2float(k01), k2 = __low2float(k23), k3 = __high2float(k23);
+        float tot = 0.f;
+        for (int h = 0; h < nh; ++h) {
+            const float* qq = q + h * 128 + lane * 4;
+            float dd = qq[0] * k0;
+            dd = fmaf(qq[1], k1, dd); dd = fmaf(qq[2], k2, dd); dd = fmaf(qq[3], k3, dd);
+            dd = warp_sum(dd);
+            tot += fmaxf(dd, 0.f);
+        }
+        if (lane == 0) score[b] = tot * sc;
+    }
+}
+// key list (one block of 1024): dense (all positions <= p) when nvis <= topp, else the topp best pools (ties: lower
+// index first) and the incomplete block. keys [<= topp * 4 + 3], *nkeys.
+__global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ score, const int* __restrict__ pos, int topp,
+                                                    int* __restrict__ keys, int* __restrict__ nkeys) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_prefix, s_need;
+    __shared__ int warp_cnt[32], s_base, s_eq_base;
+    const int t = threadIdx.x;
+    const int p = *pos, nvis = (p + 1) >> 2;
+    if (nvis <= topp) {
+        for (int i = t; i <= p; i += blockDim.x) keys[i] = i;
+        if (t == 0) *nkeys = p + 1;
+        return;
+    }
+    // radix select of the topp-th largest score (scores >= 0: their bits order like unsigned ints)
+    unsigned prefix = 0, need = (unsigned) topp;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        const unsigned hmask = shift == 24 ? 0u : (0xFFFFFFFFu << (shift + 8));
+        for (int b = t; b < nvis; b += blockDim.x) {
+            const unsigned u = __float_as_uint(score[b]);
+            if ((u & hmask) == (prefix & hmask)) atomicAdd(&hist[(u >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned acc = 0; int dig = 255;
+            for (; dig > 0; --dig) { if (acc + hist[dig] >= need) break; acc += hist[dig]; }
+            s_prefix = prefix | ((unsigned) dig << shift);
+            s_need = need - acc;
+        }
+        __syncthreads();
+        prefix = s_prefix; need = s_need;
+        __syncthreads();
+    }
+    // prefix = threshold bits; take all > thr, and the first `need` == thr in index order
+    const unsigned thr = prefix;
+    if (t == 0) { s_base = 0; s_eq_base = 0; }
+    __syncthreads();
+    const int lane = t & 31, w = t >> 5;
+    for (int b0 = 0; b0 < nvis; b0 += blockDim.x) {
+        const int b = b0 + t;
+        const unsigned u = b < nvis ? __float_as_uint(score[b]) : 0u;
+        const bool gt = b < nvis && u > thr, eq = b < nvis && u == thr;
+        // ranks among equals (block prefix of eq)
+        const unsigned eqm = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) warp_cnt[w] = __popc(eqm);
+        __syncthreads();
+        int eq_before = s_eq_base;
+        for (int i = 0; i < w; ++i) eq_before += warp_cnt[i];
+        eq_before += __popc(eqm & ((1u << lane) - 1));
+        const bool take = gt || (eq && eq_before < (int) need);
+        __syncthreads();
+        if (t == 0) { int tot = 0; for (int i = 0; i < (int) (blockDim.x >> 5); ++i) tot += warp_cnt[i]; s_eq_base += tot; }
+        // compaction of take
+        const unsigned tm = __ballot_sync(0xffffffffu, take);
+        __syncthreads();
+        if (lane == 0) warp_cnt[w] = __popc(tm);
+        __syncthreads();
+        int before = s_base;
+        for (int i = 0; i < w; ++i) before += warp_cnt[i];
+        before += __popc(tm & ((1u << lane) - 1));
+        if (take) { keys[4 * before] = 4 * b; keys[4 * before + 1] = 4 * b + 1; keys[4 * before + 2] = 4 * b + 2; keys[4 * before + 3] = 4 * b + 3; }
+        __syncthreads();
+        if (t == 0) { int tot = 0; for (int i = 0; i < (int) (blockDim.x >> 5); ++i) tot += warp_cnt[i]; s_base += tot; }
+        __syncthreads();
+    }
+    // the incomplete block
+    const int nsel = s_base;
+    const int tail0 = 4 * nvis;
+    for (int i = t; tail0 + i <= p; i += blockDim.x) keys[4 * nsel + i] = tail0 + i;
+    if (t == 0) *nkeys = 4 * nsel + (p + 1 - tail0);
+}
+
 // ---------------------------------------------------------------- embedding (raw Q4_K row) -> x [D]
 __global__ void __launch_bounds__(256) k_embed_q4k(const uint8_t* __restrict__ emb, const int32_t* __restrict__ tok, int D, float* __restrict__ x,
                                                   const float* __restrict__ img, int M) {

@@ -601,7 +601,8 @@ __global__ void __launch_bounds__(256) k_att_prep(AttPrepArgs a) {
 constexpr int ATT_NSPLIT = 32;
 // blockIdx.z = token m of a verify (M tokens at *pos ...): query rows q + m * nqh * 256, keys [0, *pos + m], partials at
 // (m * nqh + head) * ATT_NSPLIT + split. Decode: gridDim.z = 1.
-struct AttArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale; };
+struct AttArgs { const float* q; const uint8_t* kc; const uint8_t* vc; const __half* ksc; const __half* vsc; float* pm; float* pl; float* po; const int* pos; int nqh; int nkv; int ctx; float scale;
+                 const int* keys; const int* nkeys; };   // keys (optional, decode): attend to keys[0 .. *nkeys) only (sparse attention)
 template <int G>
 __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     __shared__ __align__(16) float qs[G][256];
@@ -611,7 +612,7 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     const int mz = blockIdx.z;
     a.q += (size_t) mz * a.nqh * 256; a.pm += (size_t) mz * a.nqh * ATT_NSPLIT; a.pl += (size_t) mz * a.nqh * ATT_NSPLIT;
     a.po += (size_t) mz * a.nqh * ATT_NSPLIT * 256;
-    const int n = *a.pos + 1 + mz;
+    const int n = a.keys ? *a.nkeys : *a.pos + 1 + mz;
     const int per = (n + ATT_NSPLIT - 1) / ATT_NSPLIT;
     const int k0 = sp * per, k1 = min(n, k0 + per);
     for (int i = t; i < G * 256; i += 128) qs[i / 256][i % 256] = a.q[(size_t) (kh * G + i / 256) * 256 + i % 256];
@@ -625,7 +626,8 @@ __global__ void __launch_bounds__(128) k_att(AttArgs a) {
     const uint8_t* V = a.vc + (size_t) kh * a.ctx * 256;
     const __half* KS = a.ksc + (size_t) kh * a.ctx * 8;
     const __half* VS = a.vsc + (size_t) kh * a.ctx * 8;
-    for (int key = k0 + w; key < k1; key += 4) {
+    for (int ki = k0 + w; ki < k1; ki += 4) {
+        const int key = a.keys ? a.keys[ki] : ki;
         const uint2 kr = *(const uint2*) (K + (size_t) key * 256 + lane * 8);
         const uint2 vr = *(const uint2*) (V + (size_t) key * 256 + lane * 8);
         const float ks = __half2float(KS[(size_t) key * 8 + (lane >> 2)]), vs = __half2float(VS[(size_t) key * 8 + (lane >> 2)]);
