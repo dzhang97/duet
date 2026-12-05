@@ -176,8 +176,10 @@ Verify and prefill, second pass (2026-12-05):
   mix in its epilogue (no gate rows written and read back). Bitwise the same outputs everywhere.
 * KLD: 4878-token chat 0.270 (top-1 87.0 %; the same test spans 0.266-0.307 across chunk sizes and split-K orders),
   15.6k-token prompt 0.0182 (top-1 94.8 %) against 0.0195 (93.5 %) for the earlier path.
-* Chunk size: `--batch 3072` (pipeline halves of 1536) gives 37k reads of 1590-1592 t/s through the server (+3.4 %)
-  for 0.46 GiB per GPU: at 256k context with MTP and vision 0.64 GiB stays free instead of 1.09. The daemon keeps 2048.
+* Chunk size: `--batch 3072` gives 37k reads of 1590-1596 t/s through the server, but at 256k context with MTP and
+  vision a 1024-token picture no longer fits (the encoder needs 325 MiB at request time). The daemon uses `--batch
+  2560`: 37k / 45k reads 1581 / 1580 t/s (2048: 1537), one 1003-token picture and six pictures (4710 tokens) plus a
+  follow-up turn work; peak use 16047 of 16280 MiB per GPU (~230 MiB headroom; 2048 leaves ~0.45 GiB more).
 
 The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is the
 same engine with a dense FFN.
@@ -229,7 +231,7 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 
 Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
 self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile), 2026-12-05 after the second pass, also at 125 W:
-reading a ~36k prompt 1594 t/s there vs 1537 here through the server (1590 with `--batch 3072`; 1403 in the morning),
+reading a ~36k prompt 1594 t/s there vs 1581 here through the server (daemon `--batch 2560`; 1537 at 2048, 1403 in the morning),
 edits 230 / 241 vs 251-270 t/s (verify of up to 16 tokens), fresh writing 121 vs 111-114 t/s (MTP 4 drafts + prompt
 lookup there; here a 2-token verify costs 14.5 ms against 9.2 for a decode step, so MTP pays ~+8 % on prose: the
 verify path still runs unfused multi-row kernels where decode has fused ones).

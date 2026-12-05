@@ -16,7 +16,7 @@
     { "name": "qwen3.8-27b", "aliases": ["qwen"],
       "args": ["--model", "../llama.cpp-p100/models/Qwen3.8-27B-Q6_K.gguf", "--ctx", "131072", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024", "--vision", "../models/Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf"] },
     { "name": "qwen4-35b-a3b", "aliases": ["qwen4"],
-      "args": ["--model", "../models/Qwen4-35B-A3B/Qwen4-35B-A3B-Q4_K_M.gguf", "--ctx", "262144", "--batch", "2048", "--checkpoints", "4", "--park-mb", "2048", "--park-min", "1024", "--vision", "../models/Qwen4-35B-A3B/mmproj-Qwen4-35B-A3B-BF16.gguf"] },
+      "args": ["--model", "../models/Qwen4-35B-A3B/Qwen4-35B-A3B-Q4_K_M.gguf", "--ctx", "262144", "--batch", "2560", "--checkpoints", "4", "--park-mb", "2048", "--park-min", "1024", "--vision", "../models/Qwen4-35B-A3B/mmproj-Qwen4-35B-A3B-BF16.gguf"] },
     { "name": "qwen3.8-27b-abliterated", "aliases": ["qwen-abliterated"],
       "args": ["--model", "../models/Qwen3.8-27B/Huihui-Qwen3.8-27B-abliterated-Q6_K.gguf", "--ctx", "131072", "--batch", "1024", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024", "--vision", "../models/Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf"] },
     { "name": "minimax-h3-image", "aliases": ["h3-image"], "kind": "image", "cwd": "../models/media/minimax-h3-image", "exec": "../sd.cpp/build/bin/sd-server", "health": "/v1/models",
