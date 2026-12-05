@@ -1822,6 +1822,10 @@ struct Q4Engine::Impl {
     bool gemm_v1 = std::getenv("Q4_GEMM2") == nullptr;
     // prefill GEMMs: fp16 k-paired tiles (k_hgemm_kp, FL = 32); Q4_F32GEMM=1 restores the fp32 k_gemm
     const bool f32gemm = std::getenv("Q4_F32GEMM") != nullptr;
+    // prefill sparse attention: k_att_pf with this many key splits per token (0: the decode kernel per token)
+    // prefill GDN scan split by value column (k_gdn_scan_w); Q4_SCAN2=1: one block per head (qk::k_gdn_scan2)
+    const bool scan_w = std::getenv("Q4_SCAN2") == nullptr;
+    const int att_pf = std::getenv("Q4_ATTPF") ? std::atoi(std::getenv("Q4_ATTPF")) : 8;
     template <int F> void gemm_fmt(Shard& s, const q4k::GA& a, int grid_y, bool grouped) {
         const int z = a.ksplit > 1 ? a.ksplit : 1;
         if (!f32gemm) {
@@ -1973,6 +1977,14 @@ struct Q4Engine::Impl {
                     q4k::k_idx_score<<<dim3(112, mg), 256, 0, s.st>>>(s.IQN + (size_t) g0 * c.idx_nh * 128, s.pooled + pl_off, nullptr, s.SCM, c.idx_nh, topp,
                                                                       c.idx_nh * 128, sstride, pos0 + g0);
                     q4k::k_idx_select<<<mg, 1024, 0, s.st>>>(s.SCM, nullptr, topp, s.KEYS, s.NK, sstride, kstride, pos0 + g0);
+                    if (att_pf && nqh_l / nkv_l == 8 && c.hd == 256) {
+                        q4k::AttPfArgs pa2{s.Q + (size_t) g0 * nqh_l * c.hd, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL,
+                                           s.VPO, s.KEYS, s.NK, kstride, nqh_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
+                        q4k::k_att_pf<8><<<dim3(mg, att_pf, nkv_l), 256, 0, s.st>>>(pa2);
+                        q4k::k_att_pf_merge<<<dim3(mg, nqh_l), 256, 0, s.st>>>(s.VPM, s.VPL, s.VPO, s.QG + (size_t) g0 * nqh_l * 2 * c.hd,
+                                                                             s.Y + (size_t) g0 * nqh_l * c.hd, att_pf);
+                        continue;
+                    }
                     qk::AttArgs aa{s.Q + (size_t) g0 * nqh_l * c.hd, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL, s.VPO,
                                    s.pos, nqh_l, nkv_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
                     aa.keys = s.KEYS; aa.nkeys = s.NK; aa.kstride = kstride;
@@ -2002,7 +2014,8 @@ struct Q4Engine::Impl {
             qk::GdnPrepArgs gp{CONV, s.AL, s.BE, L.dt, L.A, QN, KN, (float2*) DB, nkh_l, nvh_l, C_l, c.eps};
             qk::k_gdn_prep_m<<<dim3(M, nkh_l), 128, 0, s.st>>>(gp);
             qk::GdnScan2Args g2{QN, KN, (const float2*) DB, CONV, S, s.Y, nkh_l, nvh_l, C_l, M, 0, nullptr};
-            qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
+            if (scan_w && c.dk == 128) q4k::k_gdn_scan_w<<<dim3(nvh_l, 8), 128, 0, s.st>>>(g2);
+            else qk::k_gdn_scan2<<<nvh_l, 512, 0, s.st>>>(g2);
             qk::k_gdn_out_m<<<dim3(M, nvh_l), 128, 0, s.st>>>(s.Y, s.Z, L.ssm_norm, s.Y, nvh_l, c.eps, 1);
             gemm(s, L.out, s.Y, Z_l, s.P, D, M);
         }
