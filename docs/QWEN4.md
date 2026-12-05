@@ -82,8 +82,9 @@ slower for Q4_K), branch-free scale decode, unrolled / software-pipelined block 
 each distinct expert once across the verify tokens (no gain even at full overlap: the expert GEMVs are not bandwidth
 bound). The P2P all-reduce itself is 8-10 us; the rest of its profiled 24-33 us is waiting for the other GPU.
 
-Context: 512k fits without MTP (0.74 GiB free per GPU). With MTP loaded 512k needs `--batch 1024` and leaves 0.15 GiB,
-too tight; ~400k is the practical limit with speculation. Decode by position (before the weight repack): 92 t/s at
+Context: each 128k costs ~0.8 GiB per GPU. With MTP (speculation) and the vision tower: 256k leaves 1.1 GiB per GPU
+(the daemon's setting; a picture's encoder scratch is ~0.4 GB), 384k only 0.30 GiB, 512k does not fit (since the weight
+repack and the p3 head). Without MTP (`--no-spec`) 512k fits with 0.74 GiB free. Decode by position (before the weight repack): 92 t/s at
 the start, 84 past 2k (the indexer engages), 82 at 131k, 78 at 500k (87 after the repack; was 40: the top-512 selection ran in one block, ~1 ms per attention layer
 at 500k). Past 8k positions the selection runs over 112 blocks (k_sel_*: three radix histogram passes whose last
 block stores the digit, block counts, in-order write: the same key list, bitwise) and the scoring uses 8 lanes per
