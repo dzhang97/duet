@@ -331,6 +331,7 @@ struct Q4Engine::Impl {
         float *IQ = nullptr, *IK = nullptr, *IQN = nullptr, *SCM = nullptr, *VPM = nullptr, *VPL = nullptr, *VPO = nullptr; int *KEYS = nullptr, *NK = nullptr;
         float *RL = nullptr, *SGL = nullptr, *EW = nullptr, *SGM = nullptr; int *SEL = nullptr;
         int *cnt = nullptr, *off = nullptr, *cur = nullptr, *list = nullptr, *ntiles = nullptr; int2* tiles = nullptr;
+        int* ntiles32 = nullptr; int2* tiles32 = nullptr;
         float *GU = nullptr, *H = nullptr, *YE = nullptr, *GUS = nullptr, *HS = nullptr, *YS = nullptr;
         float *PE = nullptr, *PK = nullptr, *PV = nullptr, *PG = nullptr, *PN = nullptr;
         float* SPL = nullptr;   // split-K partials
@@ -356,7 +357,7 @@ struct Q4Engine::Impl {
     float* h_logits = nullptr; float* h_am = nullptr; float* h_ple = nullptr; float* h_ple_m = nullptr;
     static constexpr int IG = 64;    // prefill: tokens per sparse-attention group
     static constexpr int GBM = 32;   // grouped expert GEMM: rows per tile (allocation; gbm may be larger)
-    const int gbm = std::getenv("Q4_F32GEMM") ? 32 : 64;   // k_hgemm_kp tiles are 64 rows, k_gemm's 32
+    const int gbm = std::getenv("Q4_F32GEMM") ? 32 : 64;   // k_hgemm_db tiles are 64 rows, k_gemm's 32
     int ar_k = 0;                    // prefill all-reduce counter (receive buffer parity)
     int32_t last_am = -1;
     // speculative decoding
@@ -917,6 +918,7 @@ struct Q4Engine::Impl {
             s.SGM = dalloc<float>(M, s.bytes); s.SEL = dalloc<int>(M * k, s.bytes);
             s.cnt = dalloc<int>(c.n_expert, s.bytes); s.off = dalloc<int>(c.n_expert + 1, s.bytes); s.cur = dalloc<int>(c.n_expert, s.bytes);
             s.list = dalloc<int>(M * k, s.bytes); s.ntiles = dalloc<int>(1, s.bytes); s.tiles = dalloc<int2>(M * k / GBM + c.n_expert + 1, s.bytes);
+            s.ntiles32 = dalloc<int>(1, s.bytes); s.tiles32 = dalloc<int2>(c.n_expert + 1, s.bytes);
             s.GU = dalloc<float>(M * k * 2 * F_l, s.bytes); s.H = dalloc<float>(M * k * F_l, s.bytes); s.YE = dalloc<float>(M * k * D, s.bytes);
             s.GUS = dalloc<float>(M * 2 * Fs_l, s.bytes); s.HS = dalloc<float>(M * Fs_l, s.bytes); s.YS = dalloc<float>(M * D, s.bytes);
             if (c.ple_layer >= 0) {
@@ -1820,17 +1822,23 @@ struct Q4Engine::Impl {
     }
     // ---------------------------------------------------------------- prefill
     bool gemm_v1 = std::getenv("Q4_GEMM2") == nullptr;
-    // prefill GEMMs: fp16 k-paired tiles (k_hgemm_kp, FL = 32); Q4_F32GEMM=1 restores the fp32 k_gemm
+    // prefill GEMMs: fp16 k-paired tiles (k_hgemm_db, FL = 32); Q4_F32GEMM=1 restores the fp32 k_gemm
     const bool f32gemm = std::getenv("Q4_F32GEMM") != nullptr;
     // prefill sparse attention: k_att_pf with this many key splits per token (0: the decode kernel per token)
     // prefill GDN scan split by value column (k_gdn_scan_w); Q4_SCAN2=1: one block per head (qk::k_gdn_scan2)
     const bool scan_w = std::getenv("Q4_SCAN2") == nullptr;
-    const int att_pf = std::getenv("Q4_ATTPF") ? std::atoi(std::getenv("Q4_ATTPF")) : 8;
+    const bool tiles_mixed = !f32gemm && std::getenv("Q4_TILES64") == nullptr;   // experts' remainders of <= 32 rows in 32-row tiles
+    const bool conv_p = std::getenv("Q4_CONVSEQ") == nullptr;   // prefill GDN conv parallel over tokens
+    const int att_pf = std::getenv("Q4_ATTPF") ? std::atoi(std::getenv("Q4_ATTPF")) : 4;
     template <int F> void gemm_fmt(Shard& s, const q4k::GA& a, int grid_y, bool grouped) {
         const int z = a.ksplit > 1 ? a.ksplit : 1;
         if (!f32gemm) {
             const dim3 g((a.N + 127) / 128, grouped ? grid_y : (a.M + 63) / 64, z);
             q4k::k_hgemm_db<F, 32><<<g, 256, 0, s.st>>>(a);
+            if (grouped && tiles_mixed) {   // the experts' short remainders, 32-row tiles
+                q4k::GA b = a; b.tiles = s.tiles32; b.ntiles = s.ntiles32;
+                q4k::k_hgemm_db<F, 32, 32><<<dim3(g.x, c.n_expert, z), 128, 0, s.st>>>(b);
+            }
             return;
         }
         if (gemm_v1) {
@@ -2013,7 +2021,10 @@ struct Q4Engine::Impl {
             gemm(s, L.in[2], s.MIX, D, s.BE, nvh_l, M, 0, nvh_l);
             gemm(s, L.in[2], s.MIX, D, s.AL, nvh_l, M, nvh_l, nvh_l);
             float* hist = s.conv_hist + (size_t) L.rec_idx * 3 * C_l;
-            qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(QKV, hist, L.conv_w, CONV, C_l, M);
+            if (conv_p) {
+                q4k::k_gdn_conv_p<<<dim3((C_l + 127) / 128, (M + 15) / 16), 128, 0, s.st>>>(QKV, hist, L.conv_w, CONV, C_l, M);
+                q4k::k_gdn_conv_hist<<<(C_l + 127) / 128, 128, 0, s.st>>>(QKV, hist, C_l, M);
+            } else qk::k_gdn_conv_m<<<(C_l + 127) / 128, 128, 0, s.st>>>(QKV, hist, L.conv_w, CONV, C_l, M);
             float* S = s.ssm + (size_t) L.rec_idx * nvh_l * c.dk * c.dk;
             qk::GdnPrepArgs gp{CONV, s.AL, s.BE, L.dt, L.A, QN, KN, (float2*) DB, nkh_l, nvh_l, C_l, c.eps};
             qk::k_gdn_prep_m<<<dim3(M, nkh_l), 128, 0, s.st>>>(gp);
@@ -2032,7 +2043,8 @@ struct Q4Engine::Impl {
         const int np = M * k;
         QCK(cudaMemsetAsync(s.cnt, 0, (size_t) E * 4, s.st));
         q4k::k_moe_count<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cnt);
-        q4k::k_moe_scan<<<1, 256, 0, s.st>>>(s.cnt, E, gbm, s.off, s.cur, s.tiles, s.ntiles);
+        if (tiles_mixed) q4k::k_moe_scan2<<<1, 256, 0, s.st>>>(s.cnt, E, s.off, s.cur, s.tiles, s.ntiles, s.tiles32, s.ntiles32);
+        else q4k::k_moe_scan<<<1, 256, 0, s.st>>>(s.cnt, E, gbm, s.off, s.cur, s.tiles, s.ntiles);
         q4k::k_moe_scatter<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cur, s.list);
         const int max_tiles = np / gbm + E;
         {
