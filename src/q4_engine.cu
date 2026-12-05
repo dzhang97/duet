@@ -1754,6 +1754,24 @@ struct Q4Engine::Impl {
             madvise((void*) (map + a0), a1 - a0, MADV_WILLNEED);
         }
     }
+    // n-gram rows of M prompt tokens into out [M][D] on several host threads (the table is a page-cache mapping: the
+    // readahead and the faults of one thread left ~55 ms per 2048 tokens, exposed when the caller syncs every chunk)
+    const int ple_threads = std::getenv("Q4_PLE_THREADS") ? std::max(1, std::atoi(std::getenv("Q4_PLE_THREADS"))) : 8;
+    void ple_fill(const int32_t* tokens, int M, int pos0, float* out) {
+        const int T = std::max(1, std::min(ple_threads, M / 32));
+        auto work = [&](int t) {
+            const int i0 = (int) ((long) M * t / T), i1 = (int) ((long) M * (t + 1) / T);
+            std::vector<int32_t> rows((size_t) (i1 - i0) * c.ple_heads);
+            for (int i = i0; i < i1; ++i) ple_rows(tokens[i], pos0 + i, rows.data() + (size_t) (i - i0) * c.ple_heads);
+            ple_prefetch(rows.data(), (int) rows.size());
+            for (int i = i0; i < i1; ++i) ple_gather(tokens[i], pos0 + i, out + (size_t) i * c.D, true);
+        };
+        if (T == 1) { work(0); return; }
+        std::vector<std::thread> th;
+        for (int t = 1; t < T; ++t) th.emplace_back(work, t);
+        work(0);
+        for (auto& x : th) x.join();
+    }
     void ple_gather(int32_t tok, int pos, float* out, bool prefetched = false) {
         int32_t rows[64];
         ple_rows(tok, pos, rows);
@@ -2017,6 +2035,7 @@ struct Q4Engine::Impl {
         q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
     }
     const bool hc_fuse_m = std::getenv("Q4_HCSPLIT") == nullptr;   // prefill: combine + next norm in one kernel
+    const bool idx_tiled = std::getenv("Q4_IDXT") == nullptr || std::atoi(std::getenv("Q4_IDXT")) != 0;   // prefill indexer scores: k_idx_score_t
     const bool hc_inj = std::getenv("Q4_HCINJ") == nullptr || std::atoi(std::getenv("Q4_HCINJ")) != 0;   // prefill hc down: injection rows apart
     void hc_post_norm_m(Shard& s, const Mixer& m, const float* gamma, int M) {
         q4k::k_hc_combine_norm_m<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, gamma, s.XN4, c.D, c.hc, c.eps);
@@ -2062,9 +2081,13 @@ struct Q4Engine::Impl {
                 const int sstride = o.max_ctx / 4 + 1, kstride = c.idx_topk + 4;
                 for (int g0 = 0; g0 < M; g0 += IG) {
                     const int mg = std::min(IG, M - g0);
+                    if (idx_tiled && c.idx_nh == 4)
+                        q4k::k_idx_score_t<4><<<dim3(((pos0 + g0 + mg) / 4 + 255) / 256, (mg + 15) / 16), 256, 0, s.st>>>(
+                            s.IQN + (size_t) g0 * c.idx_nh * 128, s.pooled + pl_off, s.SCM, topp, c.idx_nh * 128, sstride, pos0 + g0, mg);
+                    else
                     q4k::k_idx_score<<<dim3(112, mg), 256, 0, s.st>>>(s.IQN + (size_t) g0 * c.idx_nh * 128, s.pooled + pl_off, nullptr, s.SCM, c.idx_nh, topp,
                                                                       c.idx_nh * 128, sstride, pos0 + g0);
-                    q4k::k_idx_select<<<mg, 1024, 0, s.st>>>(s.SCM, nullptr, topp, s.KEYS, s.NK, sstride, kstride, pos0 + g0);
+                    q4k::k_idx_select<<<mg, 256, 0, s.st>>>(s.SCM, nullptr, topp, s.KEYS, s.NK, sstride, kstride, pos0 + g0);   // 256: 22 % faster than 1024 for many rows
                     if (att_pf && nqh_l / nkv_l == 8 && c.hd == 256) {
                         q4k::AttPfArgs pa2{s.Q + (size_t) g0 * nqh_l * c.hd, s.kc + lay, s.vc + lay, s.ksc + lay / 32, s.vsc + lay / 32, s.VPM, s.VPL,
                                            s.VPO, s.KEYS, s.NK, kstride, nqh_l, o.max_ctx, 1.f / sqrtf((float) c.hd)};
@@ -2237,12 +2260,7 @@ struct Q4Engine::Impl {
         const int NS = c.hc, D = c.D;
         for (int i = 0; i < M; ++i) toks[pos0 + i] = tokens[i];
         const double tg0 = now_s();
-        if (c.ple_layer >= 0) {
-            std::vector<int32_t> rows((size_t) M * c.ple_heads);
-            for (int i = 0; i < M; ++i) ple_rows(tokens[i], pos0 + i, rows.data() + (size_t) i * c.ple_heads);
-            ple_prefetch(rows.data(), (int) rows.size());
-            for (int i = 0; i < M; ++i) ple_gather(tokens[i], pos0 + i, h_ple_m + (size_t) i * D, true);
-        }
+        if (c.ple_layer >= 0) ple_fill(tokens, M, pos0, h_ple_m);
         if (std::getenv("Q4_TIME")) std::fprintf(stderr, "[q4] chunk %d @%d: n-gram gather %.1f ms\n", M, pos0, 1e3 * (now_s() - tg0));
         if (chunk_rpos)
             for (int g = 0; g < NG; ++g) {
@@ -2450,6 +2468,7 @@ bool Q4Engine::prefill(const int32_t* tokens, int n, int pos, float* logits, std
             p_->chunk_rpos = rpos ? rpos + (size_t) 3 * i : nullptr;
             if (m == 1 && !rpos) p_->run_token(tokens[i], pos + i);
             else p_->prefill_chunk(tokens + i, m, pos + i);
+            if (std::getenv("Q4_CHUNK_SYNC")) p_->sync_all();
         }
         p_->chunk_rpos = nullptr;
         p_->fetch(logits);

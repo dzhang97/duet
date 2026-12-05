@@ -1240,6 +1240,65 @@ static __global__ void __launch_bounds__(256) k_idx_score(const float* __restric
         if (j == 0 && ok) score[b] = tot * sc;
     }
 }
+// prefill scores: a block takes 16 tokens (queries staged once, fp32, read as broadcasts) and 256 pools, one per thread:
+// the thread streams its pool's 128 key halves from global (L2) and keeps 16 tokens x NH heads of dot products, so each
+// key value is converted once for 64 FMAs. score = sum_h relu(q_h . k) / sqrt(128) as k_idx_score (not bitwise: other
+// summation order). Tokens m < mg at pos_add + m; pools < nvis(m) only. Grid (pool tiles of 256, token tiles of 16).
+template <int NH>
+static __global__ void __launch_bounds__(256) k_idx_score_t(const float* __restrict__ qn, const __half* __restrict__ pooled, float* __restrict__ score,
+                                                          int topp, int qstride, int sstride, int pos_add, int mg) {
+    constexpr int TT = 16;
+    __shared__ __align__(16) float qs[TT][NH * 128];
+    const int m0 = blockIdx.y * TT, t = threadIdx.x;
+    const int mlast = min(mg, m0 + TT) - 1;
+    const int nvis_max = (pos_add + mlast + 1) >> 2;
+    const int b = blockIdx.x * 256 + t;
+    if (nvis_max <= topp || (int) blockIdx.x * 256 >= nvis_max) return;
+    for (int i = t * 4; i < TT * NH * 128; i += 256 * 4) {
+        const int m = i / (NH * 128), e = i % (NH * 128);
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (m0 + m < mg) v = *(const float4*) (qn + (size_t) (m0 + m) * qstride + e);
+        *(float4*) &qs[m][e] = v;
+    }
+    __syncthreads();
+    if (b >= nvis_max) return;
+    float acc[TT][NH];
+#pragma unroll
+    for (int m = 0; m < TT; ++m)
+#pragma unroll
+        for (int h = 0; h < NH; ++h) acc[m][h] = 0.f;
+    const uint4* kr = (const uint4*) (pooled + (size_t) b * 128);
+#pragma unroll 1
+    for (int c = 0; c < 16; ++c) {
+        const uint4 u = __ldg(kr + c);
+        float k[8];
+        { const float2 f0 = __half22float2(*(const __half2*) &u.x), f1 = __half22float2(*(const __half2*) &u.y);
+          const float2 f2 = __half22float2(*(const __half2*) &u.z), f3 = __half22float2(*(const __half2*) &u.w);
+          k[0] = f0.x; k[1] = f0.y; k[2] = f1.x; k[3] = f1.y; k[4] = f2.x; k[5] = f2.y; k[6] = f3.x; k[7] = f3.y; }
+#pragma unroll
+        for (int m = 0; m < TT; ++m)
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+                const float4 qa = *(const float4*) &qs[m][h * 128 + c * 8], qb = *(const float4*) &qs[m][h * 128 + c * 8 + 4];
+                float d = acc[m][h];
+                d = fmaf(qa.x, k[0], d); d = fmaf(qa.y, k[1], d); d = fmaf(qa.z, k[2], d); d = fmaf(qa.w, k[3], d);
+                d = fmaf(qb.x, k[4], d); d = fmaf(qb.y, k[5], d); d = fmaf(qb.z, k[6], d); d = fmaf(qb.w, k[7], d);
+                acc[m][h] = d;
+            }
+    }
+    const float sc = 1.f / sqrtf(128.f);
+#pragma unroll
+    for (int m = 0; m < TT; ++m) {
+        const int mm = m0 + m;
+        if (mm >= mg) break;
+        const int nv = (pos_add + mm + 1) >> 2;
+        if (nv <= topp || b >= nv) continue;
+        float tot = 0.f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) tot += fmaxf(acc[m][h], 0.f);
+        score[(size_t) mm * sstride + b] = tot * sc;
+    }
+}
 // key list (one block of 1024): dense (all positions <= p) when nvis <= topp, else the topp best pools (ties: lower
 // index first) and the incomplete block. keys [<= topp * 4 + 3], *nkeys.
 // grid = tokens: token m (blockIdx.x) at *pos + m, scores at score + m sstride, keys at keys + m kstride, count nkeys[m]
