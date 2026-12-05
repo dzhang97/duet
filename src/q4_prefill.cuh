@@ -224,6 +224,167 @@ static __global__ void __launch_bounds__(256) k_gemm(GA a) {
     }
 }
 
+// raw weight words for deq16h, split so the loads can be issued a step ahead of the decode (Q4R, BF16; other
+// formats load and decode in wdecode)
+struct WRaw { uint4 a, b; };
+template <int FMT>
+__device__ __forceinline__ void wload(const uint8_t* __restrict__ row, int sb, int h, int K, WRaw& r) {
+    if (FMT == WF_Q4R) {
+        const int b = sb >> 3, p = (sb & 7) >> 1;
+        r.a = __ldg((const uint4*) (row + (size_t) (K / 256) * 128 + (size_t) b * 16));
+        r.b = __ldg((const uint4*) (row + (size_t) b * 128 + 32 * p + 16 * h));
+    } else if (FMT == WF_BF16) {
+        const uint4* q = (const uint4*) ((const uint16_t*) row + 32 * sb + 16 * h);
+        r.a = __ldg(q); r.b = __ldg(q + 1);
+    }
+}
+template <int FMT>
+__device__ __forceinline__ void wdecode(const uint8_t* __restrict__ row, int sb, int h, int K, const WRaw& r, __half2* out) {
+    if (FMT == WF_Q4R) {
+        const int j = sb & 7;
+        const __half2 dd = *(const __half2*) &r.a.x;
+        const uint32_t s03 = r.a.y, s47 = r.a.z, s8b = r.a.w;
+        uint32_t sc, mn;
+        if (j < 4) { sc = (s03 >> (8 * j)) & 63; mn = (s47 >> (8 * j)) & 63; }
+        else {
+            const int jj = j - 4;
+            const uint32_t hi = (s8b >> (8 * jj)) & 0xFF;
+            sc = (hi & 0xF) | (((s03 >> (8 * jj)) >> 6 & 3) << 4);
+            mn = (hi >> 4) | (((s47 >> (8 * jj)) >> 6 & 3) << 4);
+        }
+        const __half2 ds2 = __float2half2_rn(__low2float(dd) * (float) sc), ndm2 = __float2half2_rn(-__high2float(dd) * (float) mn);
+        const __half2 c1024 = __float2half2_rn(1024.f);
+        const uint32_t w[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = (j & 1) ? (w[i] >> 4) & 0x0F0F0F0Fu : w[i] & 0x0F0F0F0Fu;
+            const uint32_t lo = __byte_perm(x, 0x64u, 0x4140), hi = __byte_perm(x, 0x64u, 0x4342);
+            out[2 * i] = __hfma2(__hsub2(*(const __half2*) &lo, c1024), ds2, ndm2);
+            out[2 * i + 1] = __hfma2(__hsub2(*(const __half2*) &hi, c1024), ds2, ndm2);
+        }
+    } else if (FMT == WF_BF16) {
+        const uint32_t w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = __floats2half2_rn(__uint_as_float(w[i] << 16), __uint_as_float(w[i] & 0xFFFF0000u));
+    } else deq16h<FMT>(row, sb, h, out, K);
+}
+// k_hgemm_kp with two shared-memory stages: step sb + 1's X and weight words are loaded into registers before step
+// sb is multiplied, then converted into the other stage (one barrier per 32 k).
+template <int FMT, int FL>
+static __global__ void __launch_bounds__(256) k_hgemm_db(GA a) {
+    constexpr int BM = 64, BN = 128, KP = 16, PA = BM + 4, PB = BN + 4;
+    __shared__ __align__(16) __half2 As[2][KP][PA];
+    __shared__ __align__(16) __half2 Bs[2][KP][PB];
+    __shared__ int in_r[BM], out_r[BM];
+    const int t = threadIdx.x, lx = t & 31, wy = t >> 5;
+    const int n0 = blockIdx.x * BN;
+    const uint8_t* W = a.W;
+    int nrow;
+    if (a.tiles) {
+        if ((int) blockIdx.y >= *a.ntiles) return;
+        const int2 tl = a.tiles[blockIdx.y];
+        const int e = tl.x, st = tl.y;
+        const int cnt = a.off[e + 1] - a.off[e];
+        nrow = min(BM, cnt - st);
+        W += (size_t) e * a.mstride;
+        if (t < BM) {
+            const int pr = t < nrow ? a.list[a.off[e] + st + t] : -1;
+            out_r[t] = pr; in_r[t] = pr >= 0 ? pr / a.in_div : -1;
+        }
+    } else {
+        const int m0 = blockIdx.y * BM;
+        nrow = min(BM, a.M - m0);
+        if (t < BM) { in_r[t] = t < nrow ? m0 + t : -1; out_r[t] = in_r[t]; }
+    }
+    __syncthreads();
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+    const int ks = a.ksplit > 1 ? a.ksplit : 1;
+    const int nsb_all = a.K / 32, per = nsb_all / ks;
+    const int sb0 = blockIdx.z * per, nsb = sb0 + per;
+    float* Yz = a.Y + (size_t) blockIdx.z * a.zstride;
+    const int wr = t >> 1, wh = t & 1;
+    const bool wok = n0 + wr < a.N;
+    const uint8_t* wrow = W + (size_t) (wok ? n0 + wr : 0) * a.rb;
+    const float* xp[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) { const int i = t + 256 * q, r = i >> 3; xp[q] = in_r[r] >= 0 ? a.X + (size_t) in_r[r] * a.ldx + (i & 7) * 4 : nullptr; }
+    float4 xr[2]; WRaw wraw;
+    auto load = [&](int sb) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) xr[q] = xp[q] ? __ldg((const float4*) (xp[q] + sb * 32)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        if (wok) wload<FMT>(wrow, sb, wh, a.K, wraw);
+    };
+    auto store = [&](int sb, int buf) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int i = t + 256 * q, r = i >> 3, kp = (i & 7) * 2;
+            As[buf][kp][r] = __floats2half2_rn(xr[q].x, xr[q].y); As[buf][kp + 1][r] = __floats2half2_rn(xr[q].z, xr[q].w);
+        }
+        __half2 w8[8];
+        if (wok) wdecode<FMT>(wrow, sb, wh, a.K, wraw, w8);
+        else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) w8[k] = __float2half2_rn(0.f);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) Bs[buf][8 * wh + k][wr] = w8[k];
+    };
+    __half2 p[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = __float2half2_rn(0.f);
+    int since = 0, buf = 0;
+    load(sb0); store(sb0, 0);
+    __syncthreads();
+    for (int sb = sb0; sb < nsb; ++sb) {
+        const bool more = sb + 1 < nsb;
+        if (more) load(sb + 1);
+#pragma unroll
+        for (int kp = 0; kp < KP; ++kp) {
+            const uint4 a0 = *(const uint4*) &As[buf][kp][wy * 8], a1 = *(const uint4*) &As[buf][kp][wy * 8 + 4];
+            const uint4 b4 = *(const uint4*) &Bs[buf][kp][lx * 4];
+            const __half2 av[8] = {*(const __half2*) &a0.x, *(const __half2*) &a0.y, *(const __half2*) &a0.z, *(const __half2*) &a0.w,
+                                   *(const __half2*) &a1.x, *(const __half2*) &a1.y, *(const __half2*) &a1.z, *(const __half2*) &a1.w};
+            const __half2 bv[4] = {*(const __half2*) &b4.x, *(const __half2*) &b4.y, *(const __half2*) &b4.z, *(const __half2*) &b4.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+        }
+        since += 32;
+        if (since >= FL || !more) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += __half2float(__hadd(__low2half(p[i][j]), __high2half(p[i][j])));
+                    p[i][j] = __float2half2_rn(0.f);
+                }
+            since = 0;
+        }
+        if (more) store(sb + 1, buf ^ 1);
+        __syncthreads();
+        buf ^= 1;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = wy * 8 + i;
+        if (r >= nrow) continue;
+        float* y = Yz + (size_t) out_r[r] * a.ldy + n0 + lx * 4;
+        if (n0 + lx * 4 + 3 < a.N && !a.accumulate && (a.ldy & 3) == 0)
+            *(float4*) y = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        else
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (n0 + lx * 4 + j < a.N) { if (a.accumulate) y[j] += acc[i][j]; else y[j] = acc[i][j]; }
+    }
+}
+
 // fp16, k-paired: half2 = (k, k + 1) for both operands, so one HFMA2 is two multiply-adds of the same output without
 // duplicating operands; the two lanes are summed at the flush (every FL k) into fp32. Tile 64 x 128, 256 threads:
 // warp w owns rows 8 w + [0, 8) (its A reads broadcast), lane l columns 4 l + [0, 4) (B reads contiguous).
@@ -481,6 +642,38 @@ static __global__ void k_moe_sum(const float* __restrict__ ye, const float* __re
     out[i] = acc + ys[i];
 }
 // out = a + b
+// prefill: R[m][s] += 2 sigmoid(inj[m][s]) out[m] (k_hc_combine), then the next mixer's norm of that stream
+// xn[m][s] = rms(R[m][s]) * gamma[s] (k_hc_norm): grid (M, NS), 256 threads, D = 2048 (two float4 per thread)
+static __global__ void __launch_bounds__(256) k_hc_combine_norm_m(float* __restrict__ R, const float* __restrict__ out, const float* __restrict__ li,
+                                                                  int LR, int stride, const float* __restrict__ gamma, float* __restrict__ xn,
+                                                                  int D, int NS, float eps) {
+    __shared__ float red[32];
+    const int m = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+    const float w = 2.f / (1.f + expf(-li[(size_t) m * stride + LR + s]));
+    float* r = R + ((size_t) m * NS + s) * D;
+    const float* o = out + (size_t) m * D;
+    float4 v[2];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = 4 * (t + 256 * j);
+        float4 a = *(const float4*) (r + i);
+        const float4 b = *(const float4*) (o + i);
+        a.x += w * b.x; a.y += w * b.y; a.z += w * b.z; a.w += w * b.w;
+        *(float4*) (r + i) = a;
+        v[j] = a;
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+    ss = qk::block_sum(ss, red);
+    const float sc = 1.f / sqrtf(ss / (float) D + eps);
+    float* x = xn + ((size_t) m * NS + s) * D;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = 4 * (t + 256 * j);
+        const float4 g = *(const float4*) (gamma + (size_t) s * D + i);
+        *(float4*) (x + i) = make_float4((v[j].x * sc) * g.x, (v[j].y * sc) * g.y, (v[j].z * sc) * g.z, (v[j].w * sc) * g.w);
+    }
+}
 // fp16 all-reduce halves: y = a rounded to half (pairs); out = float(a_h) + float(b_h) (identical on both GPUs)
 static __global__ void k_to_h2(const float* __restrict__ x, __half2* __restrict__ y, size_t n2) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;

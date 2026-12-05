@@ -1830,7 +1830,7 @@ struct Q4Engine::Impl {
         const int z = a.ksplit > 1 ? a.ksplit : 1;
         if (!f32gemm) {
             const dim3 g((a.N + 127) / 128, grouped ? grid_y : (a.M + 63) / 64, z);
-            q4k::k_hgemm_kp<F, 32><<<g, 256, 0, s.st>>>(a);
+            q4k::k_hgemm_db<F, 32><<<g, 256, 0, s.st>>>(a);
             return;
         }
         if (gemm_v1) {
@@ -1932,6 +1932,10 @@ struct Q4Engine::Impl {
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
         mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
         q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
+    }
+    const bool hc_fuse_m = std::getenv("Q4_HCSPLIT") == nullptr;   // prefill: combine + next norm in one kernel
+    void hc_post_norm_m(Shard& s, const Mixer& m, const float* gamma, int M) {
+        q4k::k_hc_combine_norm_m<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, gamma, s.XN4, c.D, c.hc, c.eps);
     }
     void hc_post_m(Shard& s, const Mixer& m, int M) {
         const int NS = c.hc, D = c.D;
@@ -2101,6 +2105,7 @@ struct Q4Engine::Impl {
             q4k::k_embed_q4k<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, D, s.X, img_rows, M);
             q4k::k_hc_init<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.X, s.R4, D, NS, M);
         }
+        bool ma_normed = false;
         for (int l = 0; l < c.n_layer; ++l) {
             for (int g = 0; g < NG; ++g) {
                 Shard& s = sh[g];
@@ -2111,19 +2116,25 @@ struct Q4Engine::Impl {
                     q4k::k_ple_gate<<<M, 1024, 0, s.st>>>(s.PK, s.PV, s.R4, s.ple_kn, s.ple_qn, s.ple_cn, s.PG, s.PN, D, NS, c.eps);
                     q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.R4, NS * D, c.ple_kernel, c.ple_ngram, M);
                 }
-                hc_pre_m(s, s.L[l].ma, M);
+                hc_pre_m(s, s.L[l].ma, M, ma_normed && l != c.ple_layer);
                 mixer_m(s, s.L[l], M, pos0);
             }
             ar_m(M);
             for (int g = 0; g < NG; ++g) {
                 Shard& s = sh[g];
                 QCK(cudaSetDevice(s.dev));
-                hc_post_m(s, s.L[l].ma, M);
-                hc_pre_m(s, s.L[l].mf, M);
+                if (hc_fuse_m && c.D == 2048) { hc_post_norm_m(s, s.L[l].ma, s.L[l].mf.norm, M); hc_pre_m(s, s.L[l].mf, M, true); }
+                else { hc_post_m(s, s.L[l].ma, M); hc_pre_m(s, s.L[l].mf, M); }
                 moe_m(s, s.L[l], M);
             }
             ar_m(M);
-            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); hc_post_m(sh[g], sh[g].L[l].mf, M); }
+            // the next layer's attention-side norm fused into the combine (not across the PLE layer, which changes R4 first)
+            ma_normed = hc_fuse_m && c.D == 2048 && l + 1 < c.n_layer && l + 1 != c.ple_layer;
+            for (int g = 0; g < NG; ++g) {
+                QCK(cudaSetDevice(sh[g].dev));
+                if (ma_normed) hc_post_norm_m(sh[g], sh[g].L[l].mf, sh[g].L[l + 1].ma.norm, M);
+                else hc_post_m(sh[g], sh[g].L[l].mf, M);
+            }
         }
     }
     const float* img_rows = nullptr;
