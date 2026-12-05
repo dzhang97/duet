@@ -339,6 +339,7 @@ private:
     int32_t im_end_, eot_;
     std::string raw_, buf_, tool_;
     bool lead_ = true;      // strip the newlines that follow </think>
+    bool reopened_ = false; // the leading check for a model-opened <think> block is done
     std::string pend_ws_;   // content whitespace held back (dropped before a tool call)
 
     // longest suffix of s that is a proper prefix of tag
@@ -393,6 +394,19 @@ private:
                 return;
             }
             if (st_ == Content) {
+                // a <think> block the model opens itself before any content (with thinking off it may still write
+                // "<think></think>"): reasoning, not text
+                if (lead_ && !reopened_) {
+                    size_t a = 0;
+                    while (a < buf_.size() && std::isspace((unsigned char) buf_[a])) ++a;
+                    const std::string open = "<think>";
+                    const size_t have = std::min(open.size(), buf_.size() - a);
+                    if (buf_.compare(a, have, open, 0, have) == 0) {
+                        if (have < open.size() && !final) return;   // maybe the start of "<think>": wait
+                        if (have == open.size()) { buf_.erase(0, a + open.size()); reopened_ = true; st_ = Think; continue; }
+                    }
+                    if (a < buf_.size()) reopened_ = true;   // real content first: no more checks
+                }
                 const size_t at = buf_.find("<tool_call>");
                 if (at != std::string::npos) {
                     content(ev, buf_.substr(0, at), false);

@@ -50,6 +50,9 @@ far more than Qwen3.8, so llama.cpp's own split modes disagree with each other b
 | 1050-token chat (eval 512+) | 0.156 (85.9 %) | 0.115-0.128 (86-89 %) |
 | 4878-token chat (eval 4300+) | 0.241 (86.9 %) | 0.241 (86.7 %), PPL 58.1 vs 61.9 |
 
+Re-checked 2026-12-04 after the decode / repack work (same references, llama.cpp `-sm tensor`): 450-token document
+0.026 (top-1 91.1 %), 1050-token chat 0.131 (86.4 %), 4878-token chat 0.246 (86.8 %): unchanged within the spread.
+
 The indexer matters beyond 2051 positions: with dense attention the 4878-token test drops to 84.2 % top-1, PPL 62.3.
 
 Done: hyper-connections, Gated DeltaNet (sigmoid output gate), gated attention with the sparse indexer (decode and
