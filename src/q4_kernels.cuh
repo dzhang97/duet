@@ -838,14 +838,15 @@ static __global__ void k_hc_lo(float* __restrict__ li, int LR, int stride, int N
     *p = j < LR ? v / (1.f + expf(-v)) : v;
 }
 // mixed[m][d] = mean_s xn[m][s][d] * sigmoid(gate[m][s][d])
-static __global__ void k_hc_mix(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out, int D, int NS, int M) {
+static __global__ void k_hc_mix(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out, int D, int NS, int M,
+                         int perm = 0) {   // perm: gate rows in [d][stream] order (the reordered up projection)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * D) return;
     const int m = i / D, d = i % D;
     float acc = 0.f;
     for (int s = 0; s < NS; ++s) {
         const size_t e = ((size_t) m * NS + s) * D + d;
-        acc += xn[e] * (1.f / (1.f + expf(-gate[e])));
+        acc += xn[e] * (1.f / (1.f + expf(-gate[perm ? ((size_t) m * D + d) * NS + s : e])));
     }
     out[i] = acc * (1.f / (float) NS);
 }
@@ -898,7 +899,7 @@ static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restri
     for (int d = blockIdx.x * 8 + warp; d < D; d += gridDim.x * 8) {
         uint4 wv[4];
 #pragma unroll
-        for (int st = 0; st < 4; ++st) wv[st] = *(const uint4*) (up + ((size_t) st * D + d) * (LR * 2) + lane * 16);
+        for (int st = 0; st < 4; ++st) wv[st] = *(const uint4*) (up + ((size_t) d * 4 + st) * (LR * 2) + lane * 16);   // rows [d][stream]
         // the normed stream this lane will weight (value index j = 4 m + s, see below)
         float v[P];
 #pragma unroll
@@ -965,7 +966,7 @@ static __global__ void __launch_bounds__(256) k_hc_upmix_g(const uint8_t* __rest
         float f[4][8];
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
-            const uint4 w = *(const uint4*) (up + ((size_t) st * D + d) * (LR * 2) + lane * 16);
+            const uint4 w = *(const uint4*) (up + ((size_t) d * 4 + st) * (LR * 2) + lane * 16);   // rows [d][stream]
             f[st][0] = bf(w.x & 0xFFFF); f[st][1] = bf(w.x >> 16); f[st][2] = bf(w.y & 0xFFFF); f[st][3] = bf(w.y >> 16);
             f[st][4] = bf(w.z & 0xFFFF); f[st][5] = bf(w.z >> 16); f[st][6] = bf(w.w & 0xFFFF); f[st][7] = bf(w.w >> 16);
         }

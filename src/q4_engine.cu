@@ -515,7 +515,17 @@ struct Q4Engine::Impl {
         Mixer m;
         m.inject = inject;
         m.down = load_full(s, T(pre + (inject ? "_down_inject.weight" : "_down.weight")));
-        m.up = load_full(s, T(pre + "_up.weight"));
+        {   // rows [stream][d] -> [d][stream] on the host: the 4 gates of an output are adjacent rows (decode kernels,
+            // the prefill GEMM epilogue)
+            const GgufTensor& tu = T(pre + "_up.weight");
+            if (tu.rows() != (int64_t) c.hc * c.D || c.hc != 4) throw std::runtime_error("hyper-connection up: 4 streams expected");
+            const std::vector<uint8_t> raw = read_all(tu);
+            const size_t rb = tu.row_bytes();
+            std::vector<uint8_t> pr(raw.size());
+            for (int st = 0; st < c.hc; ++st)
+                for (int d = 0; d < c.D; ++d) std::memcpy(pr.data() + ((size_t) d * c.hc + st) * rb, raw.data() + ((size_t) st * c.D + d) * rb, rb);
+            m.up = load_mat(s, tu, {{0, tu.rows()}}, {{0, tu.ne[0]}}, &pr);
+        }
         m.norm = f32_dev(s, read_f32(T(pre + "_norm.weight")));
         if (m.up.fmt != q4k::WF_BF16 || m.up.K != 256 || m.up.rows != c.hc * c.D) fuse_ok = false;
         return m;
@@ -1107,7 +1117,7 @@ struct Q4Engine::Impl {
         const int per = c.hc_lr + (m.inject ? NS : 0);
         q4k::k_hc_lo<<<(per + 255) / 256, 256, 0, s.st>>>(s.li, c.hc_lr, per, NS, 1, m.inject);
         mv(s, m.up, s.li, s.gate);
-        q4k::k_hc_mix<<<(D + 255) / 256, 256, 0, s.st>>>(s.xn, s.gate, s.mixed, D, NS, 1);
+        q4k::k_hc_mix<<<(D + 255) / 256, 256, 0, s.st>>>(s.xn, s.gate, s.mixed, D, NS, 1, 1);
     }
     void hc_post(Shard& s) {
         const int NS = c.hc, D = c.D;
@@ -2031,11 +2041,19 @@ struct Q4Engine::Impl {
             q4k::k_hc_inj<<<(M + 7) / 8, 256, 0, s.st>>>(m.down.p, m.down.rb, s.XN4, NS * D, s.LI, N1, c.hc_lr, M);
         } else mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
-        mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
-        q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
+        if (M > VMAX && hc_epi && m.up.K % 32 == 0) {   // up projection with the mix in its epilogue (no gate rows)
+            q4k::GA a{};
+            a.W = m.up.p; a.rb = m.up.rb; a.N = NS * D; a.K = m.up.K; a.X = s.LI; a.ldx = N1; a.Y = s.MIX; a.ldy = D; a.M = M;
+            a.epi = 1; a.xn = s.XN4;
+            launch_fmt(s, m.up.fmt, a, (M + 63) / 64, false, 1);
+        } else {
+            mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
+            q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M, 1);
+        }
     }
     const bool hc_fuse_m = std::getenv("Q4_HCSPLIT") == nullptr;   // prefill: combine + next norm in one kernel
     const bool idx_tiled = std::getenv("Q4_IDXT") == nullptr || std::atoi(std::getenv("Q4_IDXT")) != 0;   // prefill indexer scores: k_idx_score_t
+    const bool hc_epi = std::getenv("Q4_HCEPI") == nullptr || std::atoi(std::getenv("Q4_HCEPI")) != 0;   // prefill hc up: mix in the GEMM epilogue
     const bool hc_inj = std::getenv("Q4_HCINJ") == nullptr || std::atoi(std::getenv("Q4_HCINJ")) != 0;   // prefill hc down: injection rows apart
     void hc_post_norm_m(Shard& s, const Mixer& m, const float* gamma, int M) {
         q4k::k_hc_combine_norm_m<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, gamma, s.XN4, c.D, c.hc, c.eps);

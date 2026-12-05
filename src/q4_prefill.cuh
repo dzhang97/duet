@@ -141,6 +141,9 @@ struct GA {
     const int2* tiles; const int* ntiles; const int* off; const int* list; int in_div;
     int accumulate;
     int ksplit; size_t zstride;   // split K (ksplit > 1): blockIdx.z covers K / ksplit columns, output at Y + z zstride
+    // k_hgemm_db epilogue 1 (hyper-connection up, rows in [d][stream] order, NS = 4, no split): Y[m][d] = mean_s
+    // xn[m][s][d] sigmoid(acc[m][4 d + s]) (k_hc_mix's expression); Y row stride ldy = D, xn rows of 4 D
+    int epi; const float* xn;
 };
 template <int FMT, int BM, int BN>
 static __global__ void __launch_bounds__(256) k_gemm(GA a) {
@@ -381,6 +384,20 @@ static __global__ void __launch_bounds__(BM * 4) k_hgemm_db(GA a) {
         if (more) store(sb + 1, buf ^ 1);
         __syncthreads();
         buf ^= 1;
+    }
+    if (a.epi == 1) {   // hyper-connection mix: this thread's 4 columns are the 4 streams of d
+        const int d = (n0 + lx * 4) >> 2, D = a.ldy;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = wy * 8 + i;
+            if (r >= nrow || n0 + lx * 4 >= a.N) continue;
+            const float* xr = a.xn + (size_t) out_r[r] * 4 * D + d;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v += xr[(size_t) j * D] * (1.f / (1.f + expf(-acc[i][j])));
+            a.Y[(size_t) out_r[r] * D + d] = v * (1.f / 4.f);
+        }
+        return;
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
