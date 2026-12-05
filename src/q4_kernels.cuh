@@ -407,6 +407,9 @@ __device__ __forceinline__ void gq_load(const uint8_t* row, int c, int nch, GQRa
         r.d = __ldg((const float*) (row + (size_t) nch * 26) + (c >> 3));
     }
 }
+#ifndef GQ_HOIST
+#define GQ_HOIST 1
+#endif
 template <int FMT, int MT, int LPR, int NCL, int NT = 256>
 static __global__ void __launch_bounds__(NT) k_gq(GV a, int ks, size_t zs) {
     constexpr int RW = 32 / LPR;
@@ -508,6 +511,7 @@ static __global__ void __launch_bounds__(NT) k_gq(GV a, int ks, size_t zs) {
                 q4r_sm(cur[q].b, (c & 7) >> 1, s0, m0, s1, m1);
                 const float2 dm = __half22float2(*(const __half2*) &cur[q].b.x);
                 const uint32_t w[4] = {cur[q].a.x, cur[q].a.y, cur[q].a.z, cur[q].a.w};
+                if (MT == 1 || !GQ_HOIST || NCL > 2) {   // (NCL 4: the decoded words spill)
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     const float* xc = xs + (size_t) m * kp + cl * 32;
@@ -517,6 +521,28 @@ static __global__ void __launch_bounds__(NT) k_gq(GV a, int ks, size_t zs) {
                         q4r_word(w[wi], *(const float4*) (xc + ((8 * wi + rot) & 31)), *(const float4*) (xc + ((8 * wi + 4 + rot) & 31)), lo, hi);
                     const float* xsm = xsum + ((size_t) m * nch + cl) * 2;
                     acc[m] += dm.x * (s0 * lo + s1 * hi) - dm.y * (m0 * xsm[0] + m1 * xsm[1]);
+                }
+                } else {   // several rows of x: the 32 weights decoded once (q4r_word's values and fma order: bitwise the same)
+                    float wf[4][8];
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const uint32_t h = w[wi] >> 16;
+                        wf[wi][0] = fl23(w[wi], 0xFu); wf[wi][1] = fl23(w[wi], 0xF0u); wf[wi][2] = fl23(w[wi], 0xF00u); wf[wi][3] = fl23(w[wi], 0xF000u);
+                        wf[wi][4] = fl23(h, 0xFu); wf[wi][5] = fl23(h, 0xF0u); wf[wi][6] = fl23(h, 0xF00u); wf[wi][7] = fl23(h, 0xF000u);
+                    }
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        const float* xc = xs + (size_t) m * kp + cl * 32;
+                        float lo = 0.f, hi = 0.f;
+#pragma unroll
+                        for (int wi = 0; wi < 4; ++wi) {
+                            const float4 xa = *(const float4*) (xc + ((8 * wi + rot) & 31)), xb = *(const float4*) (xc + ((8 * wi + 4 + rot) & 31));
+                            lo = fmaf(wf[wi][0], xa.x, lo); hi = fmaf(wf[wi][1], xa.y, hi); lo = fmaf(wf[wi][2], xa.z, lo); hi = fmaf(wf[wi][3], xa.w, hi);
+                            lo = fmaf(wf[wi][4], xb.x, lo); hi = fmaf(wf[wi][5], xb.y, hi); lo = fmaf(wf[wi][6], xb.z, lo); hi = fmaf(wf[wi][7], xb.w, hi);
+                        }
+                        const float* xsm = xsum + ((size_t) m * nch + cl) * 2;
+                        acc[m] += dm.x * (s0 * lo + s1 * hi) - dm.y * (m0 * xsm[0] + m1 * xsm[1]);
+                    }
                 }
             } else {
                 const float d0 = cur[q].d * (float) (int8_t) (cur[q].s & 0xFF), d1 = cur[q].d * (float) (int8_t) (cur[q].s >> 8);
@@ -598,7 +624,8 @@ __global__ void __launch_bounds__(32) k_route_w(const float* __restrict__ logits
 // stride ld (E + 1 when the shared gate logit follows: sgl may point into it).
 static __global__ void __launch_bounds__(256) k_route_r(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
                                                      float* __restrict__ w, const float* __restrict__ sgl, float* __restrict__ sg, int ld) {
-    __shared__ float p[256], pv[16];
+    __shared__ __align__(16) float p[256];
+    __shared__ float pv[16];
     __shared__ int pi[16];
     const int m = blockIdx.x, t = threadIdx.x, lane = t & 31;
     if (t < 32) {
@@ -617,17 +644,78 @@ static __global__ void __launch_bounds__(256) k_route_r(const float* __restrict_
     }
     __syncthreads();
     const float me = p[t];
-    int rank = 0;
-    for (int j = 0; j < 256; ++j) { const float o = p[j]; rank += (o > me) | ((o == me) & (j < t)); }
+    int r0 = 0, r1 = 0, r2 = 0, r3 = 0;   // four independent counts (the add chain, not the reads, was the cost)
+#pragma unroll
+    for (int j4 = 0; j4 < 64; ++j4) {
+        const float4 o = *(const float4*) (p + 4 * j4);
+        const int j = 4 * j4;
+        r0 += (o.x > me) | ((o.x == me) & (j < t));
+        r1 += (o.y > me) | ((o.y == me) & (j + 1 < t));
+        r2 += (o.z > me) | ((o.z == me) & (j + 2 < t));
+        r3 += (o.w > me) | ((o.w == me) & (j + 3 < t));
+    }
+    const int rank = (r0 + r1) + (r2 + r3);
     if (rank < k) { pv[rank] = me; pi[rank] = t; }
     __syncthreads();
-    if (t == 0) {
+    if (t < 32) {   // warp 0: the sum of the picks in pick order (as the serial loop: k <= 16 adds from r = 0), then lanes write
         float ws = 0.f;
         for (int r = 0; r < k; ++r) ws += pv[r];
         ws = fmaxf(ws, 6.103515625e-5f);
-        for (int r = 0; r < k; ++r) { sel[(size_t) m * k + r] = pi[r]; w[(size_t) m * k + r] = pv[r] / ws; }
-        if (sg) sg[m] = 1.f / (1.f + expf(-sgl[(size_t) m * ld]));
+        if (lane < k) { sel[(size_t) m * k + lane] = pi[lane]; w[(size_t) m * k + lane] = pv[lane] / ws; }
+        if (sg && lane == 0) sg[m] = 1.f / (1.f + expf(-sgl[(size_t) m * ld]));
     }
+}
+// k_route_t: as k_route_r (same softmax, bitwise; same picks, order and weights) in one warp. Lane l holds experts
+// l + 32 j. T = the smallest of 8 group maxima (groups of 4 lanes = 32 experts): 8 distinct experts are >= T, so the
+// k-th largest (k <= 8) is >= T and every pick is a candidate (p >= T). Candidates are listed in shared memory and
+// ranked among themselves (larger, or equal with a lower index). grid M, 32 threads.
+static __global__ void __launch_bounds__(32) k_route_t(const float* __restrict__ logits, int E, int k, int* __restrict__ sel,
+                                                    float* __restrict__ w, const float* __restrict__ sgl, float* __restrict__ sg, int ld) {
+    __shared__ float cv[256];
+    __shared__ int ci[256];
+    __shared__ float pv[16];
+    __shared__ int pi[16];
+    const int m = blockIdx.x, lane = threadIdx.x;
+    float v[8];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { const int e = lane + 32 * j; v[j] = e < E ? logits[(size_t) m * ld + e] : -INFINITY; mx = fmaxf(mx, v[j]); }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = lane + 32 * j < E ? expf(v[j] - mx) : 0.f; sum += v[j]; }
+    sum = warp_sum(sum);
+    float lm = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = lane + 32 * j < E ? v[j] / sum : -INFINITY; lm = fmaxf(lm, v[j]); }
+    lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 1));
+    lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 2));   // group (4 lanes) maximum
+    float T = lm;
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) T = fminf(T, __shfl_xor_sync(0xffffffffu, T, o));
+    if (k > 8) T = -INFINITY;   // the bound holds for k <= 8 only
+    int nc = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const bool c = v[j] >= T && lane + 32 * j < E;
+        const unsigned b = __ballot_sync(0xffffffffu, c);
+        if (c) { const int at = nc + __popc(b & ((1u << lane) - 1)); cv[at] = v[j]; ci[at] = lane + 32 * j; }
+        nc += __popc(b);
+    }
+    __syncwarp();
+    for (int c = lane; c < nc; c += 32) {
+        const float me = cv[c]; const int id = ci[c];
+        int rank = 0;
+        for (int q = 0; q < nc; ++q) { const float o = cv[q]; rank += (o > me) | ((o == me) & (ci[q] < id)); }
+        if (rank < k) { pv[rank] = me; pi[rank] = id; }
+    }
+    __syncwarp();
+    float ws = 0.f;
+    for (int r = 0; r < k; ++r) ws += pv[r];
+    ws = fmaxf(ws, 6.103515625e-5f);
+    if (lane < k) { sel[(size_t) m * k + lane] = pi[lane]; w[(size_t) m * k + lane] = pv[lane] / ws; }
+    if (sg && lane == 0) sg[m] = 1.f / (1.f + expf(-sgl[(size_t) m * ld]));
 }
 // one block of 256 threads per token (E == 256). logits [M][E] -> sel [M][k], w [M][k]; shared-expert gate:
 // sg[m] = sigmoid(sgl[m]).
@@ -848,6 +936,70 @@ static __global__ void __launch_bounds__(256) k_hc_upmix(const uint8_t* __restri
             mixed[(size_t) lane * D + d] = acc * (1.f / (float) NS);
         }
         __syncwarp();
+    }
+}
+// the low-rank activation of M rows once: act[m][k] = silu(xscale * sum_j li partials) (k_hc_upmix's staging, the same
+// order of adds), grid M, 256 threads (LR = 256)
+static __global__ void __launch_bounds__(256) k_hc_act(const float* __restrict__ li, int lstride, int nsp, int spstride, float xscale,
+                                                     float* __restrict__ act) {
+    const int m = blockIdx.x, k = threadIdx.x;
+    float v = 0.f;
+    for (int j = 0; j < nsp; ++j) v += li[(size_t) j * spstride + (size_t) m * lstride + k];
+    v *= xscale; v = v / (1.f + expf(-v));
+    act[(size_t) m * 256 + k] = v;
+}
+// k_hc_upmix for M <= 4 NG4 rows from the activated rows (k_hc_act): a warp takes column d, decodes its 4 up rows (BF16,
+// one uint4 per lane and stream) once and walks the rows in groups of 4 (k_hc_upmix<4>'s 16-value butterfly per group),
+// so the per-lane values stay at 16 for any M. Grid D / 8, 256 threads.
+template <int NG4>
+static __global__ void __launch_bounds__(256) k_hc_upmix_g(const uint8_t* __restrict__ up, const float* __restrict__ act,
+                                                         const float* __restrict__ xn, float* __restrict__ mixed, int D, int NS, int M) {
+    constexpr int LR = 256, P = 16;
+    __shared__ __align__(16) float xs[4 * NG4 * LR];
+    __shared__ float tw[8][16];
+    for (int i = threadIdx.x * 4; i < 4 * NG4 * LR; i += blockDim.x * 4)
+        *(float4*) (xs + i) = i < M * LR ? *(const float4*) (act + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int d = blockIdx.x * 8 + warp; d < D; d += gridDim.x * 8) {
+        float f[4][8];
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint4 w = *(const uint4*) (up + ((size_t) st * D + d) * (LR * 2) + lane * 16);
+            f[st][0] = bf(w.x & 0xFFFF); f[st][1] = bf(w.x >> 16); f[st][2] = bf(w.y & 0xFFFF); f[st][3] = bf(w.y >> 16);
+            f[st][4] = bf(w.z & 0xFFFF); f[st][5] = bf(w.z >> 16); f[st][6] = bf(w.w & 0xFFFF); f[st][7] = bf(w.w >> 16);
+        }
+#pragma unroll 1
+        for (int g = 0; g < NG4 && 4 * g < M; ++g) {
+            float v[P];
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+#pragma unroll
+                for (int st = 0; st < 4; ++st)
+                    v[4 * m + st] = dot8(xs + (4 * g + m) * LR + lane * 8, f[st][0], f[st][1], f[st][2], f[st][3], f[st][4], f[st][5], f[st][6], f[st][7]);
+            int idx = 0;
+#pragma unroll
+            for (int n = P, o = 16; n > 1; n >>= 1, o >>= 1) {
+                const bool hi = lane & o;
+#pragma unroll
+                for (int i = 0; i < n / 2; ++i) {
+                    const float send = hi ? v[i] : v[i + n / 2], keep = hi ? v[i + n / 2] : v[i];
+                    v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+                }
+                if (hi) idx += n / 2;
+            }
+            v[0] += __shfl_xor_sync(0xffffffffu, v[0], 1);
+            const int m = 4 * g + (idx >> 2), st = idx & 3;
+            if ((lane & 1) == 0 && m < M) tw[warp][idx] = xn[((size_t) m * NS + st) * D + d] * (1.f / (1.f + expf(-v[0])));
+            __syncwarp();
+            if (lane < 4 && 4 * g + lane < M) {
+                float acc = 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc += tw[warp][4 * lane + q];
+                mixed[(size_t) (4 * g + lane) * D + d] = acc * (1.f / (float) NS);
+            }
+            __syncwarp();
+        }
     }
 }
 // Combine + next norm for M rows (verify): R[m][s] += 2 sigmoid(li[m][LR + s] * xscale) out[m]; xn = rmsnorm(R[m][s]) gamma[s]

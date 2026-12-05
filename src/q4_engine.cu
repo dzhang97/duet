@@ -337,6 +337,7 @@ struct Q4Engine::Impl {
         float* SPL = nullptr;   // split-K partials
         float* amx_part = nullptr; unsigned* amx_cnt = nullptr;   // k_argmax2 scratch
         float* LIP = nullptr;   // split-K partials of the hyper-connection down projection (fused path)
+        float* HACT = nullptr;  // activated low-rank rows of a verify (k_hc_act, M > 4)
         int* rposA = nullptr;   // [ctx][3] M-RoPE positions (written by prefill chunks that carry them)
         unsigned *selh1 = nullptr, *selh2 = nullptr, *selh3 = nullptr, *selthr = nullptr; int* selcnt = nullptr;   // multi-block top-k
         // LM head in the p3 layout (Q6_K heads): decode / draft / prefill via k_qgemv, verify via k_vgemv + k_vsum (Yp)
@@ -362,7 +363,7 @@ struct Q4Engine::Impl {
     int32_t last_am = -1;
     // speculative decoding
     bool mtp = false;
-    static constexpr int VMAX = 8;     // verify: anchor + up to 7 drafts
+    static constexpr int VMAX = 16;    // verify: anchor + up to 15 drafts
     int n_attn_all() const { return c.n_attn + (mtp ? 1 : 0); }
     bool snap_valid = false;           // st0 holds the state before the current draft / verify round
     bool vmode = false;                // the forward running is a verify (keeps per-layer rows for the commit replay)
@@ -847,7 +848,8 @@ struct Q4Engine::Impl {
             s.tail_dev = dalloc<int32_t>(2, s.bytes);
             s.R = dalloc<float>(HD, s.bytes); s.xn = dalloc<float>(HD, s.bytes); s.gate = dalloc<float>(HD, s.bytes);
             s.li = dalloc<float>(c.hc_lr + NS, s.bytes);
-            s.LIP = dalloc<float>((size_t) 8 * VMAX * (c.hc_lr + NS), s.bytes);   // hc_down partials
+            s.LIP = dalloc<float>((size_t) 16 * VMAX * (c.hc_lr + NS), s.bytes);   // hc_down partials
+            s.HACT = dalloc<float>((size_t) VMAX * c.hc_lr, s.bytes);            // activated low-rank rows (M > 4)
             s.amx_part = dalloc<float>(2 * q4k::AMAX_BLOCKS, s.bytes); s.amx_cnt = (unsigned*) dalloc<float>(1, s.bytes);
             QCK(cudaMemset(s.amx_cnt, 0, 4));
             s.mixed = dalloc<float>(D, s.bytes); s.part = dalloc<float>(D, s.bytes); s.out = dalloc<float>(D, s.bytes); s.x0 = dalloc<float>(D, s.bytes);
@@ -954,10 +956,13 @@ struct Q4Engine::Impl {
         constexpr bool big = F == q4k::WF_Q4R && LPR == 32;
         constexpr int NT = big ? 512 : 256;
         const int per = (a.rows + (NT / 32) * RW - 1) / ((NT / 32) * RW);
-        const int bx = std::max(1, std::min(per, gq_cap * 256 / NT / std::max(1, a.nslot * ks)));
+        // blocks per (slot, part): fill the GPU once; MT == 1 launches a.M tokens in z (fewer, longer blocks amortise the staging)
+        const int bx = std::max(1, std::min(per, gq_cap * 256 / NT / std::max(1, a.nslot * ks * (MT == 1 ? gq_mdiv(a.M) : 1))));
         q4k::k_gq<F, MT, LPR, NCL, NT><<<dim3(bx, ks > 1 ? ks : a.nslot, MT == 1 ? a.M : 1), NT, smem, s.st>>>(a, ks, zs);
     }
     int gq_cap = std::getenv("Q4_GQ_CAP") ? std::atoi(std::getenv("Q4_GQ_CAP")) : 112;
+    const int gq_mdivx = std::getenv("Q4_GQ_MDIV") ? std::atoi(std::getenv("Q4_GQ_MDIV")) : 2;   // 0: blocks per slot ignore M
+    int gq_mdiv(int M) const { return gq_mdivx ? std::max(1, M / gq_mdivx) : 1; }
     template <int F, int MT> void gq_mt(Shard& s, const q4k::GV& a, int ks, size_t zs) {
         const int nch = a.K / ks / 32;
         if (nch == 8) gq_go<F, MT, 8, 1>(s, a, ks, zs);
@@ -1020,6 +1025,7 @@ struct Q4Engine::Impl {
     }
     void head_mm(Shard& s, const float* X, int ldx, float* Y, int M) {
         if (!s.h3A) { mm(s, s.head, X, ldx, Y, V_l, M); return; }
+        if (M > 8) { head_mm(s, X, ldx, Y, 8); head_mm(s, X + (size_t) 8 * ldx, ldx, Y + (size_t) 8 * V_l, M - 8); return; }
         const int ks = c.D / 512, nb = std::max(ks, (220 / ks) * ks);
         qk::VGemv a{};
         a.x = X; a.ldx = ldx; a.K = c.D; a.ksplit = ks; a.M = M; a.Yp = s.Yp; a.nseg = 1; a.start[0] = 0; a.start[1] = V_l;
@@ -1063,7 +1069,7 @@ struct Q4Engine::Impl {
     int lip_nsp = 0, lip_sp = 0;
     void hc_down(Shard& s, const Mixer& m, const float* xn, int M) {
         const int N1 = m.down.rows, K = m.down.K;
-        lip_nsp = M <= 6 ? 4 : 8; lip_sp = M * N1;
+        lip_nsp = M <= 6 ? 4 : M <= 8 ? 8 : 16; lip_sp = M * N1;   // staged rows <= 32 KB
         q4k::GVM g{m.down.p, m.down.rb, N1, K, xn, K, s.LIP, N1, M, lip_nsp, (size_t) lip_sp};
         if (M == 1) gvx_launch<q4k::WF_BF16, 1>(s, g); else gvx_m<q4k::WF_BF16>(s, g);
     }
@@ -1153,7 +1159,7 @@ struct Q4Engine::Impl {
         const float* sgl = s.sgl;
         if (L.rsg.p) { mv(s, L.rsg, s.mixed, s.rlog); sgl = s.rlog + c.n_expert; }   // router logits | shared gate logit
         else { mv(s, L.router, s.mixed, s.rlog); mv(s, L.shgate, s.mixed, s.sgl); }
-        if (c.n_expert == 256 && k <= 16 && !route_w_only) q4k::k_route_r<<<1, 256, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, sgl, s.sg, c.n_expert + 1);
+        if (c.n_expert == 256 && k <= 16 && !route_w_only) q4k::k_route_t<<<1, 32, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, sgl, s.sg, c.n_expert + 1);
         else q4k::k_route_w<<<1, 32, 0, s.st>>>(s.rlog, c.n_expert, k, s.sel, s.ew, sgl, s.sg);
         if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) {
             // shared expert in its own launches
@@ -1259,14 +1265,21 @@ struct Q4Engine::Impl {
             case 5: gvx_launch<F, 5>(s, g); break;
             case 6: gvx_launch<F, 6>(s, g); break;
             case 7: gvx_launch<F, 7>(s, g); break;
-            default: gvx_launch<F, 8>(s, g); break;
+            case 8: gvx_launch<F, 8>(s, g); break;
+            case 9: case 10: case 11: case 12: gvx_launch<F, 12>(s, g); break;
+            default: gvx_launch<F, 16>(s, g); break;
         }
     }
     // ---------------------------------------------------------------- MTP
     // y rows (ldy) = W rows [r0, r0 + N) . x rows (ldx), M rows: GEMV kernel for a few rows, tiled GEMM otherwise
     void mm(Shard& s, const WMat& W, const float* X, int ldx, float* Y, int ldy, int M, int r0 = 0, int N = -1) {
         if (N < 0) N = W.rows - r0;
-        if (M > 8) { gemm(s, W, X, ldx, Y, ldy, M, r0, N); return; }
+        if (M > VMAX) { gemm(s, W, X, ldx, Y, ldy, M, r0, N); return; }
+        if (M > 8 && (W.fmt == q4k::WF_Q4R || W.fmt == q4k::WF_P3)) {   // verify rows past 8: two passes of k_gq
+            mm(s, W, X, ldx, Y, ldy, 8, r0, N);
+            mm(s, W, X + (size_t) 8 * ldx, ldx, Y + (size_t) 8 * ldy, ldy, M - 8, r0, N);
+            return;
+        }
         if (M > 1 && (W.fmt == q4k::WF_Q4R || W.fmt == q4k::WF_P3)) {
             q4k::GV a{};
             a.Wx = W.p + (size_t) r0 * W.rb; a.nsel = 0; a.nslot = 1; a.rows = N; a.rows_a = N; a.K = W.K;
@@ -1457,7 +1470,7 @@ struct Q4Engine::Impl {
         if (F_l != Fs_l || L.gu_fmt != L.sgu_fmt || L.dn_fmt != L.sdn_fmt) throw std::runtime_error("mixed expert shapes not supported yet");
         if (L.rsg.p && c.n_expert == 256 && k <= 16) {   // router | shared gate in one GEMV (row stride E + 1)
             mm(s, L.rsg, s.MIX, D, s.RL, c.n_expert + 1, M);
-            q4k::k_route_r<<<M, 256, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.RL + c.n_expert, s.SGM, c.n_expert + 1);
+            q4k::k_route_t<<<M, 32, 0, s.st>>>(s.RL, c.n_expert, k, s.SEL, s.EW, s.RL + c.n_expert, s.SGM, c.n_expert + 1);
         } else {
             mm(s, L.router, s.MIX, D, s.RL, c.n_expert, M);
             mm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
@@ -1922,9 +1935,15 @@ struct Q4Engine::Impl {
         const float xs = 1.f / (float) NS;
         switch (M) {
 #define UPM(K) case K: q4k::k_hc_upmix<K><<<256, 256, 0, s.st>>>(m.up.p, s.LIP, N1, lip_nsp, lip_sp, xs, s.XN4, s.MIX, D, NS, M); break;
-            UPM(1) UPM(2) UPM(3) UPM(4) UPM(5) UPM(6) UPM(7)
-            default: q4k::k_hc_upmix<8><<<256, 256, 0, s.st>>>(m.up.p, s.LIP, N1, lip_nsp, lip_sp, xs, s.XN4, s.MIX, D, NS, M); break;
+            UPM(1) UPM(2) UPM(3) UPM(4)
 #undef UPM
+            default:   // more rows: the activation once, then groups of 4 rows per decoded column
+                if (c.hc_lr != 256) throw std::runtime_error("upmix: low rank 256 only");
+                q4k::k_hc_act<<<M, 256, 0, s.st>>>(s.LIP, N1, lip_nsp, lip_sp, xs, s.HACT);
+                if (M <= 8) q4k::k_hc_upmix_g<2><<<256, 256, 0, s.st>>>(m.up.p, s.HACT, s.XN4, s.MIX, D, NS, M);
+                else if (M <= 12) q4k::k_hc_upmix_g<3><<<256, 256, 0, s.st>>>(m.up.p, s.HACT, s.XN4, s.MIX, D, NS, M);
+                else q4k::k_hc_upmix_g<4><<<256, 256, 0, s.st>>>(m.up.p, s.HACT, s.XN4, s.MIX, D, NS, M);
+                break;
         }
     }
     void hc_combine_norm(Shard& s, const Mixer& m, int M, const float* gamma) {
@@ -1935,7 +1954,7 @@ struct Q4Engine::Impl {
         const int NS = c.hc, D = c.D;
         const int N1 = m.down.rows;
         if (!normed) q4k::k_hc_norm<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
-        if (fuse && M <= 8) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
+        if (fuse && M <= VMAX) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
         mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
         mm(s, m.up, s.LI, N1, s.G4, NS * D, M);

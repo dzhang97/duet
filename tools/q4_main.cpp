@@ -161,6 +161,63 @@ int main(int argc, char** argv) {
         eng.dump_print();
         return 0;
     }
+    if (mode == "vcheck") {   // q4 vcheck model ids.txt P [reps] : verify rows vs sequential decode logits (KLD, top-1) for m = 1..max
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        const int P = std::atoi(argv[4]), reps = argc > 5 ? std::atoi(argv[5]) : 4;
+        if (!eng.has_mtp()) { std::fprintf(stderr, "no MTP layer (set Q4_MTP)\n"); return 1; }
+        if (!eng.prefill(ids.data(), P, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const int VM = eng.max_verify();
+        std::vector<float> vl((size_t) VM * V), dl((size_t) VM * V);
+        std::vector<double> la, lb;
+        int32_t am[32];
+        for (int m = 1; m <= VM; ++m) {
+            double kmax = 0, ksum = 0; int top = 0, n = 0;
+            for (int r = 0; r < reps; ++r) {
+                const int p = P + r * 37;
+                if (p + m >= (int) ids.size()) break;
+                if (!eng.save_checkpoint(0, p, err)) { std::fprintf(stderr, "ckpt: %s\n", err.c_str()); return 1; }
+                if (!eng.verify(ids.data() + p, m, p, vl.data(), am, err) || !eng.commit(1, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                int pp;
+                if (!eng.restore_checkpoint(0, pp, err)) { std::fprintf(stderr, "restore: %s\n", err.c_str()); return 1; }
+                for (int i = 0; i < m; ++i) if (!eng.decode(ids[p + i], p + i, dl.data() + (size_t) i * V, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                for (int i = 0; i < m; ++i) {
+                    log_softmax(dl.data() + (size_t) i * V, V, la); log_softmax(vl.data() + (size_t) i * V, V, lb);
+                    double kl = 0; int ia = 0, ib = 0;
+                    for (int k = 0; k < V; ++k) { kl += std::exp(la[k]) * (la[k] - lb[k]); if (la[k] > la[ia]) ia = k; if (lb[k] > lb[ib]) ib = k; }
+                    kmax = std::max(kmax, kl); ksum += kl; top += ia == ib; ++n;
+                    if (std::getenv("Q4_VROWS") && m == std::atoi(std::getenv("Q4_VROWS"))) std::printf("  rep %d row %2d kld %.2e\n", r, i, kl);
+                }
+                // back to p for the next rep's prefix: replay ids[p + m .. next p)
+                const int np = P + (r + 1) * 37;
+                for (int q = p + m; q < np && q < (int) ids.size(); ++q) if (!eng.decode(ids[q], q, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            }
+            std::printf("vcheck m=%2d: rows %3d meanKLD %.2e maxKLD %.2e top1 %d/%d\n", m, n, ksum / std::max(n, 1), kmax, top, n);
+        }
+        return 0;
+    }
+    if (mode == "vbench") {   // q4 vbench model ids.txt [reps] : verify cost per token count (verify m + commit 1)
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        const int reps = argc > 4 ? std::atoi(argv[4]) : 20;
+        if (!eng.has_mtp()) { std::fprintf(stderr, "no MTP layer (set Q4_MTP)\n"); return 1; }
+        int p = (int) ids.size();
+        if (!eng.prefill(ids.data(), p, 0, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        int32_t t = eng.last_argmax(), am[32], toks[32];
+        const int only = std::getenv("Q4_VB_ONLY") ? std::atoi(std::getenv("Q4_VB_ONLY")) : 0;
+        for (int m = 1; m <= eng.max_verify(); ++m) {
+            if (only && m != only) continue;
+            double tot = 0;
+            for (int r = 0; r < reps + 2; ++r) {
+                toks[0] = t;
+                for (int i = 1; i < m; ++i) toks[i] = ids[(p + i) % ids.size()];
+                const double r0 = now_s();
+                if (!eng.verify(toks, m, p, nullptr, am, err) || !eng.commit(1, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                if (r >= 2) tot += now_s() - r0;
+                t = am[0]; ++p;
+            }
+            std::printf("verify m=%2d: %.2f ms\n", m, 1e3 * tot / reps);
+        }
+        return 0;
+    }
     if (mode == "spec") {   // q4 spec model ids.txt n nd : greedy speculative generation (MTP drafts), ids + acceptance
         const std::vector<int32_t> ids = read_ids(argv[3]);
         const int n = argc > 4 ? std::atoi(argv[4]) : 128, nd = argc > 5 ? std::atoi(argv[5]) : 3;
