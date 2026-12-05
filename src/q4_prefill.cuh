@@ -87,6 +87,49 @@ __device__ __forceinline__ void deq16(const uint8_t* __restrict__ row, int sb, i
     }
 }
 
+// deq16 as 8 k-pairs (w[2i], w[2i + 1]) in half. WF_Q4R: header and nibbles as two 16-byte loads, nibble pairs
+// placed into half mantissas by byte permutes ((1024 + q) exactly), then (h - 1024) * ds - dm in fp16.
+template <int FMT>
+__device__ __forceinline__ void deq16h(const uint8_t* __restrict__ row, int sb, int h, __half2* out, int K) {
+    if (FMT == WF_Q4R) {
+        const int b = sb >> 3, j = sb & 7, p = j >> 1;
+        const uint4 hv = __ldg((const uint4*) (row + (size_t) (K / 256) * 128 + (size_t) b * 16));
+        const uint4 qv = __ldg((const uint4*) (row + (size_t) b * 128 + 32 * p + 16 * h));
+        const __half2 dd = *(const __half2*) &hv.x;   // (d, dmin)
+        const uint32_t s03 = hv.y, s47 = hv.z, s8b = hv.w;   // scale bytes 0..3, 4..7, 8..11
+        uint32_t sc, mn;
+        if (j < 4) { sc = (s03 >> (8 * j)) & 63; mn = (s47 >> (8 * j)) & 63; }
+        else {
+            const int jj = j - 4;
+            const uint32_t hi = (s8b >> (8 * jj)) & 0xFF;
+            sc = (hi & 0xF) | (((s03 >> (8 * jj)) >> 6 & 3) << 4);
+            mn = (hi >> 4) | (((s47 >> (8 * jj)) >> 6 & 3) << 4);
+        }
+        const float d = __low2float(dd), dmin = __high2float(dd);
+        const __half2 ds2 = __float2half2_rn(d * (float) sc), dm2 = __float2half2_rn(dmin * (float) mn);
+        const __half2 c1024 = __float2half2_rn(1024.f);
+        const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = (j & 1) ? (w[i] >> 4) & 0x0F0F0F0Fu : w[i] & 0x0F0F0F0Fu;
+            const uint32_t lo = __byte_perm(x, 0x64u, 0x4140), hi = __byte_perm(x, 0x64u, 0x4342);
+            out[2 * i] = __hfma2(__hsub2(*(const __half2*) &lo, c1024), ds2, __hneg2(dm2));
+            out[2 * i + 1] = __hfma2(__hsub2(*(const __half2*) &hi, c1024), ds2, __hneg2(dm2));
+        }
+    } else if (FMT == WF_BF16) {   // 16 bf16 = two 16-byte loads; (lo, hi) of each word is a k-pair
+        const uint4* r = (const uint4*) ((const uint16_t*) row + 32 * sb + 16 * h);
+        const uint4 v0 = __ldg(r), v1 = __ldg(r + 1);
+        const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = __floats2half2_rn(__uint_as_float(w[i] << 16), __uint_as_float(w[i] & 0xFFFF0000u));
+    } else {
+        float w16[16];
+        deq16<FMT>(row, sb, h, w16, K);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = __floats2half2_rn(w16[2 * i], w16[2 * i + 1]);
+    }
+}
+
 // Y[out(i)][n] = sum_k X[in(i)][k] W[n][k], rows i of a tile of BM, columns n of a tile of BN (256 threads: 16 x 16,
 // TM = BM / 16 rows x TN = BN / 16 columns each). Grouped (tiles != null): blockIdx.y indexes tiles[] = (expert,
 // first entry); entries list[off[e] + i] (pair ids) give out(i) = pair and in(i) = pair / in_div; W of expert e at
@@ -177,6 +220,115 @@ static __global__ void __launch_bounds__(256) k_gemm(GA a) {
 #pragma unroll
         for (int j = 0; j < TN; ++j)
             if (n0 + tx * TN + j < a.N) { if (a.accumulate) y[j] += acc[i][j]; else y[j] = acc[i][j]; }
+    }
+}
+
+// fp16, k-paired: half2 = (k, k + 1) for both operands, so one HFMA2 is two multiply-adds of the same output without
+// duplicating operands; the two lanes are summed at the flush (every FL k) into fp32. Tile 64 x 128, 256 threads:
+// warp w owns rows 8 w + [0, 8) (its A reads broadcast), lane l columns 4 l + [0, 4) (B reads contiguous).
+template <int FMT, int FL>
+static __global__ void __launch_bounds__(256) k_hgemm_kp(GA a) {
+    constexpr int BM = 64, BN = 128, KP = 16, PA = BM + 4, PB = BN + 4;
+    __shared__ __align__(16) __half2 As[KP][PA];
+    __shared__ __align__(16) __half2 Bs[KP][PB];
+    __shared__ int in_r[BM], out_r[BM];
+    const int t = threadIdx.x, lx = t & 31, wy = t >> 5;
+    const int n0 = blockIdx.x * BN;
+    const uint8_t* W = a.W;
+    int nrow;
+    if (a.tiles) {
+        if ((int) blockIdx.y >= *a.ntiles) return;
+        const int2 tl = a.tiles[blockIdx.y];
+        const int e = tl.x, st = tl.y;
+        const int cnt = a.off[e + 1] - a.off[e];
+        nrow = min(BM, cnt - st);
+        W += (size_t) e * a.mstride;
+        if (t < BM) {
+            const int pr = t < nrow ? a.list[a.off[e] + st + t] : -1;
+            out_r[t] = pr; in_r[t] = pr >= 0 ? pr / a.in_div : -1;
+        }
+    } else {
+        const int m0 = blockIdx.y * BM;
+        nrow = min(BM, a.M - m0);
+        if (t < BM) { in_r[t] = t < nrow ? m0 + t : -1; out_r[t] = in_r[t]; }
+    }
+    __syncthreads();
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+    const int ks = a.ksplit > 1 ? a.ksplit : 1;
+    const int nsb_all = a.K / 32, per = nsb_all / ks;
+    const int sb0 = blockIdx.z * per, nsb = sb0 + per;
+    float* Yz = a.Y + (size_t) blockIdx.z * a.zstride;
+    const int wr = t >> 1, wh = t & 1;
+    const bool wok = n0 + wr < a.N;
+    const uint8_t* wrow = W + (size_t) (wok ? n0 + wr : 0) * a.rb;
+    const float* xp[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) { const int i = t + 256 * q, r = i >> 3; xp[q] = in_r[r] >= 0 ? a.X + (size_t) in_r[r] * a.ldx + (i & 7) * 4 : nullptr; }
+    __half2 p[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = __float2half2_rn(0.f);
+    int since = 0;
+    for (int sb = sb0; sb < nsb; ++sb) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int i = t + 256 * q, r = i >> 3, kp = (i & 7) * 2;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (xp[q]) v = __ldg((const float4*) (xp[q] + sb * 32));
+            As[kp][r] = __floats2half2_rn(v.x, v.y); As[kp + 1][r] = __floats2half2_rn(v.z, v.w);
+        }
+        {
+            __half2 w8[8];
+            if (wok) deq16h<FMT>(wrow, sb, wh, w8, a.K);
+            else {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) w8[k] = __float2half2_rn(0.f);
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) Bs[8 * wh + k][wr] = w8[k];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kp = 0; kp < KP; ++kp) {
+            const uint4 a0 = *(const uint4*) &As[kp][wy * 8], a1 = *(const uint4*) &As[kp][wy * 8 + 4];
+            const uint4 b4 = *(const uint4*) &Bs[kp][lx * 4];
+            const __half2 av[8] = {*(const __half2*) &a0.x, *(const __half2*) &a0.y, *(const __half2*) &a0.z, *(const __half2*) &a0.w,
+                                   *(const __half2*) &a1.x, *(const __half2*) &a1.y, *(const __half2*) &a1.z, *(const __half2*) &a1.w};
+            const __half2 bv[4] = {*(const __half2*) &b4.x, *(const __half2*) &b4.y, *(const __half2*) &b4.z, *(const __half2*) &b4.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+        }
+        since += 32;
+        if (since >= FL || sb + 1 == nsb) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += __half2float(__hadd(__low2half(p[i][j]), __high2half(p[i][j])));
+                    p[i][j] = __float2half2_rn(0.f);
+                }
+            since = 0;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = wy * 8 + i;
+        if (r >= nrow) continue;
+        float* y = Yz + (size_t) out_r[r] * a.ldy + n0 + lx * 4;
+        if (n0 + lx * 4 + 3 < a.N && !a.accumulate && (a.ldy & 3) == 0 && (n0 & 3) == 0)
+            *(float4*) y = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        else
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (n0 + lx * 4 + j < a.N) { if (a.accumulate) y[j] += acc[i][j]; else y[j] = acc[i][j]; }
     }
 }
 
@@ -328,6 +480,15 @@ static __global__ void k_moe_sum(const float* __restrict__ ye, const float* __re
     out[i] = acc + ys[i];
 }
 // out = a + b
+// fp16 all-reduce halves: y = a rounded to half (pairs); out = float(a_h) + float(b_h) (identical on both GPUs)
+static __global__ void k_to_h2(const float* __restrict__ x, __half2* __restrict__ y, size_t n2) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n2) { const float2 v = ((const float2*) x)[i]; y[i] = __floats2half2_rn(v.x, v.y); }
+}
+static __global__ void k_add_h2(const __half2* __restrict__ a, const __half2* __restrict__ b, float* __restrict__ out, size_t n2) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n2) { const float2 x = __half22float2(a[i]), y = __half22float2(b[i]); ((float2*) out)[i] = make_float2(x.x + y.x, x.y + y.y); }
+}
 static __global__ void k_add_m(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];

@@ -355,7 +355,8 @@ struct Q4Engine::Impl {
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, Fs_l = 0, V_l = 0, C_l = 0, Z_l = 0;
     float* h_logits = nullptr; float* h_am = nullptr; float* h_ple = nullptr; float* h_ple_m = nullptr;
     static constexpr int IG = 64;    // prefill: tokens per sparse-attention group
-    static constexpr int GBM = 32;   // grouped expert GEMM: rows per tile
+    static constexpr int GBM = 32;   // grouped expert GEMM: rows per tile (allocation; gbm may be larger)
+    const int gbm = std::getenv("Q4_F32GEMM") ? 32 : 64;   // k_hgemm_kp tiles are 64 rows, k_gemm's 32
     int ar_k = 0;                    // prefill all-reduce counter (receive buffer parity)
     int32_t last_am = -1;
     // speculative decoding
@@ -1819,9 +1820,16 @@ struct Q4Engine::Impl {
     }
     // ---------------------------------------------------------------- prefill
     bool gemm_v1 = std::getenv("Q4_GEMM2") == nullptr;
+    // prefill GEMMs: fp16 k-paired tiles (k_hgemm_kp, FL = 32); Q4_F32GEMM=1 restores the fp32 k_gemm
+    const bool f32gemm = std::getenv("Q4_F32GEMM") != nullptr;
     template <int F> void gemm_fmt(Shard& s, const q4k::GA& a, int grid_y, bool grouped) {
+        const int z = a.ksplit > 1 ? a.ksplit : 1;
+        if (!f32gemm) {
+            const dim3 g((a.N + 127) / 128, grouped ? grid_y : (a.M + 63) / 64, z);
+            q4k::k_hgemm_kp<F, 32><<<g, 256, 0, s.st>>>(a);
+            return;
+        }
         if (gemm_v1) {
-            const int z = a.ksplit > 1 ? a.ksplit : 1;
             if (grouped) q4k::k_gemm<F, 32, 128><<<dim3((a.N + 127) / 128, grid_y, z), 256, 0, s.st>>>(a);
             else q4k::k_gemm<F, 64, 128><<<dim3((a.N + 127) / 128, grid_y, z), 256, 0, s.st>>>(a);
             return;
@@ -1862,6 +1870,8 @@ struct Q4Engine::Impl {
         a.X = X; a.ldx = ldx; a.Y = Y; a.ldy = ldy; a.M = M;
         gemm_launch(s, W.fmt, a, (M + 63) / 64, false);
     }
+    // prefill all-reduce in fp16 (both GPUs add the same two rounded halves: replicas stay identical); Q4_AR32=1: fp32
+    const bool ar16 = std::getenv("Q4_AR32") == nullptr;
     void ar_m(int M) {
         // push this GPU's partial P into the peer's receive buffer (copy stream), then OUT = P + received
         const int b = ar_k & 1;
@@ -1870,6 +1880,14 @@ struct Q4Engine::Impl {
             QCK(cudaSetDevice(s.dev));
             QCK(cudaEventRecord(s.ev_comp, s.st));
             QCK(cudaStreamWaitEvent(s.cst, s.ev_comp, 0));
+            if (ar16) {   // own half copy in the upper half of RB[b], the peer's arrives in the lower half
+                const size_t n2 = (size_t) M * c.D / 2;
+                __half2* own = (__half2*) s.RB[b] + (size_t) o.max_batch * c.D / 2;
+                q4k::k_to_h2<<<(unsigned) ((n2 + 255) / 256), 256, 0, s.st>>>(s.P, own, n2);
+                QCK(cudaEventRecord(s.ev_comp, s.st));
+                QCK(cudaStreamWaitEvent(s.cst, s.ev_comp, 0));
+                QCK(cudaMemcpyPeerAsync(p.RB[b], p.dev, own, s.dev, n2 * 4, s.cst));
+            } else
             QCK(cudaMemcpyPeerAsync(p.RB[b], p.dev, s.P, s.dev, (size_t) M * c.D * 4, s.cst));
             QCK(cudaEventRecord(s.ev_copy, s.cst));
         }
@@ -1879,7 +1897,9 @@ struct Q4Engine::Impl {
             QCK(cudaStreamWaitEvent(s.st, p.ev_copy, 0));
             QCK(cudaStreamWaitEvent(s.st, s.ev_copy, 0));
             const size_t n = (size_t) M * c.D;
-            q4k::k_add_m<<<(unsigned) ((n + 255) / 256), 256, 0, s.st>>>(s.P, s.RB[b], s.OUT, n);
+            if (ar16) q4k::k_add_h2<<<(unsigned) ((n / 2 + 255) / 256), 256, 0, s.st>>>((const __half2*) s.RB[b] + (size_t) o.max_batch * c.D / 2,
+                                                                              (const __half2*) s.RB[b], s.OUT, n / 2);
+            else q4k::k_add_m<<<(unsigned) ((n + 255) / 256), 256, 0, s.st>>>(s.P, s.RB[b], s.OUT, n);
         }
         ++ar_k;
     }
@@ -1995,9 +2015,9 @@ struct Q4Engine::Impl {
         const int np = M * k;
         QCK(cudaMemsetAsync(s.cnt, 0, (size_t) E * 4, s.st));
         q4k::k_moe_count<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cnt);
-        q4k::k_moe_scan<<<1, 256, 0, s.st>>>(s.cnt, E, GBM, s.off, s.cur, s.tiles, s.ntiles);
+        q4k::k_moe_scan<<<1, 256, 0, s.st>>>(s.cnt, E, gbm, s.off, s.cur, s.tiles, s.ntiles);
         q4k::k_moe_scatter<<<(np + 255) / 256, 256, 0, s.st>>>(s.SEL, np, s.cur, s.list);
-        const int max_tiles = np / GBM + E;
+        const int max_tiles = np / gbm + E;
         {
             q4k::GA a{};
             a.W = L.gu; a.mstride = (size_t) 2 * F_l * L.gu_rb; a.rb = L.gu_rb; a.N = 2 * F_l; a.K = D;
