@@ -352,6 +352,7 @@ struct Q4Engine::Impl {
         float* VL = nullptr; float* vam_val = nullptr; int* vam_idx = nullptr;
         float* tkv = nullptr; int* tki = nullptr;
         cudaStream_t cst = nullptr; cudaEvent_t ev_comp = nullptr, ev_copy = nullptr;
+        cudaEvent_t ev_hc[2] = {nullptr, nullptr}, ev_hy[2] = {nullptr, nullptr};   // pipelined prefill: per half
         int32_t* tok = nullptr; int* pos = nullptr; int* rdelta = nullptr;
     } sh[NG];
     int nqh_l = 0, nkv_l = 0, nkh_l = 0, nvh_l = 0, F_l = 0, Fs_l = 0, V_l = 0, C_l = 0, Z_l = 0;
@@ -931,6 +932,7 @@ struct Q4Engine::Impl {
             s.SPL = dalloc<float>(split_cap, s.bytes);
             QCK(cudaStreamCreateWithFlags(&s.cst, cudaStreamNonBlocking));
             QCK(cudaEventCreateWithFlags(&s.ev_comp, cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_copy, cudaEventDisableTiming));
+            for (int h = 0; h < 2; ++h) { QCK(cudaEventCreateWithFlags(&s.ev_hc[h], cudaEventDisableTiming)); QCK(cudaEventCreateWithFlags(&s.ev_hy[h], cudaEventDisableTiming)); }
         }
         QCK(cudaMallocHost(&h_ple_m, (size_t) o.max_batch * c.D * 4));
         ck_pos.assign(o.max_checkpoints, -1);
@@ -1928,6 +1930,55 @@ struct Q4Engine::Impl {
         }
         ++ar_k;
     }
+    // pipelined prefill (two halves of a chunk): the all-reduce split in start (fp16 copy on the copy stream) and finish
+    // (wait + add), so one half's copy runs under the other half's kernels. Half h of parity b: own rows in quarter 2 + h of
+    // RB[b], the peer's arrive in quarter h (max_batch / 2 rows each); a buffer is reused every second all-reduce of its
+    // half, after this GPU's add of the previous one (the peer's copy waits for its own compute, which waited for ours).
+    int ar_kh[2] = {0, 0};
+    void ar_start(int h, int M) {
+        const int b = ar_kh[h] & 1;
+        const size_t q4 = (size_t) o.max_batch * c.D / 4, n2 = (size_t) M * c.D / 2;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g]; Shard& p = sh[1 - g];
+            QCK(cudaSetDevice(s.dev));
+            __half2* own = (__half2*) s.RB[b] + (2 + h) * q4;
+            q4k::k_to_h2<<<(unsigned) ((n2 + 255) / 256), 256, 0, s.st>>>(s.P, own, n2);
+            QCK(cudaEventRecord(s.ev_hc[h], s.st));
+            QCK(cudaStreamWaitEvent(s.cst, s.ev_hc[h], 0));
+            QCK(cudaMemcpyPeerAsync((__half2*) p.RB[b] + h * q4, p.dev, own, s.dev, n2 * 4, s.cst));
+            QCK(cudaEventRecord(s.ev_hy[h], s.cst));
+        }
+        if (std::getenv("Q4_PIPE_SYNC")) sync_all_cst();
+    }
+    void sync_all_cst() { for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); QCK(cudaStreamSynchronize(sh[g].st)); QCK(cudaStreamSynchronize(sh[g].cst)); } }
+    void ar_finish(int h, int M) {
+        const int b = ar_kh[h] & 1;
+        const size_t q4 = (size_t) o.max_batch * c.D / 4, n2 = (size_t) M * c.D / 2;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g]; Shard& p = sh[1 - g];
+            QCK(cudaSetDevice(s.dev));
+            QCK(cudaStreamWaitEvent(s.st, p.ev_hy[h], 0));
+            QCK(cudaStreamWaitEvent(s.st, s.ev_hy[h], 0));
+            q4k::k_add_h2<<<(unsigned) ((n2 + 255) / 256), 256, 0, s.st>>>((const __half2*) s.RB[b] + (2 + h) * q4, (const __half2*) s.RB[b] + h * q4,
+                                                                          s.OUT, n2);
+        }
+        ++ar_kh[h];
+    }
+    // the prefill row buffers of s moved by r rows (r < 0: back): a half of the chunk runs the unchanged kernels
+    void shift_rows(Shard& s, long r) {
+        const long D = c.D, HD = (long) c.hc * c.D, k = c.n_used;
+        s.tok_m += r; s.X += r * D; s.R4 += r * HD; s.XN4 += r * HD; s.LI += r * (c.hc_lr + c.hc); s.G4 += r * HD; s.MIX += r * D;
+        s.P += r * D; s.OUT += r * D;
+        s.QG += r * nqh_l * 2 * c.hd; s.KK += r * nkv_l * c.hd; s.VV += r * nkv_l * c.hd; s.Q += r * nqh_l * c.hd;
+        s.Y += r * std::max(Z_l, nqh_l * c.hd);
+        s.QKV += r * C_l; s.CONV += r * C_l; s.Z += r * Z_l; s.AL += r * nvh_l; s.BE += r * nvh_l;
+        s.QN += r * nkh_l * c.dk; s.KN += r * nkh_l * c.dk; s.DB += r * nvh_l * 2;
+        if (c.idx_nh > 0) { s.IQ += r * c.idx_nh * 128; s.IK += r * 128; s.IQN += r * c.idx_nh * 128; }
+        s.RL += r * c.n_expert; s.SGL += r; s.EW += r * k; s.SGM += r; s.SEL += r * k;
+        s.GU += r * k * 2 * F_l; s.H += r * k * F_l; s.YE += r * k * D; s.GUS += r * 2 * Fs_l; s.HS += r * Fs_l; s.YS += r * D;
+        if (c.ple_layer >= 0) { s.PE += r * D; s.PK += r * HD; s.PV += r * D; s.PG += r * HD; s.PN += r * HD; }
+    }
+    const bool pipe_on = !std::getenv("Q4_PIPE") || std::atoi(std::getenv("Q4_PIPE")) != 0;
     // fused path (fuse, M <= 8): the low-rank activation and mix in k_hc_upmix, LI keeps the raw injection logits (combine
     // with hc_combine_norm, not hc_post_m)
     void upmix_m(Shard& s, const Mixer& m, int M) {
@@ -1955,12 +2006,18 @@ struct Q4Engine::Impl {
         const int N1 = m.down.rows;
         if (!normed) q4k::k_hc_norm<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
         if (fuse && M <= VMAX) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
-        mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
+        if (M > VMAX && hc_inj && m.down.fmt == q4k::WF_BF16 && N1 == c.hc_lr + NS && c.hc_lr % 128 == 0) {
+            // the low-rank rows as a GEMM of whole 128-column tiles, the NS injection rows by k_hc_inj
+            gemm(s, m.down, s.XN4, NS * D, s.LI, N1, M, 0, c.hc_lr);
+            if (NS != 4) throw std::runtime_error("k_hc_inj: 4 streams only");
+            q4k::k_hc_inj<<<(M + 7) / 8, 256, 0, s.st>>>(m.down.p, m.down.rb, s.XN4, NS * D, s.LI, N1, c.hc_lr, M);
+        } else mm(s, m.down, s.XN4, NS * D, s.LI, N1, M);
         q4k::k_hc_lo<<<(M * N1 + 255) / 256, 256, 0, s.st>>>(s.LI, c.hc_lr, N1, NS, M, m.inject);
         mm(s, m.up, s.LI, N1, s.G4, NS * D, M);
         q4k::k_hc_mix<<<(M * D + 255) / 256, 256, 0, s.st>>>(s.XN4, s.G4, s.MIX, D, NS, M);
     }
     const bool hc_fuse_m = std::getenv("Q4_HCSPLIT") == nullptr;   // prefill: combine + next norm in one kernel
+    const bool hc_inj = std::getenv("Q4_HCINJ") == nullptr || std::atoi(std::getenv("Q4_HCINJ")) != 0;   // prefill hc down: injection rows apart
     void hc_post_norm_m(Shard& s, const Mixer& m, const float* gamma, int M) {
         q4k::k_hc_combine_norm_m<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, gamma, s.XN4, c.D, c.hc, c.eps);
     }
@@ -2054,7 +2111,10 @@ struct Q4Engine::Impl {
             gemm(s, L.out, s.Y, Z_l, s.P, D, M);
         }
     }
-    void moe_m(Shard& s, Layer& L, int M) {
+    void moe_m(Shard& s, Layer& L, int M) { moe_routed(s, L, M); moe_shared(s, L, M); }
+    // routed experts of M rows -> YE (pairs t k + j); moe_shared: the shared expert and the sum into P (per row: a half of
+    // the chunk can run it on shifted rows)
+    void moe_routed(Shard& s, Layer& L, int M) {
         const int D = c.D, k = c.n_used, E = c.n_expert;
         gemm(s, L.router, s.MIX, D, s.RL, E, M);
         gemm(s, L.shgate, s.MIX, D, s.SGL, 1, M);
@@ -2081,7 +2141,9 @@ struct Q4Engine::Impl {
             a.tiles = s.tiles; a.ntiles = s.ntiles; a.off = s.off; a.list = s.list; a.in_div = 1;
             gemm_launch(s, L.dn_fmt, a, max_tiles, true);
         }
-        // shared expert
+    }
+    void moe_shared(Shard& s, Layer& L, int M) {
+        const int D = c.D, k = c.n_used;
         {
             q4k::GA a{};
             a.W = L.sgu; a.rb = q4k::wf_row_bytes(L.sgu_fmt, D); a.N = 2 * Fs_l; a.K = D;
@@ -2112,6 +2174,65 @@ struct Q4Engine::Impl {
             if (mtp) mtp_catch_m(s, M, pos0);
         }
     }
+    // prefill_core's layer loop over two halves A, B of the chunk: mixer A, [A's all-reduce | mixer B], MoE A, [A's | MoE B],
+    // ... (B's state and keys follow A's, as for consecutive chunks); the kernels are prefill_core's on shifted rows
+    void prefill_layers_pipe(int M, int pos0) {
+        int hm[2], ho[2];
+        hm[0] = std::min(M - 64, ((M / 2 + 63) / 64) * 64);
+        if (std::getenv("Q4_PIPE_A")) hm[0] = std::atoi(std::getenv("Q4_PIPE_A"));
+        hm[1] = M - hm[0]; ho[0] = 0; ho[1] = hm[0];
+        auto shift = [&](int h, int dir) { if (ho[h]) for (int g = 0; g < NG; ++g) shift_rows(sh[g], (long) dir * ho[h]); };
+        auto post_mf = [&](int l, int Mh) {   // combine of layer l's MoE output (+ the next layer's attention-side norm)
+            const bool nrm = l + 1 < c.n_layer && l + 1 != c.ple_layer;
+            for (int g = 0; g < NG; ++g) {
+                QCK(cudaSetDevice(sh[g].dev));
+                if (nrm) hc_post_norm_m(sh[g], sh[g].L[l].mf, sh[g].L[l + 1].ma.norm, Mh);
+                else hc_post_m(sh[g], sh[g].L[l].mf, Mh);
+            }
+        };
+        const int NS = c.hc, D = c.D;
+        for (int l = 0; l < c.n_layer; ++l) {
+            const bool normed = l > 0 && l != c.ple_layer;
+            for (int h = 0; h < 2; ++h) {   // mixer per half: A's all-reduce runs under B's mixer, B's under A's combine
+                shift(h, 1);
+                if (l > 0) { ar_finish(h, hm[h]); post_mf(l - 1, hm[h]); }
+                for (int g = 0; g < NG; ++g) {
+                    Shard& s = sh[g];
+                    QCK(cudaSetDevice(s.dev));
+                    if (l == c.ple_layer) {
+                        gemm(s, s.ple_key, s.PE, D, s.PK, NS * D, hm[h]);
+                        gemm(s, s.ple_val, s.PE, D, s.PV, D, hm[h]);
+                        q4k::k_ple_gate<<<hm[h], 1024, 0, s.st>>>(s.PK, s.PV, s.R4, s.ple_kn, s.ple_qn, s.ple_cn, s.PG, s.PN, D, NS, c.eps);
+                        q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.R4, NS * D, c.ple_kernel, c.ple_ngram, hm[h]);
+                    }
+                    hc_pre_m(s, s.L[l].ma, hm[h], normed);
+                    mixer_m(s, s.L[l], hm[h], pos0 + ho[h]);
+                }
+                ar_start(h, hm[h]);
+                shift(h, -1);
+            }
+            for (int h = 0; h < 2; ++h) {
+                shift(h, 1);
+                ar_finish(h, hm[h]);
+                for (int g = 0; g < NG; ++g) {
+                    QCK(cudaSetDevice(sh[g].dev));
+                    hc_post_norm_m(sh[g], sh[g].L[l].ma, sh[g].L[l].mf.norm, hm[h]);
+                    hc_pre_m(sh[g], sh[g].L[l].mf, hm[h], true);
+                }
+                shift(h, -1);
+            }
+            // routed experts over the whole chunk (full expert tiles), then shared expert + sum per half: A's all-reduce
+            // starts under B's shared expert and runs under the next layer's mixer A
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); moe_routed(sh[g], sh[g].L[l], M); }
+            for (int h = 0; h < 2; ++h) {
+                shift(h, 1);
+                for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); moe_shared(sh[g], sh[g].L[l], hm[h]); }
+                ar_start(h, hm[h]);
+                shift(h, -1);
+            }
+        }
+        for (int h = 0; h < 2; ++h) { shift(h, 1); ar_finish(h, hm[h]); post_mf(c.n_layer - 1, hm[h]); shift(h, -1); }
+    }
     void prefill_core(const int32_t* tokens, int M, int pos0) {
         const int NS = c.hc, D = c.D;
         for (int i = 0; i < M; ++i) toks[pos0 + i] = tokens[i];
@@ -2136,6 +2257,8 @@ struct Q4Engine::Impl {
             q4k::k_embed_q4k<<<M, 256, 0, s.st>>>(s.embed, s.tok_m, D, s.X, img_rows, M);
             q4k::k_hc_init<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.X, s.R4, D, NS, M);
         }
+        const bool pipe = pipe_on && ar16 && hc_fuse_m && c.D == 2048 && M >= 512;
+        if (pipe) { prefill_layers_pipe(M, pos0); return; }
         bool ma_normed = false;
         for (int l = 0; l < c.n_layer; ++l) {
             for (int g = 0; g < NG; ++g) {

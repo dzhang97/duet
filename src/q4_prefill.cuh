@@ -489,6 +489,32 @@ static __global__ void __launch_bounds__(256, 2) k_gemm2(GA a) {
 }
 
 // sum of split-K partials: y[i] = sum_z part[z zs + i] over the M x N output (ld ldy)
+// the hyper-connection down projection's injection rows (BF16 rows r0.. r0 + 4 of K) for M tokens: one warp per token,
+// lane = 8 consecutive K per step; y[m][r0 + j] (row stride ldy). The GEMM leaves them out (a 128-column tile for 4 rows).
+static __global__ void __launch_bounds__(256) k_hc_inj(const uint8_t* __restrict__ W, size_t rb, const float* __restrict__ X, int K,
+                                                     float* __restrict__ Y, int ldy, int r0, int M) {
+    const int m = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (m >= M) return;
+    const float* x = X + (size_t) m * K;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = lane * 8; k < K; k += 256) {
+        const float4 xa = *(const float4*) (x + k), xb = *(const float4*) (x + k + 4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 w = __ldg((const uint4*) (W + (size_t) (r0 + j) * rb + (size_t) k * 2));
+            acc[j] += __uint_as_float(w.x << 16) * xa.x + __uint_as_float(w.x & 0xFFFF0000u) * xa.y + __uint_as_float(w.y << 16) * xa.z +
+                      __uint_as_float(w.y & 0xFFFF0000u) * xa.w + __uint_as_float(w.z << 16) * xb.x + __uint_as_float(w.z & 0xFFFF0000u) * xb.y +
+                      __uint_as_float(w.w << 16) * xb.z + __uint_as_float(w.w & 0xFFFF0000u) * xb.w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float v = acc[j];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) Y[(size_t) m * ldy + r0 + j] = v;
+    }
+}
 static __global__ void k_sum_splits(const float* __restrict__ part, float* __restrict__ y, int M, int N, int ldy, int ks, size_t zs) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * N) return;
