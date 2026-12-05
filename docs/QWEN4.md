@@ -39,7 +39,7 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 | --- | --- | --- |
 | Decode | 41.6 t/s | 104 t/s (87 at 500k context) |
 | Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 124 t/s greedy with 1-2 drafts (`q4 spec`); through the server 104-114 t/s (greedy code), 102 (prose), ~93 (temperature 1) |
-| Prefill, 512 / 2112 / 4300 tokens | 598 t/s (pp512) | 520 / 630-640 / 667 t/s |
+| Prefill, 2112 / 4878 / 15754 / 37064 tokens | 598 t/s (pp512) | 1325 / 1442 / 1496 / 1464 t/s (before 2026-12-05: 630-640 / 667 / - / 618) |
 
 Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
 far more than Qwen3.8, so llama.cpp's own split modes disagree with each other by a lot. duet sits inside that spread:
@@ -121,7 +121,31 @@ follow-up turn from the cache. Prompt lookup drafting stops at picture placehold
 keys after a repeated phrase: an out-of-bounds embedding read); the engine now rejects out-of-vocabulary tokens in
 decode / verify.
 
-Not yet: fp16 GEMM for prefill. The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is the
+Prefill (2026-12-05; 37k-token read through the server 618 -> 1403 t/s, the q4 tool 1464). Profile at 4.9k tokens
+before: GEMMs 74 % (fp32, 2.5-5 TFLOPS), attention 10 %, GDN scan 7 %, the all-reduce waits ~12 % of the span.
+* GEMM (`k_hgemm_db`): fp16 operands as k-pairs (half2 = (k, k + 1) for X and W, so one HFMA2 is two multiply-adds of
+  one output, no operand duplication), fp32 accumulation every 32 k, 64 x 128 tiles, two shared-memory stages. Q4R and
+  BF16 rows are unpacked with 16-byte loads and byte permutes straight into half pairs ((1024 + q) as a half mantissa,
+  then (h - 1024) * ds - dm): the per-byte loads of the fp32 path were 40 % of the kernel. ~10 TFLOPS on the dense
+  shapes (fp32: 4.5). Expert tiles are 64 rows, an expert's remainder of <= 32 rows gets a 32-row tile.
+* All-reduce in fp16: P2P runs at 5.2 GB/s per direction on this board (both directions at once cost nothing extra;
+  staging through pinned host memory, Scream-P100's way, is slower here: 3.2 GB/s). Both GPUs add the same two rounded
+  halves, so the replicated residuals stay identical.
+* Sparse attention (`k_att_pf`): the prompt used the decode kernel per token (32 splits x 8 heads x 256 partials per
+  token written and merged, ~17.7 us per token and layer); now one block per (token, split of 4) over 128-key tiles:
+  scores with two keys per thread, online softmax with a warp per head, P V with each V byte unpacked once for the 8
+  heads: ~5.7 us.
+* GDN scan (`k_gdn_scan_w`): each value column of the 128 x 128 state evolves on its own, so a warp owns 4 columns and
+  reduces over row groups with shuffles (128 blocks instead of 16 heads, no block barriers per token), inputs staged
+  per 16 tokens: 5.85 -> 2.65 ms per layer and 2048-token chunk. It is now issue / latency bound (~0.7 ms is the issue
+  floor of this formulation); the chunked (WY) form would turn it into matmuls (Scream-P100 found theirs slower).
+* GDN conv computed 16 tokens per thread across the grid; the residual combine after each all-reduce also writes the
+  next mixer's normed streams.
+KLD vs llama.cpp after all of it: 4878-token chat 0.228-0.266 (fp32 0.246; the spread is this model's rounding
+amplification), 1050-token chat 0.123 (0.131), 451-token document 0.029 (0.027). Switches for the old paths:
+`Q4_F32GEMM`, `Q4_AR32`, `Q4_ATTPF=0`, `Q4_SCAN2`, `Q4_CONVSEQ`, `Q4_TILES64`, `Q4_HCSPLIT`.
+
+The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is the
 same engine with a dense FFN.
 
 llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the released GGUF: unknown pre-tokenizer
@@ -160,7 +184,15 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
    empty kernels in the decode graph: +0.15 ms), so merging kernels buys little; the time is the dependency chain
    inside each one (stage x, load weights, reduce). Levers: run independent GEMVs on parallel graph branches (a few %),
    or a persistent decode kernel that prefetches the next step's weights (large rewrite).
-2. Prefill: fp16 tiles in the GEMM (llama.cpp itself quantises activations to 8 bits), bigger expert tiles.
+2. Prefill (profile at 15.7k tokens after the 2026-12-05 work, GPU0 kernel time): GEMMs ~55 % (expert gate / up
+   alone 15 %, at ~6.5 TFLOPS against ~10 for the dense shapes), attention + indexer 12 %, GDN scan 6.5 %, hyper-
+   connection elementwise 5 %; the GPU also idles ~10 % of the span on the all-reduce. Left: the stream mix folded
+   into the up projection's epilogue, overlapping the all-reduce with the next rows' GEMM, a chunked DeltaNet scan.
+
+Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
+self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile): reading a ~36k prompt 1594 t/s there vs 1403 here
+(server, 37k; 618 before 2026-12-05), fresh writing 121 vs 105 t/s (MTP draft 4 + prompt lookup 15 there, MTP 1-2
+drafts here), edits 230 / 241 vs 200-208 t/s (lookup drafts up to 15 there, 7 here: the verify takes 8 rows).
 
 Expert offload to system RAM (asked 2026-12-03): not useful for this model. Context is not VRAM-bound: only 10 of 40
 layers keep KV, 1 KV head per GPU, so a token costs ~6 KB per GPU (8-bit KV + pooled indexer keys); at 131072

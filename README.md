@@ -352,7 +352,8 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 ## Limitations / next
 
 * Qwen4-35B-A3B (GGUF arch `qwen4exp`) runs: 104 t/s decode (llama.cpp 41.6; 87 t/s at 500k context), 104-114 t/s
-  with MTP speculation through the server (llama.cpp 48), ~660 t/s prefill (598), served as `qwen4-35b-a3b`. Q4_K /
+  with MTP speculation through the server (llama.cpp 48), 1325-1496 t/s prefill from 2k to 37k tokens (llama.cpp 598 at
+  512; fp16 GEMM tiles, one-pass sparse attention, column-split DeltaNet scan), served as `qwen4-35b-a3b`. Q4_K /
   Q6_K weights are repacked at load for a mantissa-read GEMV. Pictures via `--vision mmproj-Qwen4-35B-A3B-BF16.gguf`
   (M-RoPE positions also for the sparse-attention indexer): [docs/QWEN4.md](docs/QWEN4.md).
 
