@@ -225,9 +225,29 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
    attention 9 % (fp32, ~2.8 TFLOPS), GDN scan 6.5 % (low occupancy: 128 blocks), hyper-connection elementwise 6 %
    (at the DRAM floor for fp32 [M][4][D]; the normed streams in fp16 would halve it), indexer 5 %, MTP catch-up 1.2 %.
    Left: fp16 normed streams, the scan of half B overlapping half A's GEMMs (a second stream per half), fp16 attention.
-3. Writing: the verify path for 2-4 tokens still runs ~120 more kernels than decode (separate Q / K and QKV / Z
-   GEMVs, the GDN conv / prep / scan / out chain, slot sum, all-reduce + combine); a fused small-M verify is what MTP
-   needs to pay more than ~8 % on prose.
+   Smaller items left (each <= ~1 %): `k_hc_inj` with 4 tokens per warp (the injection weights are re-read from L2
+   per token, 240 ms at 37k); `k_idx_score_t` still converts each key half separately (keys as fp32 in shared
+   memory need 16 KB more than fits beside the queries); `k_idx_select` is latency bound (many syncs per row, not
+   atomics or the bin scan; the staged-in-shared variant was slower at 1 block per SM); the server's per-chunk calls
+   still leave the ~18 ms n-gram gather of each chunk unhidden (an engine call over the whole span with a stop
+   callback, or a gather of the next chunk on a host thread, would hide it).
+3. Writing (fresh prose 111-114 t/s vs Scream's 121): the verify path for 2-4 tokens still runs ~120 more kernels than
+   decode (separate Q / K and QKV / Z GEMVs, BE / AL as two GEMVs, the GDN conv / prep / scan / out chain, slot sum,
+   all-reduce + combine as separate launches); a 2-token verify costs 14.5 ms against 9.2 for a decode step. A
+   decode-style fused verify for M <= 4 is what MTP needs to pay more than ~8 % on prose (target: 2 tokens ~12 ms).
+   Dead ends: the one-block all-reduce + combine + norm over M rows (slower), register-blocked dense GEMV (no gain).
+   The MTP draft step costs 1.34 ms, 0.47 of it the full-vocabulary LM head.
+4. Memory: `--batch 2560` (daemon) leaves ~230 MiB per GPU at the peak of a 1024-token picture at 256k context; 3072
+   (+0.6 % more read speed, 1590-1596 t/s) does not fit a picture. fp16 normed streams (item 2) would shrink the
+   prefill buffers (~570 KB per chunk row now) and make 3072 fit; so would ~192k context.
+5. Not measured yet: prefill with the power limit raised (`sudo nvidia-smi -pl 250`; clocks sit at ~1.18-1.23 GHz of
+   1.33 under the 125 W cap, so ~+10 % expected, less for decode), and Unsloth's UD-Q4_K_XL (Q8_0 attention / GDN /
+   shared-expert matrices, IQ4_NL n-gram table: needs IQ4_NL and fast Q8_0 paths, ~1.4 GB more per GPU, a 36 GB
+   download; likely more accurate, probably slower decode).
+6. Caveat: the chunk's n-gram rows go through one pinned host buffer (`h_ple_m`) that a multi-chunk `prefill` call
+   refills while the previous chunk's upload may still be queued. Safe today only because kernel launches block once
+   the launch queue fills (checked: identical logits with a sync after every chunk); double-buffer it with an event
+   before relying on deeper host run-ahead.
 
 Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
 self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile), 2026-12-05 after the second pass, also at 125 W:
