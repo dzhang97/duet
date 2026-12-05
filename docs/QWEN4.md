@@ -37,9 +37,9 @@ The architecture previewed in Qwen3.8-Flash-Next; the GGUF architecture name is 
 
 | | llama.cpp (2026-12-03, best of `-sm layer` / `tensor`) | duet |
 | --- | --- | --- |
-| Decode | 41.6 t/s | 104 t/s (87 at 500k context) |
-| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 124 t/s greedy with 1-2 drafts (`q4 spec`); through the server 104-114 t/s (greedy code), 102 (prose), ~93 (temperature 1) |
-| Prefill, 2112 / 4878 / 15754 / 37064 tokens | 598 t/s (pp512) | 1325 / 1442 / 1496 / 1464 t/s (before 2026-12-05: 630-640 / 667 / - / 618) |
+| Decode | 41.6 t/s | 109 t/s (9.2 ms; 104 before 2026-12-05, 87 at 500k context) |
+| Decode with MTP speculation | 48 t/s (`-md mtp-...`, 3 drafts) | 119-121 t/s greedy with 1-2 drafts (`q4 spec`); server: fresh writing 111-114 t/s, edits (prompt lookup, up to 15 drafts) 251-270 t/s |
+| Prefill, 4878 / 15754 / 37064 tokens | 598 t/s (pp512) | 1550 / 1592 / 1589 t/s (`q4` tool; 1442 / 1496 / 1464 earlier on 2026-12-05, 667 / - / 618 before); server 37k read 1537 t/s, 1590 with `--batch 3072` |
 
 Accuracy (KLD of the next-token distributions vs llama.cpp `-sm tensor`): this model amplifies rounding differences
 far more than Qwen3.8, so llama.cpp's own split modes disagree with each other by a lot. duet sits inside that spread:
@@ -64,7 +64,10 @@ reproduces greedy output exactly), Qwen4 chat template (effort xhigh / high / lo
 
 Speculative decoding (2026-12-04): the MTP block from the separate `mtp-*.gguf` drafts; verification of 2-8 tokens is
 a graph-captured decode with M rows, and commit replays only the kept rows from the state saved before the round.
-Greedy speculative output is identical to plain greedy decoding (checked for 1-7 drafts); MTP acceptance matches
+Verify rows match decode to KLD ~1e-7 for up to 4 rows (`q4 vcheck`); from 5 rows the multi-row kernels sum in another
+order and isolated rows differ by 1e-4-1e-2 (a near-tied expert choice flipping), so a long greedy run can leave plain
+decoding's path at a near-tie (with 3 / 7 drafts it did after 112 / 72 tokens on a 451-token document; 1, 2 and 15
+drafts stayed identical over 256). MTP acceptance matches
 llama.cpp's (55 % vs 58 % per draft token with 3 drafts; the first draft alone ~94 % on code). A round with one draft
 costs 18.5 ms (draft ~1.1 ms, verify of 2 tokens ~17 ms) against 13 ms for one decode step: +35 % over plain decoding.
 
@@ -145,6 +148,37 @@ KLD vs llama.cpp after all of it: 4878-token chat 0.228-0.266 (fp32 0.246; the s
 amplification), 1050-token chat 0.123 (0.131), 451-token document 0.029 (0.027). Switches for the old paths:
 `Q4_F32GEMM`, `Q4_AR32`, `Q4_ATTPF=0`, `Q4_SCAN2`, `Q4_CONVSEQ`, `Q4_TILES64`, `Q4_HCSPLIT`.
 
+Verify and prefill, second pass (2026-12-05):
+* Verify up to 16 tokens (was 8): prompt-lookup rounds draft up to 15. Rows past 8 run the dense GEMVs and the LM head
+  in two passes; the hyper-connection down projection splits K 16 ways (staged rows <= 32 KB); `k_gvx` has 12 / 16-row
+  variants; `k_hc_upmix` for more than 4 rows is `k_hc_act` (the low-rank activation once per row; every one of the
+  256 blocks restaged it before, and `k_hc_upmix<5..8>` spilled 128 bytes) + `k_hc_upmix_g` (groups of 4 rows per
+  decoded column). Verify ms for 1 / 2 / 4 / 8 / 16 tokens: 11.45 / 16.64 / 21.48 / 36.84 / - -> 11.1 / 14.5 / 20.2 /
+  32.2 / 57.0. Edits (sbench: rename in a Python file, heading change in a Markdown file) 200-208 -> 251-270 t/s.
+* Expert routing `k_route_t`: one warp; the smallest of 8 group maxima bounds the 8th-largest probability, so only the
+  experts above it are ranked (the 256 x 256 comparisons of `k_route_r` ran on one SM: 10.4 -> 6.0 us, ~20 us in the
+  graph). Bitwise the same picks and weights (checked on 4096 rows with ties). Decode 9.67 -> 9.2 ms.
+* Tried without a gain: register-blocked dense GEMV (2 matrix rows per warp step, each x load used twice): the dense
+  multi-row GEMVs are within 2-4x of the fp32 FMA floor, not shared-memory bound; a one-block all-reduce + combine +
+  norm for 2-4 verify rows (decode's `k_ar_post` generalised): slower than the separate kernels.
+* Prefill pipeline: each chunk runs as two halves; the mixer per half (A's all-reduce runs under B's mixer), combine
+  + mix per half, the routed experts over the whole chunk (per-half experts doubled the 32-row remainder tiles and
+  cost more than the overlap saved), then shared expert + sum per half so A's all-reduce starts under B's.
+  `ar_start` / `ar_finish` keep per-half events and receive-buffer quarters. `Q4_PIPE=0`: the sequential loop.
+  37k 1464 -> 1554 t/s with the next item.
+* `k_hc_inj`: the hyper-connection down projection's 4 injection rows by one warp per token; the GEMM keeps the 256
+  low-rank rows (a third 128-column tile for 4 rows cost 46 % of the call). `Q4_HCINJ=0`.
+* Indexer: `k_idx_score_t` (16 query tokens staged once, a pool per thread streaming its keys; the per-token blocks
+  were all staging), `k_idx_select` with 256 threads a row (22 % faster, same keys). `Q4_IDXT=0`.
+* The n-gram rows of a chunk gathered on 8 host threads (55-70 -> 18 ms per 2048 tokens; the server calls the engine
+  per chunk, so the gather was not hidden): server 37k read 1479 -> 1540 t/s.
+* Hyper-connection up rows stored [d][stream] (the 4 gates of an output adjacent); the prefill GEMM forms the stream
+  mix in its epilogue (no gate rows written and read back). Bitwise the same outputs everywhere.
+* KLD: 4878-token chat 0.270 (top-1 87.0 %; the same test spans 0.266-0.307 across chunk sizes and split-K orders),
+  15.6k-token prompt 0.0182 (top-1 94.8 %) against 0.0195 (93.5 %) for the earlier path.
+* Chunk size: `--batch 3072` (pipeline halves of 1536) gives 37k reads of 1590-1592 t/s through the server (+3.4 %)
+  for 0.46 GiB per GPU: at 256k context with MTP and vision 0.64 GiB stays free instead of 1.09. The daemon keeps 2048.
+
 The dense Qwen4 (`ffn_gate_inp` absent, llama.cpp added the path on release day) is the
 same engine with a dense FFN.
 
@@ -184,15 +218,21 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
    empty kernels in the decode graph: +0.15 ms), so merging kernels buys little; the time is the dependency chain
    inside each one (stage x, load weights, reduce). Levers: run independent GEMVs on parallel graph branches (a few %),
    or a persistent decode kernel that prefetches the next step's weights (large rewrite).
-2. Prefill (profile at 15.7k tokens after the 2026-12-05 work, GPU0 kernel time): GEMMs ~55 % (expert gate / up
-   alone 15 %, at ~6.5 TFLOPS against ~10 for the dense shapes), attention + indexer 12 %, GDN scan 6.5 %, hyper-
-   connection elementwise 5 %; the GPU also idles ~10 % of the span on the all-reduce. Left: the stream mix folded
-   into the up projection's epilogue, overlapping the all-reduce with the next rows' GEMM, a chunked DeltaNet scan.
+2. Prefill (profile at 37k tokens after the second 2026-12-05 pass; GPU0 busy 98 % of the span): GEMMs 63 % (~10
+   TFLOPS dense, ~7.5 on the expert tiles; the fp32 flush interval is not the limit: 64 / 128 k gain 2-3 %), sparse
+   attention 9 % (fp32, ~2.8 TFLOPS), GDN scan 6.5 % (low occupancy: 128 blocks), hyper-connection elementwise 6 %
+   (at the DRAM floor for fp32 [M][4][D]; the normed streams in fp16 would halve it), indexer 5 %, MTP catch-up 1.2 %.
+   Left: fp16 normed streams, the scan of half B overlapping half A's GEMMs (a second stream per half), fp16 attention.
+3. Writing: the verify path for 2-4 tokens still runs ~120 more kernels than decode (separate Q / K and QKV / Z
+   GEMVs, the GDN conv / prep / scan / out chain, slot sum, all-reduce + combine); a fused small-M verify is what MTP
+   needs to pay more than ~8 % on prose.
 
 Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
-self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile): reading a ~36k prompt 1594 t/s there vs 1403 here
-(server, 37k; 618 before 2026-12-05), fresh writing 121 vs 105 t/s (MTP draft 4 + prompt lookup 15 there, MTP 1-2
-drafts here), edits 230 / 241 vs 200-208 t/s (lookup drafts up to 15 there, 7 here: the verify takes 8 rows).
+self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile), 2026-12-05 after the second pass, also at 125 W:
+reading a ~36k prompt 1594 t/s there vs 1537 here through the server (1590 with `--batch 3072`; 1403 in the morning),
+edits 230 / 241 vs 251-270 t/s (verify of up to 16 tokens), fresh writing 121 vs 111-114 t/s (MTP 4 drafts + prompt
+lookup there; here a 2-token verify costs 14.5 ms against 9.2 for a decode step, so MTP pays ~+8 % on prose: the
+verify path still runs unfused multi-row kernels where decode has fused ones).
 
 Expert offload to system RAM (asked 2026-12-03): not useful for this model. Context is not VRAM-bound: only 10 of 40
 layers keep KV, 1 KV head per GPU, so a token costs ~6 KB per GPU (8-bit KV + pooled indexer keys); at 131072
