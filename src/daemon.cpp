@@ -453,6 +453,7 @@ public:
             e.set("id", JV::str(m.name)); e.set("object", JV::str("model")); e.set("owned_by", JV::str("duet"));
             e.set("type", JV::str(m.kind));
             if (m.resident) e.set("resident", JV::boolean(true));
+            if (m.kind == "image") e.set("edits", JV::boolean(m.edits));   // takes /v1/images/edits
             if (m.ctx > 0) { e.set("context_length", JV::num(m.ctx)); e.set("max_model_len", JV::num(m.ctx)); }
             d.push(e);
         }

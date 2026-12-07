@@ -304,7 +304,8 @@ Every weight file, its source repository, size, licence notes and conversions: [
   Load-time settings (weights, GPU placement, `--linear-scale`) stay in `models.json`. The turbo / distilled models run
   at `--cfg-scale 1.0`, where a negative prompt has no effect; a scale above 1 doubles the steps' cost.
 * Edits (`/v1/images/edits`, `image[]` plus optional `mask`) need a model marked `"edits": true` in `models.json`: only
-  `minimax-h3-image` (its Qwen3-VL-32B encoder carries the vision tower); refer to the inputs as `<Picture 1>`,
+  `minimax-h3-image` (its Qwen3-VL-32B encoder carries the vision tower; `/v1/models` lists `"edits": true|false` on
+  every image model, so clients can pick edit-capable models from it); refer to the inputs as `<Picture 1>`,
   `<Picture 2>`, ... in the prompt (768x768 in ~2 min with the model switch). A request naming another image model gets a 400 (Z-Image-Turbo is
   text-to-image only and its worker aborts on a reference image; Qwen-Image 2.1 can edit but needs its encoder's
   vision tower, `mmproj-Qwen3VL-8B-Instruct-F16.gguf` from Qwen/Qwen3-VL-8B-Instruct-GGUF via `--llm_vision`, not
