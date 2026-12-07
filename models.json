@@ -4,7 +4,7 @@
   "worker_port": 18080,
   "server": "build/duet-server",
   "cache_dir": "cache",
-  "default": "inkling-2-mini",
+  "default": "qwen4-35b-a3b",
   "switch_idle": 20,
   "load_timeout": 900,
   "defaults": {"image": "minimax-h3-image", "video": "ltx-2.5", "stt": "qwen3-asr-0.6b", "tts": "pocket-tts"},
