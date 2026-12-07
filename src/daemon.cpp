@@ -58,6 +58,17 @@
 #include <vector>
 
 #include "audio.h"
+
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#include "third_party/stb_image.h"
 #include "http.h"
 #include "jsonv.h"
 
@@ -621,6 +632,114 @@ bool prompt_with_extra_args(std::string& prompt, const JV& over, std::string& er
     prompt += open + ex.dump() + close;
     return true;
 }
+// ---------------------------------------------------------------- masked edits (inpainting)
+// An 8-bit grayscale PNG (stored deflate blocks): the mask as sd-server reads it.
+uint32_t png_crc(const uint8_t* p, size_t n, uint32_t c) {
+    static const std::vector<uint32_t> t = [] {
+        std::vector<uint32_t> v(256);
+        for (uint32_t i = 0; i < 256; ++i) { uint32_t x = i; for (int k = 0; k < 8; ++k) x = x & 1 ? 0xedb88320u ^ (x >> 1) : x >> 1; v[i] = x; }
+        return v;
+    }();
+    for (size_t i = 0; i < n; ++i) c = t[(c ^ p[i]) & 255] ^ (c >> 8);
+    return c;
+}
+std::string png_gray(const std::vector<uint8_t>& px, int w, int h) {
+    auto be32 = [](std::string& o, uint32_t v) { for (int s = 24; s >= 0; s -= 8) o += (char) ((v >> s) & 255); };
+    auto chunk = [&](std::string& o, const char* type, const std::string& data) {
+        be32(o, (uint32_t) data.size());
+        const std::string td = std::string(type, 4) + data;
+        o += td;
+        be32(o, png_crc((const uint8_t*) td.data(), td.size(), 0xffffffffu) ^ 0xffffffffu);
+    };
+    std::string raw;
+    raw.reserve((size_t) h * (w + 1));
+    for (int y = 0; y < h; ++y) { raw += '\0'; raw.append((const char*) px.data() + (size_t) y * w, (size_t) w); }
+    std::string z = "\x78\x01";
+    uint32_t a = 1, b = 0;
+    for (unsigned char c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    for (size_t i = 0; i < raw.size() || i == 0; i += 65535) {
+        const size_t n = std::min<size_t>(65535, raw.size() - i);
+        z += (char) (i + n >= raw.size() ? 1 : 0);
+        z += (char) (n & 255); z += (char) (n >> 8); z += (char) (~n & 255); z += (char) ((~n >> 8) & 255);
+        z.append(raw, i, n);
+        if (raw.empty()) break;
+    }
+    be32(z, (b << 16) | a);
+    std::string ihdr;
+    be32(ihdr, (uint32_t) w); be32(ihdr, (uint32_t) h);
+    ihdr += std::string("\x08\x00\x00\x00\x00", 5);   // 8-bit grayscale
+    std::string o = "\x89PNG\r\n\x1a\n";
+    chunk(o, "IHDR", ihdr); chunk(o, "IDAT", z); chunk(o, "IEND", "");
+    return o;
+}
+// The edit mask, either convention, to sd-server's (white = repaint, black = keep; alpha ignored there): a mask with
+// transparency is OpenAI's (fully transparent = edit), one without is black and white (white = edit).
+bool mask_to_gray_png(const std::string& in, std::string& png, std::string& err) {
+    int w = 0, h = 0, c = 0;
+    unsigned char* p = stbi_load_from_memory((const stbi_uc*) in.data(), (int) in.size(), &w, &h, &c, 4);
+    if (!p) { err = std::string("cannot decode the mask (PNG, JPEG, BMP, GIF): ") + stbi_failure_reason(); return false; }
+    const size_t n = (size_t) w * h;
+    bool alpha = false;
+    for (size_t i = 0; i < n && !alpha; ++i) alpha = p[i * 4 + 3] != 255;
+    std::vector<uint8_t> g(n);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char* q = p + i * 4;
+        g[i] = alpha ? (q[3] == 0 ? 255 : 0) : (uint8_t) ((q[0] * 77 + q[1] * 150 + q[2] * 29) >> 8);
+    }
+    stbi_image_free(p);
+    png = png_gray(g, w, h);
+    return true;
+}
+// A masked edit: the first image repainted where the mask says, through sd-server's native job API (init_image +
+// mask_image; its OpenAI edits route takes the images as references only and refuses a mask). Works on any image
+// model: the masked area is regenerated from the prompt (strength 1 unless the request sets it), the rest kept.
+void inpaint(int fd, int port, const std::string& image, const std::string& mask_png, const std::map<std::string, std::string>& f, const JV& over) {
+    JV q = JV::obj();
+    q.set("prompt", JV::str(f.count("prompt") ? f.at("prompt") : ""));
+    q.set("init_image", JV::str(base64_encode(image)));
+    q.set("mask_image", JV::str(base64_encode(mask_png)));
+    q.set("strength", JV::real(1.0));
+    int w = 0, h = 0, c = 0;
+    const std::string size = f.count("size") ? f.at("size") : "";
+    if (size.empty() || size == "auto" || std::sscanf(size.c_str(), "%dx%d", &w, &h) != 2) {
+        if (!stbi_info_from_memory((const stbi_uc*) image.data(), (int) image.size(), &w, &h, &c)) w = h = 0;
+        w = w / 32 * 32; h = h / 32 * 32;   // the image's own size, as OpenAI's edits keep it
+    }
+    if (w >= 64 && h >= 64) { q.set("width", JV::num(w)); q.set("height", JV::num(h)); }
+    if (f.count("n")) q.set("batch_count", JV::num(std::max(1, std::min(8, std::atoi(f.at("n").c_str())))));
+    const std::string fmt = f.count("output_format") ? f.at("output_format") : "png";
+    q.set("output_format", JV::str(fmt));
+    if (f.count("output_compression")) q.set("output_compression", JV::num(std::atoi(f.at("output_compression").c_str())));
+    merge_into(q, over);
+    HttpResp resp;
+    if (!call_worker(port, "POST", "/sdcpp/v1/img_gen", "application/json", q.dump(), resp) || resp.status / 100 != 2) {
+        respond_error(fd, resp.status >= 400 ? resp.status : 503, "image worker: " + (resp.body.empty() ? std::string("unavailable") : resp.body.substr(0, 400)), "server_error");
+        return;
+    }
+    std::string job;
+    try { job = JV::parse(resp.body)["id"].str_or(""); } catch (...) {}
+    if (job.empty()) { respond_error(fd, 502, "image worker: no job id", "server_error"); return; }
+    for (const double t0 = now_s(); now_s() - t0 < 3600;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        HttpResp st;
+        if (!call_worker(port, "GET", "/sdcpp/v1/jobs/" + job, "", "", st)) { respond_error(fd, 502, "the image worker exited", "server_error"); return; }
+        JV js;
+        try { js = JV::parse(st.body); } catch (...) { continue; }
+        const std::string s = js["status"].str_or("");
+        if (s == "completed") {
+            JV data = JV::arr();
+            for (const JV& im : js["result"]["images"].a) { JV e = JV::obj(); e.set("b64_json", JV::str(im["b64_json"].str_or(""))); data.push(e); }
+            JV o = JV::obj();
+            o.set("created", JV::num((long long) std::time(nullptr)));
+            o.set("data", data);
+            o.set("output_format", JV::str(fmt));
+            respond(fd, 200, o.dump());
+            return;
+        }
+        if (s == "failed" || s == "cancelled") { respond_error(fd, 500, js["error"]["message"].str_or(s), "server_error"); return; }
+    }
+    respond_error(fd, 504, "the image job timed out", "server_error");
+}
 void handle_images(int fd, const HttpReq& r) {
     Daemon& D = *g_d;
     const std::string& ct = hdr(r, "content-type");
@@ -631,12 +750,27 @@ void handle_images(int fd, const HttpReq& r) {
         if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "bad multipart body"); return; }
         JV rq = JV::obj();
         FormPart* prompt = nullptr;
+        const FormPart *image = nullptr, *mask = nullptr;
+        std::map<std::string, std::string> f;
         for (FormPart& fp : parts) {
             if (fp.name == "model") name = fp.data;
             if (fp.name == "prompt") prompt = &fp;
-            if (fp.filename.empty()) rq.set(fp.name, JV::str(fp.data));
+            if ((fp.name == "image[]" || fp.name == "image") && !image) image = &fp;
+            if (fp.name == "mask") mask = &fp;
+            else if (fp.filename.empty() && fp.name != "image[]" && fp.name != "image") { rq.set(fp.name, JV::str(fp.data)); f[fp.name] = fp.data; }
         }
         if (!gen_overrides(rq, over, err)) { respond_error(fd, 400, err); return; }
+        if (mask && r.path == "/v1/images/edits") {
+            if (!image) { respond_error(fd, 400, "a mask needs an image to edit (image[])"); return; }
+            if (f["prompt"].empty()) { respond_error(fd, 400, "\"prompt\" is required"); return; }
+            std::string mpng;
+            if (!mask_to_gray_png(mask->data, mpng, err)) { respond_error(fd, 400, err); return; }
+            const int m = D.resolve_kind(name, "image");   // any image model: inpainting needs no reference support
+            if (m < 0) { respond_error(fd, 404, "no image model is configured"); return; }
+            const std::string img = image->data;
+            with_model(fd, m, [&](int port) { inpaint(fd, port, img, mpng, f, over); });
+            return;
+        }
         if (!over.o.empty() && prompt) {
             if (!prompt_with_extra_args(prompt->data, over, err)) { respond_error(fd, 400, err); return; }
             const std::string bnd = "duet" + rand_hex(24);

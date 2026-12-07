@@ -310,6 +310,11 @@ Every weight file, its source repository, size, licence notes and conversions: [
   text-to-image only and its worker aborts on a reference image; Qwen-Image 2.1 can edit but needs its encoder's
   vision tower, `mmproj-Qwen3VL-8B-Instruct-F16.gguf` from Qwen/Qwen3-VL-8B-Instruct-GGUF via `--llm_vision`, not
   downloaded; Krea-2 edits need a community editing LoRA as well); one naming no image model goes to `minimax-h3-image`.
+* Masked edits (`/v1/images/edits` with a `mask`) repaint the first image where the mask says and keep the rest, on
+  any image model (inpainting: the image and mask go to sd-server's own job API as `init_image` / `mask_image`; its
+  OpenAI route takes images as references only and refuses a mask). Either mask convention: with transparency it is
+  OpenAI's (fully transparent = edit), without it black and white (white = edit). Output keeps the image's size
+  (rounded down to a multiple of 32) unless `size` is given; `strength` defaults to 1 (masked area regenerated).
 * `steps` must be at least 2 (one step gives non-finite sigmas in most schedulers); `ays` fails on Z-Image-Turbo. The
   turbo models are tuned for `cfg_scale` 1 (2 already oversaturates them); raise it for Wan or undistilled models.
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video, and the
