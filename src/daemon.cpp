@@ -550,59 +550,93 @@ std::string rand_hex(int n) {
 }
 
 // ---------------------------------------------------------------- images: OpenAI images API (sd-server)
-// a cfg_scale field (JSON number or form text): finite and > 0, else an error message
-bool parse_cfg(const JV& v, double& out, std::string& err) {
-    if (v.is_num()) out = v.as_num();
-    else if (v.is_str()) {
-        char* e = nullptr;
-        out = std::strtod(v.s.c_str(), &e);
-        if (e == v.s.c_str() || *e) { err = "cfg_scale must be a number"; return false; }
-    } else { err = "cfg_scale must be a number"; return false; }
-    if (!std::isfinite(out) || out <= 0 || out > 100) { err = "cfg_scale must be in (0, 100]"; return false; }
+// Generation settings beyond OpenAI's fields, the same for images and videos (JSON values, or form text in a multipart
+// upload): negative_prompt, seed (-1 random), steps, cfg_scale, sampler, scheduler, strength, and sd_cpp_extra_args
+// (an object, or its JSON text, in sd-server's own per-request schema: hires, vae_tiling_params, cache_mode, skip-layer
+// guidance, custom_sigmas, ...). Collected into one object in sd-server's schema; a named field wins over the same key
+// in sd_cpp_extra_args.
+void merge_into(JV& dst, const JV& src) {   // deep: objects merge key by key, anything else replaces
+    for (const auto& kv : src.o) {
+        const JV* d = dst.get(kv.first);
+        if (d && d->is_obj() && kv.second.is_obj()) { JV m = *d; merge_into(m, kv.second); dst.set(kv.first, m); }
+        else dst.set(kv.first, kv.second);
+    }
+}
+bool gen_overrides(const JV& rq, JV& out, std::string& err) {
+    out = JV::obj();
+    const JV& xa = rq["sd_cpp_extra_args"];
+    if (xa.is_str() && !xa.s.empty()) {
+        try { out = JV::parse(xa.s); } catch (const std::exception& e) { err = std::string("sd_cpp_extra_args: bad JSON: ") + e.what(); return false; }
+        if (!out.is_obj()) { err = "sd_cpp_extra_args must be an object"; return false; }
+    } else if (xa.is_obj()) out = xa;
+    else if (!xa.is_null() && !xa.is_str()) { err = "sd_cpp_extra_args must be an object"; return false; }
+    struct NumField { const char* key; double lo, hi; bool integer; };
+    static const NumField nums[] = {{"seed", -1, 9007199254740991.0, true}, {"steps", 1, 1000, true},
+                                    {"cfg_scale", 0, 100, false}, {"strength", 0, 1, false}};
+    JV named = JV::obj(), sp = JV::obj(), g = JV::obj();
+    for (const NumField& nf : nums) {
+        const JV& x = rq[nf.key];
+        if (x.is_null() || (x.is_str() && x.s.empty())) continue;
+        double v = NAN;
+        if (x.is_num()) v = x.as_num();
+        else if (x.is_str()) { char* e = nullptr; v = std::strtod(x.s.c_str(), &e); if (*e) v = NAN; }
+        if (!std::isfinite(v) || v < nf.lo || v > nf.hi || (nf.integer && v != std::floor(v))) {
+            char b[160];
+            std::snprintf(b, sizeof b, "%s must be %s in [%.17g, %.17g]", nf.key, nf.integer ? "an integer" : "a number", nf.lo, nf.hi);
+            err = b;
+            return false;
+        }
+        const std::string k = nf.key;
+        if (k == "seed") named.set("seed", JV::num((long long) v));
+        else if (k == "strength") named.set("strength", JV::real(v));
+        else if (k == "steps") sp.set("sample_steps", JV::num((long long) v));
+        else g.set("txt_cfg", JV::real(v));
+    }
+    for (const char* k : {"negative_prompt", "sampler", "scheduler"}) {
+        const JV& x = rq[k];
+        if (x.is_null()) continue;
+        if (!x.is_str()) { err = std::string(k) + " must be a string"; return false; }
+        if (std::string(k) == "negative_prompt") named.set(k, x);
+        else if (!x.s.empty()) sp.set(std::string(k) == "sampler" ? "sample_method" : "scheduler", x);
+    }
+    if (!g.o.empty()) sp.set("guidance", g);
+    if (!sp.o.empty()) named.set("sample_params", sp);
+    merge_into(out, named);
     return true;
 }
-// sd-server's OpenAI image routes read neither negative_prompt nor cfg_scale: generation parameters reach them only
-// as a JSON object in the prompt, <sd_cpp_extra_args>{...}</sd_cpp_extra_args>. The fields go into that object (into
-// the client's own, when the prompt carries one; the explicit fields win).
-std::string prompt_with_extra_args(const std::string& prompt, const std::string* neg, const double* cfg) {
+// sd-server's OpenAI image routes read only OpenAI's fields; anything else reaches them as a JSON object in the prompt,
+// <sd_cpp_extra_args>{...}</sd_cpp_extra_args>. The overrides are merged into the one the client put there, if any.
+bool prompt_with_extra_args(std::string& prompt, const JV& over, std::string& err) {
     static const std::string open = "<sd_cpp_extra_args>", close = "</sd_cpp_extra_args>";
-    std::string p = prompt;
     JV ex = JV::obj();
-    const size_t i = p.find(open), k = i == std::string::npos ? std::string::npos : p.find(close, i);
+    const size_t i = prompt.find(open), k = i == std::string::npos ? std::string::npos : prompt.find(close, i);
     if (k != std::string::npos) {
-        try { ex = JV::parse(p.substr(i + open.size(), k - i - open.size())); } catch (...) { return prompt; }   // sd-server rejects it
-        if (!ex.is_obj()) return prompt;
-        p.erase(i, k + close.size() - i);
+        try { ex = JV::parse(prompt.substr(i + open.size(), k - i - open.size())); } catch (...) { ex = JV(); }
+        if (!ex.is_obj()) { err = "the prompt's <sd_cpp_extra_args> is not a JSON object"; return false; }
+        prompt.erase(i, k + close.size() - i);
     }
-    if (neg) ex.set("negative_prompt", JV::str(*neg));
-    if (cfg) {
-        JV sp = ex["sample_params"].is_obj() ? ex["sample_params"] : JV::obj();
-        JV g = sp["guidance"].is_obj() ? sp["guidance"] : JV::obj();
-        g.set("txt_cfg", JV::real(*cfg));
-        sp.set("guidance", g);
-        ex.set("sample_params", sp);
-    }
-    return p + open + ex.dump() + close;
+    merge_into(ex, over);
+    prompt += open + ex.dump() + close;
+    return true;
 }
 void handle_images(int fd, const HttpReq& r) {
     Daemon& D = *g_d;
     const std::string& ct = hdr(r, "content-type");
     std::string name, ctype = ct.empty() ? "application/json" : ct, body = r.body, err;
-    std::string neg;
-    double cfg = 0;
-    bool has_neg = false, has_cfg = false;
+    JV over;
     if (ct.find("multipart/") != std::string::npos) {
         std::vector<FormPart> parts;
         if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "bad multipart body"); return; }
+        JV rq = JV::obj();
         FormPart* prompt = nullptr;
         for (FormPart& fp : parts) {
             if (fp.name == "model") name = fp.data;
-            else if (fp.name == "prompt") prompt = &fp;
-            else if (fp.name == "negative_prompt") { neg = fp.data; has_neg = true; }
-            else if (fp.name == "cfg_scale") { if (!parse_cfg(JV::str(fp.data), cfg, err)) { respond_error(fd, 400, err); return; } has_cfg = true; }
+            if (fp.name == "prompt") prompt = &fp;
+            if (fp.filename.empty()) rq.set(fp.name, JV::str(fp.data));
         }
-        if ((has_neg || has_cfg) && prompt) {
-            prompt->data = prompt_with_extra_args(prompt->data, has_neg ? &neg : nullptr, has_cfg ? &cfg : nullptr);
+        if (!gen_overrides(rq, over, err)) { respond_error(fd, 400, err); return; }
+        if (!over.o.empty() && prompt) {
+            if (!prompt_with_extra_args(prompt->data, over, err)) { respond_error(fd, 400, err); return; }
             const std::string bnd = "duet" + rand_hex(24);
             body = build_form(bnd, parts);
             ctype = "multipart/form-data; boundary=" + bnd;
@@ -611,10 +645,11 @@ void handle_images(int fd, const HttpReq& r) {
         JV j;
         try { j = JV::parse(r.body); } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
         name = j["model"].str_or("");
-        if (j["negative_prompt"].is_str()) { neg = j["negative_prompt"].s; has_neg = true; }
-        if (!j["cfg_scale"].is_null()) { if (!parse_cfg(j["cfg_scale"], cfg, err)) { respond_error(fd, 400, err); return; } has_cfg = true; }
-        if ((has_neg || has_cfg) && j["prompt"].is_str()) {
-            j.set("prompt", JV::str(prompt_with_extra_args(j["prompt"].s, has_neg ? &neg : nullptr, has_cfg ? &cfg : nullptr)));
+        if (!gen_overrides(j, over, err)) { respond_error(fd, 400, err); return; }
+        if (!over.o.empty() && j["prompt"].is_str()) {
+            std::string p = j["prompt"].s;
+            if (!prompt_with_extra_args(p, over, err)) { respond_error(fd, 400, err); return; }
+            j.set("prompt", JV::str(p));
             body = j.dump();
         }
     }
@@ -812,29 +847,30 @@ void video_run(std::shared_ptr<Video> v, int m) {
 void handle_video_create(int fd, const HttpReq& r) {
     Daemon& D = *g_d;
     const std::string& ct = hdr(r, "content-type");
-    std::map<std::string, std::string> f;   // prompt, model, seconds, size, input_reference (data URL / base64), negative_prompt, cfg_scale
+    std::map<std::string, std::string> f;   // prompt, model, seconds, size, input_reference (data URL / base64)
+    JV rq = JV::obj();                      // the generation settings (gen_overrides)
     if (ct.find("multipart/") != std::string::npos) {
         std::vector<FormPart> parts;
         if (!parse_form(ct, r.body, parts)) { respond_error(fd, 400, "bad multipart body"); return; }
         for (const FormPart& fp : parts) {
             if (fp.name == "input_reference") f[fp.name] = "data:" + (fp.ctype.empty() ? std::string("image/png") : fp.ctype) + ";base64," + base64_encode(fp.data);
-            else f[fp.name] = fp.data;
+            else { f[fp.name] = fp.data; rq.set(fp.name, JV::str(fp.data)); }
         }
     } else {
         try {
             JV j = JV::parse(r.body);
-            for (const char* k : {"prompt", "model", "size", "input_reference", "negative_prompt"}) if (j[k].is_str()) f[k] = j[k].s;
-            if (!j["cfg_scale"].is_null()) f["cfg_scale"] = j["cfg_scale"].is_str() ? j["cfg_scale"].s : j["cfg_scale"].dump();
+            for (const char* k : {"prompt", "model", "size", "input_reference"}) if (j[k].is_str()) f[k] = j[k].s;
             if (j["seconds"].is_str()) f["seconds"] = j["seconds"].s;
             else if (j["seconds"].kind == JV::Int) f["seconds"] = std::to_string(j["seconds"].i);
             if (j["input_reference"].is_obj() && j["input_reference"]["image_url"].is_str()) f["input_reference"] = j["input_reference"]["image_url"].s;
+            rq = j;
         } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
     }
     if (f["prompt"].empty()) { respond_error(fd, 400, "\"prompt\" is required"); return; }
-    double cfg = 0;
-    if (f.count("cfg_scale")) {
+    JV over;
+    {
         std::string err;
-        if (!parse_cfg(JV::str(f["cfg_scale"]), cfg, err)) { respond_error(fd, 400, err); return; }
+        if (!gen_overrides(rq, over, err)) { respond_error(fd, 400, err); return; }
     }
     const int m = D.resolve_kind(f["model"], "video");
     if (m < 0) { respond_error(fd, 404, "no video model is configured"); return; }
@@ -858,7 +894,7 @@ void handle_video_create(int fd, const HttpReq& r) {
     const int frames = foff + (std::max(0, want - foff) + fstep - 1) / fstep * fstep;
     JV q = JV::obj();
     q.set("prompt", JV::str(v->prompt));
-    q.set("negative_prompt", JV::str(f.count("negative_prompt") ? f["negative_prompt"] : df["negative_prompt"].str_or("")));
+    q.set("negative_prompt", JV::str(df["negative_prompt"].str_or("")));
     q.set("width", JV::num(w)); q.set("height", JV::num(h));
     q.set("video_frames", JV::num(frames)); q.set("fps", JV::num(fps));
     q.set("seed", JV::num(-1));
@@ -867,12 +903,11 @@ void handle_video_create(int fd, const HttpReq& r) {
     if (df["steps"].kind == JV::Int) sp.set("sample_steps", JV::num(df["steps"].i));
     if (df["flow_shift"].kind != JV::Null) sp.set("flow_shift", JV::real(dnum("flow_shift", 0)));
     if (df["sample_method"].is_str()) sp.set("sample_method", JV::str(df["sample_method"].s));
-    // cfg_scale: the request's, else the model's default, else the worker's (--cfg-scale)
-    if (f.count("cfg_scale")) { g.set("txt_cfg", JV::real(cfg)); sp.set("guidance", g); }
-    else if (df["cfg"].kind != JV::Null) { g.set("txt_cfg", JV::real(dnum("cfg", 1.0))); sp.set("guidance", g); }
+    if (df["cfg"].kind != JV::Null) { g.set("txt_cfg", JV::real(dnum("cfg", 1.0))); sp.set("guidance", g); }
     q.set("sample_params", sp);
     if (!f["input_reference"].empty()) q.set("init_image", JV::str(f["input_reference"]));
     q.set("output_format", JV::str(df["output_format"].str_or("webm")));
+    merge_into(q, over);   // the request's settings over the model's defaults (and the worker's)
     v->req = q;
     {
         std::lock_guard<std::mutex> lk(g_vmu);
