@@ -293,7 +293,13 @@ Every weight file, its source repository, size, licence notes and conversions: [
 * Audio formats: speech comes back as `mp3` (shine encoder) or `opus` (Ogg, libopus), encoded by the daemon from the
   worker's WAV; `wav` / `pcm` (streamed) pass through. Uploads in Ogg Opus (voice notes) are decoded to 16 kHz WAV for
   the speech worker; `response_format` `text`, `verbose_json`, `srt` and `vtt` are made from its JSON.
-* Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video) returns a
+* Images take `negative_prompt` and `cfg_scale` besides the OpenAI fields (JSON or form fields, `/edits` too): sd-server's
+  OpenAI routes read neither, so the daemon moves them into the `<sd_cpp_extra_args>{...}</sd_cpp_extra_args>` object
+  sd-server reads from the prompt (merged into one the client wrote there; the explicit fields win). The turbo /
+  distilled models run at `--cfg-scale 1.0`, where a negative prompt has no effect; a scale above 1 doubles the steps'
+  cost.
+* Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video,
+  `negative_prompt`, `cfg_scale`; both default to the model's `"defaults"`, else the worker's) returns a
   job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (MP4: H.264 + AAC, remuxed by the
   daemon to a standard `+faststart` file; needs the system `ffmpeg`, which sd-server also uses to encode).
 * Measured (2x P100): MiniMax-H3-Image (20B, UD-Q4_K_XL, 6 steps, Qwen3-VL-32B Q2 encoder on the second GPU)
@@ -386,3 +392,5 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
   2.7 TFLOPS).
 * Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; no images.
 * Images are not supported.
+* Possible: steering / tunable abliteration for Qwen4 (a refusal direction projected out of each layer's output with a
+  per-request scale); researched, not started: [docs/QWEN4.md](docs/QWEN4.md) "Next" item 7.
