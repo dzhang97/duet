@@ -303,6 +303,14 @@ Every weight file, its source repository, size, licence notes and conversions: [
   prompt (merged into one the client wrote there); for videos they go over the model's `"defaults"` in the job.
   Load-time settings (weights, GPU placement, `--linear-scale`) stay in `models.json`. The turbo / distilled models run
   at `--cfg-scale 1.0`, where a negative prompt has no effect; a scale above 1 doubles the steps' cost.
+* Edits (`/v1/images/edits`, `image[]` plus optional `mask`) need a model marked `"edits": true` in `models.json`: only
+  `minimax-h3-image` (its Qwen3-VL-32B encoder carries the vision tower); refer to the inputs as `<Picture 1>`,
+  `<Picture 2>`, ... in the prompt (768x768 in ~2 min with the model switch). A request naming another image model gets a 400 (Z-Image-Turbo is
+  text-to-image only and its worker aborts on a reference image; Qwen-Image 2.1 can edit but needs its encoder's
+  vision tower, `mmproj-Qwen3VL-8B-Instruct-F16.gguf` from Qwen/Qwen3-VL-8B-Instruct-GGUF via `--llm_vision`, not
+  downloaded; Krea-2 edits need a community editing LoRA as well); one naming no image model goes to `minimax-h3-image`.
+* `steps` must be at least 2 (one step gives non-finite sigmas in most schedulers); `ays` fails on Z-Image-Turbo. The
+  turbo models are tuned for `cfg_scale` 1 (2 already oversaturates them); raise it for Wan or undistilled models.
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video, and the
   settings above) returns a
   job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (MP4: H.264 + AAC, remuxed by the

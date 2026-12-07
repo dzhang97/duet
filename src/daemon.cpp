@@ -83,6 +83,7 @@ struct Model {
     std::vector<std::string> formats = {"wav", "pcm"};       // tts: response formats the worker writes itself
     std::vector<std::pair<std::string, std::string>> env;
     bool resident = false;
+    bool edits = false;                                      // image: takes reference images (/v1/images/edits)
     int ctx = 0, port = 0;
     JV defaults;                                             // video: request defaults (size, fps, steps, cfg, ...)
 };
@@ -571,7 +572,7 @@ bool gen_overrides(const JV& rq, JV& out, std::string& err) {
     } else if (xa.is_obj()) out = xa;
     else if (!xa.is_null() && !xa.is_str()) { err = "sd_cpp_extra_args must be an object"; return false; }
     struct NumField { const char* key; double lo, hi; bool integer; };
-    static const NumField nums[] = {{"seed", -1, 9007199254740991.0, true}, {"steps", 1, 1000, true},
+    static const NumField nums[] = {{"seed", -1, 9007199254740991.0, true}, {"steps", 2, 1000, true},
                                     {"cfg_scale", 0, 100, false}, {"strength", 0, 1, false}};
     JV named = JV::obj(), sp = JV::obj(), g = JV::obj();
     for (const NumField& nf : nums) {
@@ -653,8 +654,21 @@ void handle_images(int fd, const HttpReq& r) {
             body = j.dump();
         }
     }
-    const int m = D.resolve_kind(name, "image");
+    int m = D.resolve_kind(name, "image");
     if (m < 0) { respond_error(fd, 404, "no image model is configured"); return; }
+    // edits need a model that takes reference images: a text-to-image model given one fails (Qwen-Image 2.1 without
+    // its encoder's vision tower) or takes the worker down (Z-Image asserts). A request naming such a model is refused;
+    // one naming no image model (gpt-image-1, ...) goes to the first that can edit.
+    if (r.path == "/v1/images/edits" && !D.cfg.models[m].edits) {
+        std::string can;
+        int first = -1;
+        for (size_t i = 0; i < D.cfg.models.size(); ++i)
+            if (D.cfg.models[i].kind == "image" && D.cfg.models[i].edits) { if (first < 0) first = (int) i; can += (can.empty() ? "" : ", ") + D.cfg.models[i].name; }
+        const int named = name.empty() ? -1 : D.resolve(name);
+        if (first < 0) { respond_error(fd, 400, "no configured image model can edit images"); return; }
+        if (named == m) { respond_error(fd, 400, D.cfg.models[m].name + " cannot edit images (models that can: " + can + ")"); return; }
+        m = first;
+    }
     with_model(fd, m, [&](int port) { forward(fd, port, "POST", r.path, ctype, body); });
 }
 
@@ -1150,6 +1164,7 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         M.exec = m["exec"].str_or("");
         M.health = m["health"].str_or(M.health);
         M.resident = m["resident"].truthy();
+        M.edits = m["edits"].truthy();
         for (const JV& a : m["aliases"].a) M.aliases.push_back(a.str_or(""));
         for (const JV& a : m["args"].a) M.args.push_back(a.kind == JV::Int ? std::to_string(a.i) : a.str_or(""));
         if (m["formats"].is_arr()) { M.formats.clear(); for (const JV& a : m["formats"].a) M.formats.push_back(a.str_or("")); }
