@@ -248,6 +248,36 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
    refills while the previous chunk's upload may still be queued. Safe today only because kernel launches block once
    the launch queue fills (checked: identical logits with a sync after every chunk); double-buffer it with an event
    before relying on deeper host run-ahead.
+7. Possible server feature: steering / tunable abliteration (researched 2026-12-06, not started). llama.cpp's control
+   vectors (`direction.N` F32 tensors in a GGUF, `--control-vector[-scaled]`, `--control-vector-layer-range`) are
+   additive only, fixed at load, never exposed by llama-server, and not wired into `qwen4exp.cpp` (its cvector-generator
+   would capture nothing for Qwen4: the layer output is `l_last`, `[2048, 4, T]`), so nothing produces Qwen4 vectors
+   today. Design for duet:
+   - Mode: project the refusal direction out of each sublayer's output, `out -= a (r.out) r` (Arditi et al. 2024,
+     arXiv 2406.11717), rather than llama.cpp's `x += a v`. Applied to `out` before the hyper-connection combine it is
+     exactly a weight orthogonalization scaled by `a` (linear in `a`; projecting the residual itself would compound
+     over the ~80 sublayers), and one projection covers all 4 streams, since every stream receives the same `out` with a
+     scalar weight (`k_hc_combine`). Additive mode (llama.cpp-compatible, `v` added to every stream) as an option.
+   - Where: fused into the combine kernels, which also compute the next RMS norm (a separate kernel would add ~160
+     dependent launches per token, 5-10 % of decode): `k_ar_post` (decode and the MTP block), `k_hc_combine_norm`
+     (verify), `k_hc_combine_norm_m` (prefill, pipelined or not), `k_hc_combine` (fallback). It must run on the
+     all-reduced `out`, identically on both GPUs (the streams are replicated), never on the partial sums.
+   - State: a per-layer direction table and a scale table in device memory, null pointer = off, so the captured decode
+     graphs need no recapture and the KLD gate and benchmarks stay bitwise unchanged without a vector; a per-request
+     scale is a copy to both GPUs. Estimated cost ~1 % of decode, <1 % of prefill.
+   - Getting directions: a residual dump mode (last few positions of `R4` after each layer, `q4 resid` or
+     `POST /admin/resid` through the real chat template), difference of means harmful - harmless offline, layer and
+     scale chosen with an `/admin/steer` endpoint that swaps directions at run time. Loading llama.cpp cvec GGUFs is
+     ~40 lines (`direction.N` = after layer N, 0-based) for compatibility. HF tools (Heretic etc.) need the 111 GB BF16
+     model.
+   - Server: `--steer FILE[:S]`, `--steer-mode add|ablate`, `--steer-layers A B`, a per-request `"steer": a`, and
+     `models.json` variants (an alias on the same worker that sets `steer`, no reload). The steering setting must be
+     part of every cache key (live sequence, checkpoints, parked records in memory and on disk): prefill is steered,
+     so an unsteered cached prefix must never serve a steered request or the reverse.
+   - Checks: `q4 vcheck` (decode, verify and prefill steer alike, so speculation stays exact; MTP reads the steered
+     state, acceptance to be measured), `q4 acc` with no vector (bitwise), KL on harmless prompts against `a = 0`.
+     Risks: refusal may not be one direction in Qwen4 or may sit in the `<think>` trace (directions per reasoning
+     effort), over-ablation hurts quality (limit the layer band). Estimate ~5-6 days with validation.
 
 Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
 self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile), 2026-12-05 after the second pass, also at 125 W:
