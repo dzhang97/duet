@@ -23,8 +23,8 @@
 //
 // Media: models of kind image / video / stt / tts ("kind", "exec" = the worker program, "args" with {port} and {cache},
 // optional "env", "health", "resident") serve /v1/images/*, /v1/videos (OpenAI's async video API over sd-server jobs),
-// /v1/audio/transcriptions and /v1/audio/speech. GPU media models take turns with the LLMs; resident ones (CPU speech)
-// run beside them on their own ports. The daemon converts audio: Ogg Opus uploads -> WAV, WAV speech -> MP3 / Opus.
+// /v1/audio/transcriptions and /v1/audio/speech; kind embedding (llama-server --embeddings) serves /v1/embeddings. GPU
+// media models take turns with the LLMs; resident ones (CPU speech, embeddings) run beside them on their own ports. The daemon converts audio: Ogg Opus uploads -> WAV, WAV speech -> MP3 / Opus.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -86,7 +86,7 @@ void logf(const char* fmt, ...) {
     va_end(ap);
 }
 
-// kinds: llm (duet-server), image / video (sd-server), stt (llama-server), tts (tts-server). A resident model runs all
+// kinds: llm (duet-server), image / video (sd-server), stt / embedding (llama-server), tts (tts-server). A resident model runs all
 // the time on its own port (CPU workers next to the GPU one); the others take turns on the GPUs (worker_port).
 struct Model {
     std::string name, cwd, kind = "llm", exec, health = "/health";
@@ -95,12 +95,23 @@ struct Model {
     std::vector<std::pair<std::string, std::string>> env;
     bool resident = false;
     bool edits = false;                                      // image: takes reference images (/v1/images/edits)
+    std::string prompt, instruction;                         // embedding: input template ({instruction}, {input})
+    int min_dims = 1;                                        // embedding: smallest "dimensions" it is trained for
     int ctx = 0, port = 0;
     JV defaults;                                             // video: request defaults (size, fps, steps, cfg, ...)
 };
 
+// a chat model's variant: another name for the same worker (no reload) whose requests get default fields, e.g.
+// { "name": "qwen4-35b-a3b-abliterated", "variant_of": "qwen4-35b-a3b", "request": { "steer": 1.0 } }
+struct Variant {
+    std::string name, base;
+    std::vector<std::string> aliases;
+    JV request;                                              // fields set on each request that does not set them
+};
+
 struct Config {
     std::string host = "0.0.0.0", server = "build/duet-server", cache_dir = "cache", def;
+    std::vector<Variant> variants;
     int port = 8080, worker_port = 18080;
     double switch_idle = 20, load_timeout = 900;
     std::vector<Model> models;
@@ -212,12 +223,20 @@ public:
     int loading = -1;
     std::atomic<bool> stopping{false};
 
-    int resolve(const std::string& name) const {
+    int resolve(const std::string& name) const {   // a variant's name: its base model
         for (size_t i = 0; i < cfg.models.size(); ++i) {
             if (cfg.models[i].name == name) return (int) i;
             for (const auto& a : cfg.models[i].aliases) if (a == name) return (int) i;
         }
+        if (const Variant* v = variant(name)) return resolve(v->base);
         return -1;
+    }
+    const Variant* variant(const std::string& name) const {
+        for (const Variant& v : cfg.variants) {
+            if (v.name == name) return &v;
+            for (const auto& a : v.aliases) if (a == name) return &v;
+        }
+        return nullptr;
     }
     int default_model() const {   // for chat requests naming no known model: the loaded LLM, else the default one
         if (w.model >= 0 && cfg.models[w.model].kind == "llm") return w.model;
@@ -467,6 +486,12 @@ public:
             if (m.kind == "image") e.set("edits", JV::boolean(m.edits));   // takes /v1/images/edits
             if (m.ctx > 0) { e.set("context_length", JV::num(m.ctx)); e.set("max_model_len", JV::num(m.ctx)); }
             d.push(e);
+            for (const Variant& v : cfg.variants) {
+                if (v.base != m.name) continue;
+                JV x = e;
+                x.set("id", JV::str(v.name)); x.set("variant_of", JV::str(m.name)); x.set("request", v.request);
+                d.push(x);
+            }
         }
         JV o = JV::obj();
         o.set("object", JV::str("list")); o.set("data", d);
@@ -910,6 +935,148 @@ void handle_voices(int fd, const HttpReq& r) {
     with_model(fd, m, [&](int port) { forward(fd, port, r.method, r.path, "application/json", r.body); });
 }
 
+// ---------------------------------------------------------------- embeddings: OpenAI embeddings (llama-server)
+// An instruction-aware embedder (Qwen3-VL-Embedding) reads each input inside a chat prompt - the model's "prompt" with
+// {instruction} and {input} - and the worker (--embeddings --pooling last) returns the last token's state, L2-normalized.
+// Beyond OpenAI's fields: "instruction" (the task, e.g. "Retrieve passages that answer the question."; default the
+// model's), and inputs that are objects {"text": ..., "image": data URL or base64 (or a list of them)} for a worker
+// with --mmproj. "dimensions" keeps the first n values (Matryoshka-trained) and renormalizes. Token-id inputs (what
+// some clients send after counting with OpenAI's tokenizer) mean nothing to another model's vocabulary: refused.
+bool ends_in_punct(const std::string& s) {   // the reference appends '.' to an instruction ending in a letter
+    if (s.empty()) return true;
+    const unsigned char c = (unsigned char) s.back();
+    if (c < 0x80) return std::ispunct(c) != 0;
+    size_t i = s.size() - 1;
+    while (i > 0 && ((unsigned char) s[i] & 0xC0) == 0x80) --i;
+    const std::string cp = s.substr(i);
+    for (const char* p : {"。", "！", "？", "，", "；", "：", "、", "…", "」", "』", "）", "】", "》", "”", "’", "¿", "¡", "—", "．"})
+        if (cp == p) return true;
+    return false;
+}
+void handle_embeddings(int fd, const HttpReq& r) {
+    Daemon& D = *g_d;
+    JV j;
+    try { j = JV::parse(r.body); } catch (const std::exception& e) { respond_error(fd, 400, std::string("bad JSON: ") + e.what()); return; }
+    const int m = D.resolve_kind(j["model"].str_or(""), "embedding");
+    if (m < 0) { respond_error(fd, 404, "no embedding model is configured"); return; }
+    const Model& M = D.cfg.models[m];
+    const std::string enc = j["encoding_format"].str_or("float");
+    if (enc != "float" && enc != "base64") { respond_error(fd, 400, "encoding_format must be float or base64"); return; }
+    long long dims = 0;
+    if (!j["dimensions"].is_null()) {
+        if (j["dimensions"].kind != JV::Int || j["dimensions"].i < M.min_dims) { respond_error(fd, 400, "dimensions must be an integer >= " + std::to_string(M.min_dims)); return; }
+        dims = j["dimensions"].i;
+    }
+    std::string instr = M.instruction;
+    if (!j["instruction"].is_null()) {
+        if (!j["instruction"].is_str()) { respond_error(fd, 400, "instruction must be a string"); return; }
+        instr = j["instruction"].s;
+    }
+    while (!instr.empty() && std::isspace((unsigned char) instr.back())) instr.pop_back();
+    while (!instr.empty() && std::isspace((unsigned char) instr.front())) instr.erase(0, 1);
+    if (instr.empty()) instr = M.instruction;
+    else if (!ends_in_punct(instr)) instr += '.';
+
+    const JV& in = j["input"];
+    std::vector<const JV*> items;
+    if (in.is_str() || in.is_obj()) items.push_back(&in);
+    else if (in.is_arr()) for (const JV& x : in.a) items.push_back(&x);
+    if (items.empty()) { respond_error(fd, 400, "\"input\" must be a string, an {\"text\", \"image\"} object, or a non-empty list of them"); return; }
+    if (items.size() > 2048) { respond_error(fd, 400, "at most 2048 inputs per request"); return; }
+    // the template around {input}, with the instruction in (text the user sent is not searched for placeholders)
+    auto with_instr = [&](std::string p) {
+        for (size_t q = 0; (q = p.find("{instruction}", q)) != std::string::npos; q += instr.size()) p.replace(q, 13, instr);
+        return p;
+    };
+    const size_t at = M.prompt.find("{input}");
+    const std::string pre = with_instr(M.prompt.substr(0, at)), post = with_instr(M.prompt.substr(at + 7));
+    auto fill = [&](const std::string& input) { return pre + input + post; };
+    JV wi = JV::arr();
+    for (const JV* x : items) {
+        if (x->is_num() || x->is_arr()) { respond_error(fd, 400, "token-id inputs are not supported: send text (OpenAI tokenizer ids mean nothing to " + M.name + ")"); return; }
+        if (x->is_str()) { wi.push(JV::str(fill(x->s.empty() ? "NULL" : x->s))); continue; }
+        if (!x->is_obj()) { respond_error(fd, 400, "each input must be a string or an {\"text\", \"image\"} object"); return; }
+        const JV& t = (*x)["text"];
+        const JV& im = (*x)["image"];
+        if (!t.is_null() && !t.is_str()) { respond_error(fd, 400, "input \"text\" must be a string"); return; }
+        std::vector<std::string> imgs;
+        for (const JV* e : im.is_arr() ? [&] { std::vector<const JV*> v; for (const JV& y : im.a) v.push_back(&y); return v; }()
+                                       : std::vector<const JV*>{im.is_null() ? nullptr : &im}) {
+            if (!e) continue;
+            if (!e->is_str() || e->s.empty()) { respond_error(fd, 400, "input \"image\" must be a data URL or base64 (or a list of them)"); return; }
+            // always a data: URL to the worker, which would fetch an http(s) URL itself
+            std::string s = e->s;
+            if (s.compare(0, 5, "data:") == 0) {
+                if (s.compare(0, 11, "data:image/") != 0 || s.find(";base64,") == std::string::npos) { respond_error(fd, 400, "image data URLs must be data:image/...;base64,"); return; }
+            } else {
+                const bool b64 = s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\r\n") == std::string::npos;
+                if (!b64) { respond_error(fd, 400, "input \"image\" must be a data URL or base64 (image URLs are not fetched)"); return; }
+                s = "data:image/png;base64," + s;   // the type is not read: the worker sniffs the bytes
+            }
+            imgs.push_back(std::move(s));
+        }
+        const std::string text = t.str_or("");
+        if (imgs.empty()) { wi.push(JV::str(fill(text.empty() ? "NULL" : text))); continue; }
+        // the worker's OpenAI content form: it puts its own media marker where each image part is
+        JV parts = JV::arr();
+        auto part = [&](const std::string& s) { JV p = JV::obj(); p.set("type", JV::str("text")); p.set("text", JV::str(s)); parts.push(p); };
+        part(pre);
+        for (auto& s : imgs) {
+            JV u = JV::obj(), p = JV::obj();
+            u.set("url", JV::str(std::move(s)));
+            p.set("type", JV::str("image_url")); p.set("image_url", u);
+            parts.push(p);
+        }
+        part(text + post);
+        JV o = JV::obj();
+        o.set("content", parts);
+        wi.push(o);
+    }
+    JV wreq = JV::obj();
+    wreq.set("input", wi);
+    wreq.set("encoding_format", JV::str("float"));
+    HttpResp resp;
+    bool called = false;
+    if (!with_model(fd, m, [&](int port) { called = call_worker(port, "POST", "/v1/embeddings", "application/json", wreq.dump(), resp); })) return;
+    if (!called) { respond_error(fd, 503, "embedding worker unavailable", "server_error"); return; }
+    if (resp.status != 200) { respond(fd, resp.status, resp.body, "application/json"); return; }
+    JV wr;
+    try { wr = JV::parse(resp.body); } catch (...) { respond_error(fd, 500, "embedding worker: bad response", "server_error"); return; }
+    if (wr["data"].a.size() != items.size()) { respond_error(fd, 500, "embedding worker: wrong number of embeddings", "server_error"); return; }
+    std::string out = "{\"object\":\"list\",\"model\":" + JV::str(M.name).dump() + ",\"data\":[";
+    std::vector<float> v;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const JV& d = wr["data"].a[i];
+        const JV& e = d["embedding"];
+        v.clear();
+        for (const JV& x : e.a) v.push_back((float) x.as_num());
+        if (v.empty()) { respond_error(fd, 500, "embedding worker: empty embedding", "server_error"); return; }
+        if (dims > 0) {
+            if (dims > (long long) v.size()) { respond_error(fd, 400, "dimensions must be at most " + std::to_string(v.size())); return; }
+            v.resize((size_t) dims);
+            double ss = 0;
+            for (float x : v) ss += (double) x * x;
+            const float k = ss > 0 ? (float) (1.0 / std::sqrt(ss)) : 0.f;
+            for (float& x : v) x *= k;
+        }
+        const long long idx = d["index"].kind == JV::Int ? d["index"].i : (long long) i;
+        out += (i ? ",{" : "{");
+        out += "\"object\":\"embedding\",\"index\":" + std::to_string(idx) + ",\"embedding\":";
+        if (enc == "base64") {
+            out += "\"" + base64_encode(std::string((const char*) v.data(), v.size() * sizeof(float))) + "\"";
+        } else {
+            out += "[";
+            char b[32];
+            for (size_t k = 0; k < v.size(); ++k) { std::snprintf(b, sizeof b, k ? ",%.9g" : "%.9g", v[k]); out += b; }
+            out += "]";
+        }
+        out += "}";
+    }
+    const long long pt = wr["usage"]["prompt_tokens"].as_int(0);
+    out += "],\"usage\":{\"prompt_tokens\":" + std::to_string(pt) + ",\"total_tokens\":" + std::to_string(pt) + "}}";
+    respond(fd, 200, out);
+}
+
 // ---------------------------------------------------------------- video: OpenAI videos API over sd-server's async jobs
 struct Video {
     std::string id, model, prompt, size, status = "queued", error, file, mime;
@@ -1117,10 +1284,17 @@ void handle_conn(int fd) {
             D.request_switch(m);
             respond(fd, 200, D.status().dump());
         } else {
+            HttpReq rv;   // a variant's request: its default fields added
+            const Variant* v = name.empty() ? nullptr : D.variant(name);
+            if (v) {
+                JV b = JV::parse(r.body);
+                for (const auto& kv : v->request.o) if (!b.get(kv.first)) b.set(kv.first, kv.second);
+                rv = r; rv.body = b.dump();
+            }
             auto j = std::make_shared<Job>();
             j->model = m; j->t = now_s();
             if (!D.acquire(j)) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error");
-            else { proxy(fd, r); D.release(j); }
+            else { proxy(fd, v ? rv : r); D.release(j); }
         }
     } else if (r.method == "POST" && (r.path == "/v1/images/generations" || r.path == "/v1/images/edits")) {
         handle_images(fd, r);
@@ -1128,6 +1302,8 @@ void handle_conn(int fd) {
         handle_stt(fd, r);
     } else if (r.method == "POST" && r.path == "/v1/audio/speech") {
         handle_tts(fd, r);
+    } else if (r.method == "POST" && (r.path == "/v1/embeddings" || r.path == "/embeddings")) {
+        handle_embeddings(fd, r);
     } else if (r.path == "/v1/audio/voices" || r.path.compare(0, 17, "/v1/audio/voices/") == 0) {
         handle_voices(fd, r);
     } else if (r.method == "POST" && r.path == "/v1/videos") {
@@ -1292,6 +1468,15 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
     if (j["defaults"].is_obj()) for (const auto& kv : j["defaults"].o) c.defaults[kv.first] = kv.second.str_or("");
     int next_port = c.worker_port + kGpuPorts;   // resident workers after the GPU worker's ports
     for (const JV& m : j["models"].a) {
+        if (m.get("variant_of")) {
+            Variant V;
+            V.name = m["name"].str_or(""); V.base = m["variant_of"].str_or(""); V.request = m["request"];
+            for (const JV& a : m["aliases"].a) V.aliases.push_back(a.str_or(""));
+            if (V.name.empty() || V.base.empty()) { err = "variant entries need \"name\" and \"variant_of\""; return false; }
+            if (!V.request.is_obj()) { err = V.name + ": a variant needs \"request\" (an object of request fields)"; return false; }
+            c.variants.push_back(V);
+            continue;
+        }
         Model M;
         M.name = m["name"].str_or("");
         M.cwd = m["cwd"].str_or("");
@@ -1300,6 +1485,9 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         M.health = m["health"].str_or(M.health);
         M.resident = m["resident"].truthy();
         M.edits = m["edits"].truthy();
+        M.prompt = m["prompt"].str_or("{input}");
+        M.instruction = m["instruction"].str_or("");
+        if (m["min_dimensions"].kind == JV::Int) M.min_dims = (int) std::max(1LL, m["min_dimensions"].i);
         for (const JV& a : m["aliases"].a) M.aliases.push_back(a.str_or(""));
         for (const JV& a : m["args"].a) M.args.push_back(a.kind == JV::Int ? std::to_string(a.i) : a.str_or(""));
         if (m["formats"].is_arr()) { M.formats.clear(); for (const JV& a : m["formats"].a) M.formats.push_back(a.str_or("")); }
@@ -1308,12 +1496,23 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         for (size_t i = 0; i + 1 < M.args.size(); ++i) if (M.args[i] == "--ctx") M.ctx = std::atoi(M.args[i + 1].c_str());
         if (M.name.empty() || M.args.empty()) { err = "model entries need \"name\" and \"args\""; return false; }
         if (M.kind != "llm" && M.exec.empty()) { err = M.name + ": a " + M.kind + " model needs \"exec\" (its worker program)"; return false; }
-        if (M.kind != "llm" && M.kind != "image" && M.kind != "video" && M.kind != "stt" && M.kind != "tts") { err = M.name + ": unknown kind " + M.kind; return false; }
+        if (M.kind != "llm" && M.kind != "image" && M.kind != "video" && M.kind != "stt" && M.kind != "tts" && M.kind != "embedding") { err = M.name + ": unknown kind " + M.kind; return false; }
+        if (M.kind == "embedding" && M.prompt.find("{input}") == std::string::npos) { err = M.name + ": \"prompt\" needs {input}"; return false; }
         if (M.resident && M.kind == "llm") { err = M.name + ": LLM workers cannot be resident"; return false; }
         if (M.resident) M.port = next_port++;
         c.models.push_back(M);
     }
     if (c.models.empty()) { err = "no models configured"; return false; }
+    for (const Variant& V : c.variants) {   // of a chat model named by its name (not an alias or another variant)
+        const Model* b = nullptr;
+        for (const Model& M : c.models) if (M.name == V.base) b = &M;
+        if (!b || b->kind != "llm") { err = V.name + ": variant_of must name a chat model (" + V.base + ")"; return false; }
+        for (const Model& M : c.models) {
+            bool dup = M.name == V.name;
+            for (const auto& a : M.aliases) dup = dup || a == V.name;
+            if (dup) { err = V.name + ": a variant cannot share a model's name"; return false; }
+        }
+    }
     // the server path and cache dir are relative to the config file's directory
     std::string dir = path.find('/') == std::string::npos ? "." : path.substr(0, path.find_last_of('/'));
     if (char* rp = ::realpath(dir.c_str(), nullptr)) { dir = rp; std::free(rp); }   // workers chdir before exec: absolute paths
@@ -1406,6 +1605,11 @@ int main(int argc, char** argv) {
                     std::string al;
                     for (const auto& a : M.aliases) al += " " + a;
                     logf("  %s [%s%s]%s%s", M.name.c_str(), M.kind.c_str(), M.resident ? ", resident" : "", al.empty() ? "" : " | aliases:", al.c_str());
+                }
+                for (const Variant& V : D.cfg.variants) {
+                    std::string al;
+                    for (const auto& a : V.aliases) al += " " + a;
+                    logf("  %s [variant of %s: %s]%s%s", V.name.c_str(), V.base.c_str(), V.request.dump().c_str(), al.empty() ? "" : " | aliases:", al.c_str());
                 }
             } else if (cmd == "image" || cmd == "video" || cmd == "say" || cmd == "transcribe") {
                 std::string line(buf);

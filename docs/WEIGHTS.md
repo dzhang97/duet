@@ -69,6 +69,16 @@ The ggml-org TTS GGUFs (for llama.cpp's own `llama-tts`) are a different format 
 pockettts.cpp / qwentts.cpp, which bring OpenAI-compatible servers). Kokoro is not supported by llama.cpp-p100.
 `llama-server` transcription answers JSON only; the daemon makes `text` / `verbose_json` / `srt` / `vtt`.
 
+## Embeddings
+
+| Model | Files (source) | Engine | Measured |
+| --- | --- | --- | --- |
+| `qwen3-vl-embedding-2b` (CPU, resident) | `media/embed/Qwen3-VL-Embedding-2B-Q8_0.gguf` (1.8 GB) + `mmproj-Qwen3-VL-Embedding-2B-F16.gguf` (0.8 GB), converted here from `Qwen/Qwen3-VL-Embedding-2B` at `9f2f7e7` (Apache-2.0; `model.safetensors` SHA-256 `c73fa9ca...` matches the repo's LFS id) with llama.cpp-p100's `convert_hf_to_gguf.py` (`bbad6fcfb`, `--outtype q8_0`; `--mmproj --outtype f16`) | llama.cpp-p100 `llama-server --embeddings --pooling last`, `CUDA_VISIBLE_DEVICES=` | ~100 tokens/s (6 cores), 0.25 s a short text, 4 s an image (512x384); vs. the transformers reference (bf16): cosine 0.997-0.999 on text, 0.996 on images |
+
+Qwen3-VL-Embedding (January 2026) is the newest open-weight Qwen embedder; the newer `qwen3.7-text-embedding` is
+API-only. Its tokenizer appends `<|endoftext|>` and the model pools that last token; the converter keeps this as
+`add_eos_token`, which llama-server honours for text and image prompts alike.
+
 ## Disk
 
 About 160 GB under `media/` (2026-12-03), including the 26 GB LTX-2.5 BF16 encoder kept for re-conversion.

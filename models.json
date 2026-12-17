@@ -7,7 +7,7 @@
   "default": "qwen4-35b-a3b",
   "switch_idle": 20,
   "load_timeout": 900,
-  "defaults": {"image": "minimax-h3-image", "video": "ltx-2.5", "stt": "qwen3-asr-0.6b", "tts": "pocket-tts"},
+  "defaults": {"image": "minimax-h3-image", "video": "ltx-2.5", "stt": "qwen3-asr-0.6b", "tts": "pocket-tts", "embedding": "qwen3-vl-embedding-2b"},
   "models": [
     { "name": "inkling-2-mini", "aliases": ["inkling"],
       "args": ["--model", "../models/Inkling-2-Mini/Inkling-2-Mini-SQ-20.strata", "--tokenizer", "../models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf", "--ctx", "131072", "--batch", "2048", "--checkpoints", "4", "--park-mb", "4096", "--park-min", "1024", "--vision", "../models/Inkling-2-Mini/Inkling-2-Mini-Vision.strata"] },
@@ -42,6 +42,9 @@
       "args": ["-m", "Qwen3-ASR-1.7B-Q8_0.gguf", "--mmproj", "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", "--host", "127.0.0.1", "--port", "{port}", "-ngl", "99", "-c", "8192"] },
     { "name": "pocket-tts", "aliases": ["tts"], "kind": "tts", "resident": true, "cwd": "../models/media/audio", "exec": "../pockettts.cpp/build/tts-server",
       "args": ["--model", "pocket-tts-english_2026-09-Q8_0.gguf", "--voices", "pocket-tts-english_2026-09-voices.gguf", "--device", "CPU", "--port", "{port}", "--alias", "pocket-tts"] },
+    { "name": "qwen3-vl-embedding-2b", "aliases": ["embed", "embedding"], "kind": "embedding", "resident": true, "cwd": "../models/media/embed", "exec": "../llama.cpp-p100/build-opt/bin/llama-server", "env": {"CUDA_VISIBLE_DEVICES": ""},
+      "prompt": "<|im_start|>system\n{instruction}<|im_end|>\n<|im_start|>user\n{input}<|im_end|>\n<|im_start|>assistant\n", "instruction": "Represent the user's input.", "min_dimensions": 64,
+      "args": ["-m", "Qwen3-VL-Embedding-2B-Q8_0.gguf", "--mmproj", "mmproj-Qwen3-VL-Embedding-2B-F16.gguf", "--embeddings", "--pooling", "last", "--host", "127.0.0.1", "--port", "{port}", "-t", "6", "-c", "8192", "-b", "8192", "-ub", "8192"] },
     { "name": "qwen3-tts", "aliases": ["tts-gpu"], "kind": "tts", "cwd": "../models/media/audio", "exec": "../qwentts.cpp/build/tts-server",
       "args": ["--model", "qwen-talker-1.7b-customvoice-Q8_0.gguf", "--codec", "qwen-tokenizer-12hz-Q8_0.gguf", "--device", "CUDA0", "--port", "{port}", "--alias", "qwen3-tts"] },
     { "name": "qwen3-tts-clone", "aliases": ["tts-clone"], "kind": "tts", "cwd": "../models/media/audio", "exec": "../qwentts.cpp/build/tts-server",

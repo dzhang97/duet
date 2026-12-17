@@ -229,6 +229,9 @@ disk-bound).
   `GET /v1/daemon/status` shows the loaded model and the queue per model.
 * The worker gets SIGTERM if the daemon dies (even `kill -9`), so it still saves its cache; a daemon started meanwhile
   waits for that worker to exit before loading. Stopping the daemon saves the loaded model's cache.
+* Variants: an entry `{"name": ..., "variant_of": MODEL, "request": {...}}` is another name for a chat model's worker
+  (no reload when switching between them) whose requests get the `"request"` fields they do not set themselves;
+  `/v1/models` lists it after its model with `variant_of` and `request`.
 
 ## Pictures
 
@@ -275,12 +278,13 @@ Every weight file, its source repository, size, licence notes and conversions: [
 | `POST /v1/videos`, `GET /v1/videos/{id}`, `/content` | `ltx-2.5` (default: LTX-2.5 distilled, video + audio), `minimax-h3` (HyperFlow H3 Flash, video + audio), `wan2.2-ti2v-5b` | `sd-server` (its async jobs) | GPUs |
 | `POST /v1/audio/transcriptions` | `qwen3-asr-0.6b` (default), `qwen3-asr-1.7b` | llama.cpp `llama-server` | CPU (resident) / GPUs |
 | `POST /v1/audio/speech`, `/v1/audio/voices` | `pocket-tts` (default, 27 voices), `qwen3-tts` (9 named speakers), `qwen3-tts-clone` (registered voices) | pockettts.cpp / qwentts.cpp `tts-server` | CPU (resident) / GPUs |
+| `POST /v1/embeddings` | `qwen3-vl-embedding-2b` (text and images, 2048 dimensions) | llama.cpp `llama-server --embeddings` | CPU (resident) |
 
 * A request naming a model of the endpoint's kind gets it; any other name (`whisper-1`, `tts-1`, `gpt-image-1`, ...)
   gets the kind's default (`"defaults"` in `models.json`). GPU models take turns with the LLMs exactly like LLMs do
   (the loaded model's queue first, `switch_idle`, `load MODEL` in the terminal): the LLM worker stops (saving its
-  cache) and the media worker gets both GPUs. Resident models (`"resident": true`, the CPU speech models) run all the
-  time next to whatever holds the GPUs, so voice turns never swap models.
+  cache) and the media worker gets both GPUs. Resident models (`"resident": true`, the CPU speech and embedding
+  models) run all the time next to whatever holds the GPUs, so voice turns and embeddings never swap models.
 * Testing from the daemon's terminal (each runs in the background, through the same queue as API clients; files
   land in `cache/out/`, the path is printed):
 
@@ -315,6 +319,16 @@ Every weight file, its source repository, size, licence notes and conversions: [
   OpenAI route takes images as references only and refuses a mask). Either mask convention: with transparency it is
   OpenAI's (fully transparent = edit), without it black and white (white = edit). Output keeps the image's size
   (rounded down to a multiple of 32) unless `size` is given; `strength` defaults to 1 (masked area regenerated).
+* Embeddings: OpenAI's request (`input`: a string or a list, `dimensions`, `encoding_format` `float` / `base64`)
+  returns unit-length vectors. Qwen3-VL-Embedding reads each input inside a chat prompt whose system turn is a task
+  instruction (the model's `"prompt"` template in `models.json`, with `{instruction}` and `{input}`); set it per
+  request with `"instruction"` (default `Represent the user's input.`). Qwen reports 1-5 % better retrieval with a
+  task-specific one on the query side, e.g. `"Retrieve passages that answer the question."`, with documents embedded
+  under the default. An input may also be `{"text": ..., "image": <data URL or base64, or a list>}`; image URLs are
+  not fetched. `dimensions` (64-2048) keeps the first values and renormalizes (the model is Matryoshka-trained).
+  Token-id inputs are refused: clients that count tokens with OpenAI's tokenizer send ids (LangChain's
+  `OpenAIEmbeddings` does unless `check_embedding_ctx_length=False`), which mean nothing to another vocabulary. Inputs
+  up to 8192 tokens; ~100 tokens/s on the CPU (a short query in 0.25 s, an image in ~4 s), 3.7 GB of RAM idle.
 * `steps` must be at least 2 (one step gives non-finite sigmas in most schedulers); `ays` fails on Z-Image-Turbo. The
   turbo models are tuned for `cfg_scale` 1 (2 already oversaturates them); raise it for Wan or undistilled models.
 * Video: `POST /v1/videos` (`prompt`, `seconds`, `size`, optional `input_reference` image for image-to-video, and the
@@ -340,7 +354,8 @@ Every weight file, its source repository, size, licence notes and conversions: [
 
 Declare duet once as a named provider (its models with their context and vision), then point the media tools at it.
 Model names are duet's; any other name gets the kind's default. `/v1/models` lists the chat models plus the image /
-video ones typed `image` / `video`, which Hermes keeps out of its chat model picker; the speech models are picked by
+video ones typed `image` / `video`, which Hermes keeps out of its chat model picker (and the embedding one, typed
+`embedding`); the speech models are picked by
 name below (all models: `GET /v1/daemon/models`).
 
 ```yaml
