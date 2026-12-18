@@ -209,6 +209,35 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 * MTP: `[rms(embed(next)) repeated per stream ; rms(h) per stream] -> eh_proj` (4096 -> 2048 per stream), one HC
   attention + MoE block, its own head mixer, shared LM head; the next draft step reads its 4-stream residual.
 
+## Long context (checked 2026-12-18)
+
+Decode logits vs llama.cpp (upstream 2026-12-03, `-sm tensor`, f16 KV) on 512 assistant tokens of a real 199k-token
+Hermes conversation, `q4 acc` against `llref` built on the Qwen4 llama.cpp (the `llref` in `build/` links
+llama.cpp-p100, which has no Qwen4; llama.cpp needs `LLREF_UBATCH=512` at 168k to fit):
+
+| Window starts at | mean KLD | p99 KLD | top-1 | PPL llama.cpp / duet |
+| --- | --- | --- | --- | --- |
+| 70,275 | 0.0041 | 0.053 | 98.8 % | 1.3013 / 1.3018 |
+| 119,205 | 0.0339 | 0.489 | 94.0 % | 1.9403 / 1.9818 |
+| 168,599 | 0.0046 | 0.049 | 98.2 % | 1.3149 / 1.3188 |
+
+So nothing degrades with position (8-bit KV, the multi-block top-k past 8k, rope at 168k). Caveat for such tests: the
+model predicts only its own turns well. On the same conversation (positions 15k-21k) assistant tokens score PPL 2.1,
+system / tool-schema text 200 and tool results ~4000 (top-1 20-28 %, `<|endoftext|>` often the argmax), in llama.cpp
+as in duet; even the template's own "You may call one or more functions..." scores 0 % top-1 right after
+`<|im_start|>system\n`. README text alone scores PPL 7-9.5; `<|im_start|>system\n` in front of it 34. KLD windows
+must therefore sit on assistant text (the 4k / 32k windows on tool text gave KLD 0.5-0.8 with PPL ~2000 on both sides).
+
+The looping seen with Hermes (reasoning that repeats "Making the call." / "I'm providing the answer now." without
+ever closing `</think>`) is the model: on the 197k-token prompt that once ran 65,040 tokens to the context limit, 2 of 3
+samples (temperature 1.0, top-k 20) looped within 16k tokens, and it is no better at 70k (the same question with 127k
+tokens of older history removed: 4 of 6 samples still reasoning at 4096 tokens, vs 3 of 6 at 197k) or with
+`presence_penalty` 1.5 (5 of 6). The server's reasoning guard ends such loops (README, "Reasoning loops"): with it,
+4 of 4 samples of that prompt finished (two closed by the guard at 10-12k reasoning tokens, then a correct answer or
+a sensible tool call; two finished on their own), and none of 6 unrelated long-reasoning prompts (code with a review
+pass, number theory, primes, an itinerary, a red-black tree trace, a recurrence) triggered it.
+`q4 nll` (prefill, then decode with per-bucket NLL / top-1, `Q4_VERBOSE` per token) is the tool for such checks.
+
 ## Fixed 2026-12-17: prefill chunks of 2-17 tokens used stale hyper-connection coefficients
 
 Since c1d19ee (2026-12-05) `hc_pre_m` took the verify path's fused small-row route (`hc_down` + `upmix_m`) for any

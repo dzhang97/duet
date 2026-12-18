@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <random>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace duet {
@@ -129,13 +130,38 @@ inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_dr
     return k;
 }
 
+// OpenAI presence / frequency penalties: logit -= presence (token generated before) + frequency * (times generated).
+// Counts cover the tokens generated in this request (not the prompt), as OpenAI and vLLM count them; a verify round
+// adds its accepted drafts while it scores the rows after them.
+struct Penalties {
+    std::unordered_map<int32_t, int> cnt;
+    void add(int32_t t) { if (t >= 0) ++cnt[t]; }
+    void sub(int32_t t) { auto it = cnt.find(t); if (it != cnt.end() && --it->second == 0) cnt.erase(it); }
+};
 struct SampleParams {
     double temperature = 0.6, top_p = 0.95, min_p = 0.0; int top_k = 0; uint64_t seed = 0; bool has_seed = false;
     double steer = 0.0;   // steering scale for the whole request (prompt and generation; engines with a steering file)
+    double presence = 0.0, frequency = 0.0;
+    Penalties* pen = nullptr;   // the request's generated-token counts (set by the generation loop)
+    bool penalized() const { return pen && (presence != 0.0 || frequency != 0.0); }
 };
+// logits with the penalties applied (the input itself when there is nothing to apply)
+inline const float* penalize(const float* logits, int n, const SampleParams& sp) {
+    if (!sp.penalized() || sp.pen->cnt.empty()) return logits;
+    thread_local std::vector<float> buf;
+    buf.assign(logits, logits + n);
+    for (const auto& [t, c] : sp.pen->cnt)
+        if (t < n) buf[t] -= (float) (sp.presence + sp.frequency * c);
+    return buf.data();
+}
+inline int32_t argmax_pen(const float* logits, int n, const SampleParams& sp) {
+    const float* x = penalize(logits, n, sp);
+    return (int32_t) (std::max_element(x, x + n) - x);
+}
 
 // filtered next-token distribution (temperature, top_k, min_p, top_p), sorted by probability, normalised
 inline void filtered_probs(const float* logits, int n, const SampleParams& sp, std::vector<std::pair<int32_t, double>>& out) {
+    logits = penalize(logits, n, sp);
     const int k = sp.top_k > 0 ? std::min(sp.top_k, n) : std::min(n, 1024);
     std::vector<int32_t> idx(n);
     for (int i = 0; i < n; ++i) idx[i] = i;
@@ -173,7 +199,7 @@ inline int32_t sample_from(const std::vector<std::pair<int32_t, double>>& d, std
     return last;
 }
 inline int32_t sample(const float* logits, int n, const SampleParams& sp, std::mt19937_64& rng) {
-    if (sp.temperature <= 0.0) return (int32_t) (std::max_element(logits, logits + n) - logits);
+    if (sp.temperature <= 0.0) return argmax_pen(logits, n, sp);
     std::vector<std::pair<int32_t, double>> d;
     filtered_probs(logits, n, sp, d);
     return sample_from(d, rng);
@@ -185,11 +211,22 @@ inline int32_t sample(const float* logits, int n, const SampleParams& sp, std::m
 // target's (filtered) sampling distribution.
 inline int accept_round(int nd, const int32_t* drafts, const int32_t* argmax, const float* rows, int vocab, const SampleParams& sp,
                         std::mt19937_64& rng, int32_t& out_next) {
+    // row k follows drafts[0, k): those count for its penalties while the round is scored
+    struct Undo { const SampleParams& sp; const int32_t* d; int n = 0; ~Undo() { if (sp.penalized()) for (int i = 0; i < n; ++i) sp.pen->sub(d[i]); } } undo{sp, drafts};
+    auto accepted = [&](int k) { if (sp.penalized()) { sp.pen->add(drafts[k]); undo.n = k + 1; } };
     if (sp.temperature <= 0.0) {
-        int k = 0;
-        while (k < nd && drafts[k] == argmax[k]) ++k;
-        out_next = argmax[k];
-        return k;
+        if (!sp.penalized()) {
+            int k = 0;
+            while (k < nd && drafts[k] == argmax[k]) ++k;
+            out_next = argmax[k];
+            return k;
+        }
+        for (int k = 0; k <= nd; ++k) {   // the penalised argmax of each row
+            const int32_t a = argmax_pen(rows + (size_t) k * vocab, vocab, sp);
+            if (k == nd || drafts[k] != a) { out_next = a; return k; }
+            accepted(k);
+        }
+        return nd;
     }
     std::vector<std::pair<int32_t, double>> d;
     for (int k = 0; k <= nd; ++k) {
@@ -198,7 +235,7 @@ inline int accept_round(int nd, const int32_t* drafts, const int32_t* argmax, co
         double p = 0;
         for (const auto& x : d) if (x.first == drafts[k]) { p = x.second; break; }
         std::uniform_real_distribution<double> U(0.0, 1.0);
-        if (p > 0 && U(rng) < p) continue;
+        if (p > 0 && U(rng) < p) { accepted(k); continue; }
         out_next = sample_from(d, rng, drafts[k]);
         return k;
     }
@@ -238,11 +275,12 @@ inline int accept_round_q(int nd, const int32_t* drafts, const std::vector<std::
                           const float* rows, int vocab, const SampleParams& sp, std::mt19937_64& rng, int32_t& out_next) {
     std::vector<std::pair<int32_t, double>> d, r;
     std::uniform_real_distribution<double> U(0.0, 1.0);
+    struct Undo { const SampleParams& sp; const int32_t* d; int n = 0; ~Undo() { if (sp.penalized()) for (int i = 0; i < n; ++i) sp.pen->sub(d[i]); } } undo{sp, drafts};
     for (int k = 0; k <= nd; ++k) {
         filtered_probs(rows + (size_t) k * vocab, vocab, sp, d);
         if (k == nd) { out_next = sample_from(d, rng); return k; }
         const double px = prob_of(d, drafts[k]), qx = prob_of(q[k], drafts[k]);
-        if (qx > 0 && U(rng) * qx < px) continue;
+        if (qx > 0 && U(rng) * qx < px) { if (sp.penalized()) { sp.pen->add(drafts[k]); undo.n = k + 1; } continue; }
         r.clear();
         double tot = 0;
         for (const auto& x : d) { const double v = x.second - prob_of(q[k], x.first); if (v > 0) { r.emplace_back(x.first, v); tot += v; } }

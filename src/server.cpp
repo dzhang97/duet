@@ -1,10 +1,11 @@
 // server.cpp - duet-server: OpenAI-compatible HTTP API for the duet engine with prefix reuse.
 //
 //   POST /v1/chat/completions   (messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, stop,
+//                                presence_penalty, frequency_penalty,
 //                                reasoning_effort)
 //   POST /v1/responses          — OpenAI Responses API (input items, function tools, reasoning items, streaming events,
 //                                previous_response_id)
-//   POST /v1/completions        (raw prompt; special-token strings are recognised)
+//   POST /v1/completions        (raw prompt: a string, special-token strings recognised, or token ids)
 //   GET  /v1/models, /health
 //
 // Prefix reuse: the engine holds one live sequence. A request whose prompt extends the live tokens only prefills the
@@ -40,7 +41,10 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "chat.h"
@@ -107,6 +111,8 @@ public:
     Tokenizer tk;
     std::string model_name = "inkling-2-mini";
     SampleParams defaults;
+    bool loop_guard = true;     // end reasoning that has turned into a loop (ThinkGuard)
+    int reasoning_budget = -1;  // end reasoning at this many tokens (-1: no limit)
     int max_ctx = 0, vocab = 0;
     std::mutex mu;   // one request on the engine at a time
     // pictures
@@ -431,11 +437,11 @@ public:
                    std::string& err) {
         const int pos = (int) live_.size();
         int32_t drafts[16], am[16];
-        const bool greedy = sp.temperature <= 0.0;
+        const bool greedy = sp.temperature <= 0.0 && !sp.penalized();   // penalised argmax: from the rows
         if (!greedy) vrows.resize((size_t) (nd + 1) * vocab);
         const double t0 = now_s();
         last_nd = nd;
-        if (!greedy && !lk && draft_topk_k > 0 && engp->can_draft_topk()) return spec_step_sampled(anchor, nd, sp, rng, emitted, err);
+        if (sp.temperature > 0.0 && !lk && draft_topk_k > 0 && engp->can_draft_topk()) return spec_step_sampled(anchor, nd, sp, rng, emitted, err);
         if (lk) {
             int32_t toks[16]; toks[0] = anchor;
             for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
@@ -831,6 +837,8 @@ SampleParams parse_sampling(const JV& req) {
     if (req["min_p"].is_num()) sp.min_p = req["min_p"].as_num();
     if (req["top_k"].is_num()) sp.top_k = (int) req["top_k"].as_int();
     if (req["seed"].is_num()) { sp.seed = (uint64_t) req["seed"].as_int(); sp.has_seed = true; }
+    if (req["presence_penalty"].is_num()) sp.presence = std::max(-2.0, std::min(2.0, req["presence_penalty"].as_num()));
+    if (req["frequency_penalty"].is_num()) sp.frequency = std::max(-2.0, std::min(2.0, req["frequency_penalty"].as_num()));
     if (const JV* st = req.get("steer"); st && !st->is_null()) sp.steer = st->is_num() ? st->as_num() : std::nan("");   // non-number: rejected in prepare
     return sp;
 }
@@ -865,23 +873,132 @@ JV timings_json(const PrepStats& ps, int completion, double gen_ms, int drafted,
     return t;
 }
 
+// ---------------------------------------------------------------- reasoning guard
+// Qwen4 can get stuck inside <think> on long agent conversations: it says it will answer ("Making the call.", "I'm
+// providing the answer now.") and repeats that for tens of thousands of tokens without emitting </think> (65k tokens
+// until the context was full; 2 of 3 samples of that prompt within 16k). The engine follows llama.cpp there (KLD vs
+// llama.cpp 0.005 at 168k), so this is the model. The guard ends such reasoning the way Qwen's thinking-budget recipe
+// does (an early-exit sentence and </think>), and the model writes its answer. A loop, checked every 64 tokens once the
+// reasoning has 2048: in the last 6000 characters, >= 20 % of the text is in lines that already occurred twice in the
+// reasoning, or in the last 2048 tokens >= 35 % of the 16-token spans occur for the third time or more. Third
+// occurrences, so that rewriting a draft once does not count. Measured on 25 samples of those prompts: ordinary
+// reasoning <= 0.08 / 0.18, a long but progressing deliberation 0.14 / 0.18, loops 0.27-1.0 / 0.12-0.80.
+// --reasoning-budget N ends any reasoning the same way after N tokens.
+struct ThinkGuard {
+    static constexpr int MIN_TOK = 2048, EVERY = 64, NG = 16, NG_W = 2048;
+    static constexpr size_t LINE_W = 6000;
+    static constexpr double LINE_FRAC = 0.20, NG_FRAC = 0.35;
+    const Tokenizer& tk;
+    int32_t open = -1, close = -1;
+    bool in_think = false, pending = false, fired = false, loop_on = true;
+    int budget = -1;
+    std::vector<int32_t> think;    // reasoning tokens so far
+    std::string text;              // and their text
+    std::vector<int32_t> inject;   // the closing tokens
+    std::string why;               // "loop" / "budget" once fired
+    int fired_at = 0;
+    ThinkGuard(const Tokenizer& tk_, const std::vector<int32_t>& prompt, bool loop, int budget_) : tk(tk_), loop_on(loop), budget(budget_) {
+        open = tk.special("<think>"); close = tk.special("</think>");
+        if (open < 0 || close < 0 || (!loop_on && budget < 0)) return;
+        // thinking: the prompt ends with <think> (Qwen4: "<think>reasoning</think>answer") or "<think>\n" (Qwen3.5 / 3.8:
+        // "<think>\nreasoning\n</think>\n\nanswer"); not with "<think></think>" (reasoning off)
+        bool glued = false;
+        for (size_t k = prompt.size(); k > 0 && k + 3 > prompt.size(); --k) {
+            if (prompt[k - 1] == close) break;
+            if (prompt[k - 1] == open) { in_think = true; glued = k == prompt.size(); break; }
+        }
+        const char* exit = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.";
+        inject = encode_with_specials(tk, std::string(exit) + (glued ? "</think>" : "\n</think>\n\n"));
+    }
+    static std::string_view trim(std::string_view l) {
+        while (!l.empty() && (l.front() == ' ' || l.front() == '\t' || l.front() == '\r')) l.remove_prefix(1);
+        while (!l.empty() && (l.back() == ' ' || l.back() == '\t' || l.back() == '\r')) l.remove_suffix(1);
+        return l;
+    }
+    template <class F> static void lines(std::string_view t, F f) {
+        size_t a = 0;
+        while (a < t.size()) {
+            size_t b = t.find('\n', a);
+            if (b == std::string_view::npos) b = t.size();
+            const std::string_view l = trim(t.substr(a, b - a));
+            if (!l.empty()) f(l);
+            a = b + 1;
+        }
+    }
+    // share of the last LINE_W characters in lines seen at least twice before
+    double line_frac() const {
+        if (text.size() < LINE_W) return 0;
+        const std::string_view all(text), head = all.substr(0, text.size() - LINE_W), win = all.substr(text.size() - LINE_W);
+        std::unordered_map<std::string_view, int> cnt;
+        lines(head, [&](std::string_view l) { ++cnt[l]; });
+        size_t tot = 0, rep = 0;
+        lines(win, [&](std::string_view l) { tot += l.size(); if (cnt[l]++ >= 2) rep += l.size(); });
+        return tot ? (double) rep / tot : 0;
+    }
+    // share of the NG-token spans of the last NG_W tokens that occur for the third time or more in that window
+    double ngram_frac() const {
+        const size_t n0 = think.size() - NG_W;
+        std::unordered_map<uint64_t, int> cnt;
+        cnt.reserve(NG_W * 2);
+        int rep = 0;
+        for (size_t i = n0; i + NG <= think.size(); ++i) {
+            uint64_t h = 1469598103934665603ull;
+            for (int j = 0; j < NG; ++j) { h ^= (uint32_t) think[i + j]; h *= 1099511628211ull; }
+            if (cnt[h]++ >= 2) ++rep;
+        }
+        return (double) rep / (NG_W - NG + 1);
+    }
+    // an emitted token
+    void after(int32_t t) {
+        if (!in_think) return;
+        if (t == close) { in_think = false; pending = false; return; }
+        think.push_back(t);
+        if (fired || pending) return;
+        if (loop_on) text += tk.decode(t);
+        const int n = (int) think.size();
+        if (budget >= 0 && n >= budget) { pending = true; why = "budget"; }
+        else if (loop_on && n >= MIN_TOK && n % EVERY == 0 && (line_frac() >= LINE_FRAC || ngram_frac() >= NG_FRAC)) { pending = true; why = "loop"; }
+    }
+    // the closing tokens, once, when due
+    bool take(std::vector<int32_t>& out) {
+        if (!pending || fired || !in_think) return false;
+        pending = false; fired = true; fired_at = (int) think.size();
+        out = inject;
+        return true;
+    }
+};
+
 // generation loop shared by both endpoints. on_token(tok) returns false to stop (client gone / stop string).
 struct GenResult { int n = 0; std::string finish = "stop"; double ms = 0; std::string err; int drafted = 0, accepted = 0; };
 template <class F>
-GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const SampleParams& sp, F on_token) {
+GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const SampleParams& sp_req, F on_token, ThinkGuard* guard = nullptr) {
     GenResult R;
+    Penalties pen;
+    SampleParams sp = sp_req;
+    sp.pen = &pen;
     std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
-    const bool greedy = sp.temperature <= 0.0;
+    const bool greedy = sp.temperature <= 0.0 && !sp.penalized();   // penalties need the logits, also for argmax
     int32_t tok = sample(logits.data(), S.vocab, sp, rng);
     S.smode = greedy ? 0 : 1;
     S.pol().soften(0.25); S.lpol[0].soften(0.25); S.lpol[1].soften(0.25);
     const double t0 = now_s();
-    std::vector<int32_t> em;
+    std::vector<int32_t> em, forced;
+    size_t nforced = 0;
     for (;;) {
         ++R.n;
+        pen.add(tok);
+        if (guard) guard->after(tok);
         if (!on_token(tok)) break;
         if (R.n >= max_tokens || g_stopping) { R.finish = "length"; break; }
         if ((int) S.live_size() + 1 >= S.max_ctx) { R.finish = "length"; break; }
+        // the reasoning guard: tok (emitted, not decoded yet) is followed by the closing tokens, one plain step each
+        if (guard && nforced == forced.size() && guard->take(forced)) nforced = 0;
+        if (nforced < forced.size()) {
+            int32_t am = -1;
+            if (!S.step(tok, nullptr, am, R.err)) break;
+            tok = forced[nforced++];
+            continue;
+        }
         // draft length: bounded by the remaining budget and context (the drafter block needs 8 free positions)
         const int room = std::min(max_tokens - R.n, S.max_ctx - (int) S.live_size() - 8);
         int32_t lk[SpecPolicy::ND_MAX + 1]; bool lookup = false;
@@ -892,6 +1009,8 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
             bool go = true;
             for (size_t i = 0; i + 1 < em.size(); ++i) {
                 ++R.n;
+                pen.add(em[i]);
+                if (guard) guard->after(em[i]);
                 if (!on_token(em[i])) { go = false; break; }
                 if (R.n >= max_tokens) { R.finish = "length"; go = false; break; }
             }
@@ -971,11 +1090,14 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
         ev.clear();
         return go;
     };
+    ThinkGuard guard(S.tk, prompt, S.loop_guard, S.reasoning_budget);
     out.R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
         const bool more = cs.feed(tok, ev);
         const bool go = handle_events();
         return more && go;
-    });
+    }, &guard);
+    if (guard.fired) std::fprintf(stderr, "[duet-server] %s: reasoning ended after %d tokens (%s)\n", label, guard.fired_at,
+                                  guard.why == "loop" ? "it had turned into a loop" : "reasoning budget");
     cs.flush(ev);
     handle_events();
     emit_content("", true);
@@ -984,9 +1106,21 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     char pic[160] = "";
     if (ps.pics) std::snprintf(pic, sizeof pic, " [%d picture%s, %d tokens; %d encoded in %.0f ms]", ps.pics, ps.pics > 1 ? "s" : "", ps.pic_tokens, ps.encoded, ps.enc_ms);
-    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
+    // the sampling settings when the request changed the defaults
+    std::string smp;
+    {
+        const SampleParams& d = g_svc->defaults;
+        char b[160];
+        if (sp.temperature != d.temperature || sp.top_p != d.top_p || sp.top_k != d.top_k || sp.min_p != d.min_p || sp.presence != d.presence ||
+            sp.frequency != d.frequency) {
+            std::snprintf(b, sizeof b, " [temp %.2f top_p %.2f top_k %d min_p %.2f presence %.2f frequency %.2f]", sp.temperature, sp.top_p, sp.top_k,
+                          sp.min_p, sp.presence, sp.frequency);
+            smp = b;
+        }
+    }
+    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s%s | gen %d in %.0f ms (%.1f t/s)%s | %s\n",
                  label, ps.prompt, ps.cached, ps.unparked ? (ps.point ? (ps.from_disk ? " from disk, restore point" : " from host, restore point") : ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
-                 pic, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
+                 pic, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), smp.c_str(), out.finish.c_str());
     return true;
 }
 // ---------------------------------------------------------------- pictures in requests
@@ -1502,8 +1636,15 @@ void handle_responses(int fd, const JV& req) {
 // ---------------------------------------------------------------- /v1/completions (raw prompt)
 void handle_completion(int fd, const JV& req) {
     Service& S = *g_svc;
-    if (!req["prompt"].is_str()) { respond_error(fd, 400, "prompt must be a string"); return; }
-    const std::vector<int32_t> prompt = encode_with_specials(S.tk, req["prompt"].s);
+    // a string (special-token strings recognised) or an array of token ids
+    std::vector<int32_t> prompt;
+    if (req["prompt"].is_str()) prompt = encode_with_specials(S.tk, req["prompt"].s);
+    else if (req["prompt"].is_arr() && !req["prompt"].a.empty()) {
+        for (const JV& x : req["prompt"].a) {
+            if (!x.is_num() || x.as_int() < 0 || x.as_int() >= S.vocab) { respond_error(fd, 400, "prompt: token ids must be in [0, vocab)"); return; }
+            prompt.push_back((int32_t) x.as_int());
+        }
+    } else { respond_error(fd, 400, "prompt must be a string or an array of token ids"); return; }
     const bool stream = req["stream"].truthy();
     int max_tokens = req["max_tokens"].is_num() ? (int) req["max_tokens"].as_int() : 256;
     const SampleParams sp = parse_sampling(req);
@@ -1529,6 +1670,7 @@ void handle_completion(int fd, const JV& req) {
         JV arr = JV::arr(); arr.push(ch); c.set("choices", arr);
         return c;
     };
+    ThinkGuard guard(S.tk, prompt, S.loop_guard, S.reasoning_budget);   // a prompt that ends inside <think>
     GenResult R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
         if (S.fmt->is_end(S.tk, tok)) return false;
         pending += S.tk.decode(tok);
@@ -1549,7 +1691,9 @@ void handle_completion(int fd, const JV& req) {
         }
         if (stream && !out.empty() && !sse.event(chunk(out, nullptr).dump())) return false;
         return !stopped;
-    });
+    }, &guard);
+    if (guard.fired) std::fprintf(stderr, "[duet-server] completion: reasoning ended after %d tokens (%s)\n", guard.fired_at,
+                                  guard.why == "loop" ? "it had turned into a loop" : "reasoning budget");
     const std::string finish = stopped ? "stop" : R.finish;
     if (stream) {
         JV c = chunk("", finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
@@ -1654,6 +1798,10 @@ int main(int argc, char** argv) {
         else if (a == "--top-p") { svc->defaults.top_p = std::atof(next().c_str()); user_topp = true; }
         else if (a == "--top-k") { svc->defaults.top_k = std::atoi(next().c_str()); user_topk = true; }
         else if (a == "--min-p") { svc->defaults.min_p = std::atof(next().c_str()); user_minp = true; }
+        else if (a == "--presence-penalty") svc->defaults.presence = std::atof(next().c_str());
+        else if (a == "--no-loop-guard") svc->loop_guard = false;
+        else if (a == "--reasoning-budget") svc->reasoning_budget = std::atoi(next().c_str());
+        else if (a == "--frequency-penalty") svc->defaults.frequency = std::atof(next().c_str());
         else if (a == "--no-spec") spec = false;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
@@ -1664,7 +1812,9 @@ int main(int argc, char** argv) {
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
                              "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--points-mb MB] [--cache-dir DIR] [--park-disk-gb N]\n"
                              "                   [--vision Inkling-2-Mini-Vision.strata | mmproj.gguf] [--vision-max-tokens N]\n"
-                             "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n"
+                             "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P]\n"
+                             "                   [--presence-penalty X] [--frequency-penalty X] [--reasoning-budget N] [--no-loop-guard]\n"
+                             "                   [--no-spec]\n"
                              "                   [--steer EDIT.safetensors [--steer-scale S]]   (Qwen4: per-request \"steer\")\n");
         return 2;
     }
@@ -1742,8 +1892,9 @@ int main(int argc, char** argv) {
       std::vector<double> ts;
       for (int i = 0; i < 9; ++i) { const double t = now_s(); if (!svc->step(am, nullptr, am, err)) break; ts.push_back(now_s() - t); }
       if (!ts.empty()) { std::sort(ts.begin(), ts.end()); svc->dpol[0].t_plain = svc->dpol[1].t_plain = ts[ts.size() / 2]; } }
-    std::fprintf(stderr, "[duet-server] sampling defaults: temp %.2f top_p %.2f top_k %d min_p %.2f, chat format %s\n",
-                 svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->fmt->name());
+    std::fprintf(stderr, "[duet-server] sampling defaults: temp %.2f top_p %.2f top_k %d min_p %.2f presence %.2f frequency %.2f, chat format %s\n",
+                 svc->defaults.temperature, svc->defaults.top_p, svc->defaults.top_k, svc->defaults.min_p, svc->defaults.presence, svc->defaults.frequency,
+                 svc->fmt->name());
 
     svc->batch_ = batch;
     // pictures: the vision tower (weights in pinned host memory, encoded on a GPU per picture)

@@ -3,6 +3,8 @@
 //   q4 bench <model.gguf> [n_tokens]                  decode speed
 //   q4 gen   <model.gguf> <ids.txt> [n]               greedy continuation of the ids (prints ids)
 //   q4 dump  <model.gguf> <ids.txt> <out.bin> [first] decode logits of ids[first..] in the reference format (q4 acc / cmp)
+//   q4 nll   <model.gguf> <ids.txt> [first] [bucket]  prefill ids[0, first), decode the rest: NLL / top-1 of the next token
+//                                                    per bucket of positions (Q4_VERBOSE: every token)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -119,6 +121,27 @@ int main(int argc, char** argv) {
                     "prompt %.1f s (%.1f t/s), eval %.1f s\n",
                     first, n, kld_sum / n, p99, kld_max, 100.0 * top1 / n, std::exp(nll_ref / n), std::exp(nll_got / n), nonfinite,
                     t1 - t0, first / (t1 - t0), now_s() - t1);
+        return 0;
+    }
+    if (mode == "nll") {   // q4 nll model ids.txt first [bucket] : prefill ids[0, first), decode the rest; NLL of the next token per bucket
+        const std::vector<int32_t> ids = read_ids(argv[3]);
+        const int first = argc > 4 ? std::atoi(argv[4]) : 0, bucket = argc > 5 ? std::atoi(argv[5]) : 256;
+        if (first > 0 && !eng.prefill(ids.data(), first, 0, nullptr, err)) { std::fprintf(stderr, "prefill: %s\n", err.c_str()); return 1; }
+        std::vector<double> lg;
+        double s = 0, tot = 0; int hit = 0, n = 0, ntot = 0, eot = 0;
+        for (int p = first; p + 1 < (int) ids.size(); ++p) {
+            if (!eng.decode(ids[p], p, logits.data(), err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+            log_softmax(logits.data(), V, lg);
+            const int am = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+            s -= lg[ids[p + 1]]; hit += am == ids[p + 1]; eot += am == 248044; ++n;
+            if (std::getenv("Q4_VERBOSE")) std::printf("  pos %d: next %d nll %.2f argmax %d (p %.3f)\n", p, ids[p + 1], -lg[ids[p + 1]], am, std::exp(lg[am]));
+            if (n == bucket || p + 2 == (int) ids.size()) {
+                std::printf("[q4 nll] pos %d-%d: meanNLL %.3f PPL %.2f top1 %.1f%% argmax-eot %d\n", p + 1 - n, p, s / n, std::exp(s / n), 100.0 * hit / n, eot);
+                std::fflush(stdout);
+                tot += s; ntot += n; s = 0; hit = 0; n = 0; eot = 0;
+            }
+        }
+        std::printf("[q4 nll] all %d: PPL %.2f\n", ntot, std::exp(tot / ntot));
         return 0;
     }
     if (mode == "dump") {   // q4 dump model ids.txt out.bin first : prefill ids[0, first), decode the rest, logits as llref writes them

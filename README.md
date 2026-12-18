@@ -87,11 +87,13 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
 ```
 ./build/duet-server --model /path/Inkling-2-Mini-SQ-20.strata --tokenizer /path/Inkling-2-Mini-UD-Q4_K_XL.gguf \
     --port 8080 --ctx 32768 [--host 0.0.0.0] [--batch 2048] [--checkpoints 4] [--park-mb 4096] [--park-min 1024] \
-    [--points-mb 1024] [--temp 0.6 --top-p 0.95] [--no-spec]
+    [--points-mb 1024] [--temp 0.6 --top-p 0.95] [--presence-penalty 0] [--frequency-penalty 0] \
+    [--reasoning-budget N] [--no-loop-guard] [--no-spec]
 ```
 
 * `POST /v1/chat/completions` — `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
-  `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `reasoning_effort`
+  `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` (OpenAI
+  semantics over the generated tokens, -2..2), `seed`, `stop`, `reasoning_effort`
   (`none`…`max` or 0–0.99). Responses carry `reasoning_content`, `tool_calls`, `usage.prompt_tokens_details.cached_tokens`
   and llama.cpp-style `timings` (with `draft_n` / `draft_n_accepted`). Speculative decoding is on by default.
 * `POST /v1/responses` — OpenAI Responses API: `instructions`, `input` (text, messages with `input_text` /
@@ -101,10 +103,28 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
   `previous_response_id` (the last 256 stored responses, in memory; `store: false` skips storing) and
   `include: ["reasoning.encrypted_content"]` (the reasoning text, so echoed reasoning items keep the cached prefix).
   Hosted tools (web search, file search, ...) and image input are not supported.
-* `POST /v1/completions` — raw prompt (special-token strings are recognised).
+* `POST /v1/completions` — raw prompt: a string (special-token strings are recognised) or an array of token ids.
 * `"steer": S` on any of these (Qwen4 with `--steer FILE`; default `--steer-scale`, 0 unless set) — runtime
   abliteration, see [Steering](#steering-qwen4).
 * `GET /v1/models` (reports `context_length` / `max_model_len` = `--ctx`, so clients size their window from it), `GET /health`.
+
+Sampling defaults come from the GGUF's `general.sampling.*` keys (Qwen4: temperature 1.0, top_p 0.95, top_k 20) unless
+set on the command line; a request's own values override them, and the request log line shows the settings whenever a
+request changed them.
+
+**Reasoning loops.** On long agent conversations Qwen4 sometimes stops making progress inside `<think>`: it announces
+the answer or the tool call ("Making the call.", "I'm providing the answer now.") and repeats that, never emitting
+`</think>`. One Hermes request generated 65,040 tokens like this until the 256k context was full. The engine is not the
+cause (its next-token distributions match llama.cpp's at 70k, 119k and 168k positions: KLD 0.004-0.034), and the
+presence penalty does not prevent it. The server therefore watches the reasoning (from 2048 tokens on, every 64): when
+at least 20 % of its last 6000 characters are lines that already occurred twice in it, or 35 % of the 16-token spans in
+its last 2048 tokens occur for the third time or more, it appends Qwen's thinking-budget sentence ("Considering the
+limited time by the user, I have to give the solution based on the thinking directly now.") and `</think>`, and the
+model writes its answer (`reasoning ended after N tokens (it had turned into a loop)` in the log). Only third
+occurrences count, so revising a draft once does not trigger it. On 25 samples of the looping prompts it caught all
+5 loops and none of the 20 others (ordinary reasoning: at most 0.08 / 0.18 on the two measures; a long deliberation
+that kept making progress: 0.14 / 0.18). `--no-loop-guard` turns this off; `--reasoning-budget N` ends any reasoning
+the same way after N tokens.
 
 **Prefix reuse.** The engine keeps one live sequence. A prompt that extends it (the usual multi-turn chat or agent
 loop) prefills only the new tokens. Otherwise the longest checkpoint (one is taken at the end of every prompt) that is
