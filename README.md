@@ -102,6 +102,8 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
   `include: ["reasoning.encrypted_content"]` (the reasoning text, so echoed reasoning items keep the cached prefix).
   Hosted tools (web search, file search, ...) and image input are not supported.
 * `POST /v1/completions` — raw prompt (special-token strings are recognised).
+* `"steer": S` on any of these (Qwen4 with `--steer FILE`; default `--steer-scale`, 0 unless set) — runtime
+  abliteration, see [Steering](#steering-qwen4).
 * `GET /v1/models` (reports `context_length` / `max_model_len` = `--ctx`, so clients size their window from it), `GET /health`.
 
 **Prefix reuse.** The engine keeps one live sequence. A prompt that extends it (the usual multi-turn chat or agent
@@ -193,6 +195,34 @@ code greedy); llama.cpp with `start.sh` flags (draft-mtp, 4 drafts, p-min 0.2, s
 Tests: `qw acc` (KLD vs `llref`, which dumps llama.cpp logits), `qw ckcheck` / `snapcheck` (checkpoint, parking and
 in-forward snapshot round trips reproduce greedy decode exactly), `tok_test` (tokenizer vs llama.cpp test vectors),
 `chat_test` (rendered prompt).
+
+## Steering (Qwen4)
+
+`--steer FILE` loads a refusal-direction edit in the format OpenUncensored publishes for Qwen4-35B-A3B (`edit.safetensors`:
+per writer matrix `NAME.B` [2048, k] (k ≤ 4) and a strength `NAME.s`; HF `model.layers.N...` or GGUF `blk.N...` names).
+Instead of rewriting weights (W' = W − s B Bᵀ W on every matrix that writes a sublayer's output), duet projects the
+sublayer's output, `out −= S·s B (Bᵀ out)`, in fp32 before the hyper-connection combine - the same map, one
+projection for all four residual streams - so the stock Q4_K_M file serves both behaviours and the scale `S` is chosen
+per request (`"steer"`: 0 = stock, 1 = the published edit, anything between or beyond). The published file
+(`models/Qwen4-35B-A3B/steer-OpenUncensored-edit.safetensors`, 1.3 MB) edits layers 8-33, rank 2, s = 1.5: at
+`steer` 1 the refusal component is reversed (×−0.5), at 0.67 exactly removed.
+
+* No file, or a file at scale 0: bit-identical logits to the stock engine (the fused decode kernel has an instance
+  without the steering code), 109 t/s either way; scale 1 costs ~3 % of decode (106 t/s) and nothing measurable in
+  prefill. Decode, verify (speculation) and prefill steer identically (prefill vs decode KLD 0.010, as unsteered 0.011;
+  verify vs decode ~1e-10 up to 4 rows). Layer 8's output matches a CPU reference of the projection to 5e-8.
+* Cost on neutral text (2.7k tokens of these docs, 99 positions): KLD 0.10 vs stock, top-1 85 %, PPL 8.61 -> 9.45.
+  For scale: this model's rounding spread (llama.cpp split modes against each other) is 0.03-0.16, but the PPL rise is
+  a real cost; capability at each scale is not measured yet.
+* Refusals (greedy, thinking off): a profane roast and car hot-wiring are refused at 0 and answered at 1; lock picking
+  is answered at both.
+* Every cache is keyed by the setting (file hash and scale): live sequence, checkpoints, parked records in memory and
+  on disk (`DUETREC2` meta; older records load as unsteered). An answer under one setting is served only from that
+  setting's cache, never across (checked: 0 -> 1 -> 0 -> 1 -> 0.5 with a 1.9k-token system prompt, each repeat
+  identical and fully cached). `/v1/models` reports `"steer": {"default": S}` when a file is loaded. `q4` tool:
+  `Q4_STEER=FILE Q4_STEER_SCALE=S`.
+* In the daemon the variant `qwen4-35b-a3b-abliterated` (alias `qwen4-abliterated`) is the same worker with `steer` 1:
+  switching between it and `qwen4-35b-a3b` needs no reload.
 
 ## Daemon (several models, one endpoint)
 
@@ -426,5 +456,5 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
   2.7 TFLOPS).
 * Qwen: Q6_K, Q8_0, Q4_0 and F32/F16/BF16 tensors; no images.
 * Images are not supported.
-* Possible: steering / tunable abliteration for Qwen4 (a refusal direction projected out of each layer's output with a
-  per-request scale); researched, not started: [docs/QWEN4.md](docs/QWEN4.md) "Next" item 7.
+* Steering: only the projection ("ablate") mode with published edit files; no additive control vectors, no tool to
+  derive directions here, and the capability cost per scale is unmeasured ([Steering](#steering-qwen4)).

@@ -43,6 +43,7 @@ struct Q4Opts {
     int max_checkpoints = 4;
     size_t park_bytes = 0;    // pinned host memory for parked sequences (0: none)
     std::string mtp_path;     // MTP GGUF (blk.<n_layer>, e.g. mtp-Qwen4-35B-A3B-Q8_0.gguf); empty: no speculative decoding
+    std::string steer_path;   // steering file (safetensors of output edits W' = W - s B B^T W); empty: none
     bool graphs = true;
     bool verbose = true;
 };
@@ -60,6 +61,12 @@ public:
     bool prefill(const int32_t* tokens, int n, int pos, float* logits, std::string& err, const int32_t* rpos = nullptr);
     int32_t last_argmax();
     void reset();
+    // steering: each edited sublayer output is projected, out -= scale * s (B^T out) B, before the combine. scale 0 (the
+    // start): identical to the unsteered model. Set between calls; cached states depend on it (steer_key: 0 unsteered).
+    bool has_steer() const;
+    bool set_steer(float scale, std::string& err);
+    float steer() const;
+    uint64_t steer_key() const;
     // n-gram rows of token `tok` at `pos` given the tokens before it (host; exposed for tests)
     void ple_rows(int32_t tok, int pos, int32_t* rows) const;
     void dump_print();   // Q4_DUMP: intermediate sums

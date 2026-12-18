@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "gguf.h"
+#include "jsonv.h"
 #include "park_io.h"
 #include "q4_kernels.cuh"
 #include "q4_prefill.cuh"
@@ -197,10 +198,57 @@ void repack_rows(int fmt, const std::vector<uint8_t>& in, int nrows, int K, std:
 // slots) fused with the hyper-connection combine R[s] += 2 sigmoid(inj_s) out and the next mixer's norm (gamma; null:
 // none). Thread (s, t) of the 1024 owns float4s t and t + 256 of stream s: the arithmetic of k_slot_sum + k_ar +
 // k_hc_combine + k_hc_norm, bitwise.
+// steering (projection mode): out -= sum_k (a (b_k . out)) b_k on a sublayer output of 2048 before the combine; b_k the
+// sublayer's basis rows (sb, sk <= STEER_KMAX of them), a = *coef (per-request scale x the file's strength; 0: no change).
+// A row is held by 256 threads as float4s t and t + 256: per-thread fmaf chains, warp sums, the 8 warp sums in order,
+// the same in k_ar_post (decode) and k_steer (verify, prefill), so the projection is the same arithmetic in all three.
+constexpr int STEER_KMAX = 4;
+__device__ __forceinline__ float steer_part(const float4 (&ov)[2], const float* b, int t) {
+    float p = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float4 w = *(const float4*) (b + 4 * (t + 256 * j));
+        p = fmaf(ov[j].x, w.x, p); p = fmaf(ov[j].y, w.y, p); p = fmaf(ov[j].z, w.z, p); p = fmaf(ov[j].w, w.w, p);
+    }
+    return qk::warp_sum(p);
+}
+__device__ __forceinline__ void steer_apply(float4 (&ov)[2], const float* sb, int sk, const float* cf, int t) {
+    for (int k = 0; k < sk; ++k) {
+        const float c = -cf[k];
+        const float* b = sb + (size_t) k * 2048;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float4 w = *(const float4*) (b + 4 * (t + 256 * j));
+            ov[j].x = fmaf(c, w.x, ov[j].x); ov[j].y = fmaf(c, w.y, ov[j].y); ov[j].z = fmaf(c, w.z, ov[j].z); ov[j].w = fmaf(c, w.w, ov[j].w);
+        }
+    }
+}
+// rows [M][2048] in place (one block of 256 per row)
+__global__ void __launch_bounds__(256) k_steer(float* __restrict__ X, const float* __restrict__ sb, int sk, const float* __restrict__ coef) {
+    const float a = *coef;
+    if (a == 0.f) return;
+    __shared__ float red[STEER_KMAX][8];
+    __shared__ float cf[STEER_KMAX];
+    float* x = X + (size_t) blockIdx.x * 2048;
+    const int t = threadIdx.x;
+    float4 ov[2] = {*(const float4*) (x + 4 * t), *(const float4*) (x + 4 * (t + 256))};
+    for (int k = 0; k < sk; ++k) {
+        const float p = steer_part(ov, sb + (size_t) k * 2048, t);
+        if ((t & 31) == 0) red[k][t >> 5] = p;
+    }
+    __syncthreads();
+    if (t < sk) { float s = 0.f; for (int w = 0; w < 8; ++w) s += red[t][w]; cf[t] = s * a; }
+    __syncthreads();
+    steer_apply(ov, sb, sk, cf, t);
+    *(float4*) (x + 4 * t) = ov[0];
+    *(float4*) (x + 4 * (t + 256)) = ov[1];
+}
+
 struct ArPostArgs { const float* part; int nslot; float* peer_recv; const float* own_recv; unsigned* peer_flag; const unsigned* own_flag;
                     const unsigned* base; int idx; int n; float* out; float* R; const float* li; int LR; int nsp; int spstride; float xscale;
-                    const float* gamma; float* xn; float eps; };
-__global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
+                    const float* gamma; float* xn; float eps;
+                    const float* sb = nullptr; int sk = 0; const float* coef = nullptr; };   // steering (null: none)
+template <bool STEER> __global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
     __shared__ __align__(16) float loc[2048];
     __shared__ float red[32];
     const unsigned seq = (*a.base) * 1024u + (unsigned) a.idx + 1u;
@@ -230,8 +278,7 @@ __global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
     float inj = 0.f;
     for (int j = 0; j < a.nsp; ++j) inj += a.li[(size_t) j * a.spstride + a.LR + st];
     const float w = 2.f / (1.f + expf(-(inj * a.xscale)));
-    float4 xv[2];
-    float ss = 0.f;
+    float4 ov[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int i = 4 * (t + 256 * j);
@@ -239,6 +286,29 @@ __global__ void __launch_bounds__(1024) k_ar_post(ArPostArgs a) {
         asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(o.x), "=f"(o.y), "=f"(o.z), "=f"(o.w) : "l"(orc + i));
         const float4 l = *(const float4*) (loc + i);
         o.x = l.x + o.x; o.y = l.y + o.y; o.z = l.z + o.z; o.w = l.w + o.w;
+        ov[j] = o;
+    }
+    if (STEER) {   // every stream group holds the whole output; group 0's warps give the dot products
+        const float sa = *a.coef;
+        if (sa != 0.f) {
+            __shared__ float sred[STEER_KMAX][8];
+            __shared__ float scf[STEER_KMAX];
+            for (int k = 0; k < a.sk; ++k) {
+                const float p = steer_part(ov, a.sb + (size_t) k * 2048, t);
+                if (st == 0 && (t & 31) == 0) sred[k][t >> 5] = p;
+            }
+            __syncthreads();
+            if (threadIdx.x < (unsigned) a.sk) { float s = 0.f; for (int q = 0; q < 8; ++q) s += sred[threadIdx.x][q]; scf[threadIdx.x] = s * sa; }
+            __syncthreads();
+            steer_apply(ov, a.sb, a.sk, scf, t);
+        }
+    }
+    float4 xv[2];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = 4 * (t + 256 * j);
+        const float4 o = ov[j];
         if (st == 0) *(float4*) (a.out + i) = o;
         float4 x = *(const float4*) (r + i);
         x.x += w * o.x; x.y += w * o.y; x.z += w * o.z; x.w += w * o.w;
@@ -277,7 +347,11 @@ struct Q4Engine::Impl {
     Q4Opts o;
     Gguf gg;
 
-    struct Mixer { WMat down, up; float* norm = nullptr; bool inject = false; };
+    struct Mixer {
+        WMat down, up; float* norm = nullptr; bool inject = false;
+        // steering of the sublayer output this mixer's injection combines (null: none): basis rows [sk][D], coefficient
+        const float* sb = nullptr; int sk = 0; const float* sa = nullptr;
+    };
     struct Layer {
         Mixer ma, mf;
         // attention: in[0] q|gate (local heads), in[1] k, in[2] v; GDN: in[0] q|k|v (local), in[1] z, in[2] beta, in[3] alpha
@@ -321,6 +395,7 @@ struct Q4Engine::Impl {
         float *egu = nullptr, *eh = nullptr, *ey = nullptr;
         float* logits = nullptr; float* am_val = nullptr; int* am_idx = nullptr;
         float* recv = nullptr; unsigned* flag = nullptr; unsigned* step_base = nullptr;
+        float* steer_coef = nullptr;         // [n_layer][2] steering coefficients (with a steering file)
         float *iqv = nullptr, *ikv = nullptr, *iqn = nullptr, *ring = nullptr, *score = nullptr; __half* pooled = nullptr;
         int *keys = nullptr, *nkeys = nullptr;
         // prefill (M = max_batch rows)
@@ -409,6 +484,9 @@ struct Q4Engine::Impl {
         QCK(cudaStreamSynchronize(sh[0].st));
         QCK(cudaMemcpy(h.data(), d, (size_t) n * 4, cudaMemcpyDeviceToHost));
         double sm = 0; for (float v : h) sm += v;
+        if (const char* dd = std::getenv("Q4_DUMP_DIR")) {   // the whole vectors too (appended per token): DIR/<name>.f32
+            if (FILE* f = std::fopen((std::string(dd) + "/" + name + ".f32").c_str(), "ab")) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
+        }
         for (auto& e : dsum) if (e.first == name) { e.second += sm; return; }
         dsum.push_back({name, sm});
     }
@@ -698,6 +776,7 @@ struct Q4Engine::Impl {
             }
             fuse = fuse_ok && c.D == 2048 && c.hc == 4 && c.hc_lr == 256 && !std::getenv("Q4_NO_FUSE");
             alloc_state();
+            if (!o.steer_path.empty()) load_steer(o.steer_path);
             if (o.verbose) {
                 for (int g = 0; g < NG; ++g) {
                     size_t fr, tot; QCK(cudaSetDevice(g)); QCK(cudaMemGetInfo(&fr, &tot));
@@ -706,6 +785,117 @@ struct Q4Engine::Impl {
                 std::fprintf(stderr, "[q4] loaded in %.1f s\n", now_s() - t0);
             }
         } catch (const std::exception& e) { err = e.what(); return false; }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- steering
+    // A safetensors file of per-writer output edits W' = W - s B B^T W (OpenUncensored's edit.safetensors): tensors
+    // "<writer>.B" (F32 [D, k], k <= STEER_KMAX) and "<writer>.s" (F32 [1]). The writers of one sublayer (attention /
+    // DeltaNet output; shared + routed expert down projections) must share B and s: the edit is then exactly a
+    // projection of the sublayer output, applied before the hyper-connection combine with strength s x the scale.
+    // Writer names: HF ("...layers.N.self_attn.o_proj", "linear_attn.out_proj", "mlp.*") or GGUF ("blk.N.attn_output",
+    // "ssm_out", "ffn_down_*"). The scale starts at 0 (output identical to the unsteered model).
+    struct SteerSub { std::vector<float> B; int k = 0; float s = 0.f; bool set = false; };
+    std::vector<SteerSub> steer_tab;   // [n_layer][2]: attention side, FFN side
+    std::vector<float> steer_h;        // host copy of the coefficients
+    float steer_scale = 0.f;
+    uint64_t steer_hash = 0;           // of the file bytes
+    std::string steer_file;
+    void load_steer(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) throw std::runtime_error("cannot open steering file " + path);
+        std::vector<uint8_t> raw;
+        uint8_t buf[1 << 16]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) raw.insert(raw.end(), buf, buf + n);
+        std::fclose(f);
+        const std::string bad = "steering file " + path + ": ";
+        if (raw.size() < 8) throw std::runtime_error(bad + "too short");
+        uint64_t hl = 0; std::memcpy(&hl, raw.data(), 8);
+        if (hl > raw.size() - 8) throw std::runtime_error(bad + "not a safetensors file");
+        JV h;
+        try { h = JV::parse(std::string((const char*) raw.data() + 8, (size_t) hl)); }
+        catch (const std::exception& e) { throw std::runtime_error(bad + "header: " + e.what()); }
+        if (!h.is_obj()) throw std::runtime_error(bad + "header is not an object");
+        const size_t base = 8 + (size_t) hl;
+        uint64_t hs = 1469598103934665603ull;
+        for (uint8_t b : raw) { hs ^= b; hs *= 1099511628211ull; }
+        // tensor bytes (F32 only)
+        auto data = [&](const JV& t, size_t want, const std::string& nm) {
+            if (t["dtype"].str_or("") != "F32") throw std::runtime_error(bad + nm + " is not F32");
+            const JV& off = t["data_offsets"];
+            if (!off.is_arr() || off.a.size() != 2) throw std::runtime_error(bad + nm + ": no data_offsets");
+            const size_t o0 = (size_t) off.a[0].as_int(-1), o1 = (size_t) off.a[1].as_int(-1);
+            if (o1 < o0 || base + o1 > raw.size() || o1 - o0 != want * 4) throw std::runtime_error(bad + nm + ": bad size or offsets");
+            std::vector<float> v(want);
+            std::memcpy(v.data(), raw.data() + base + o0, want * 4);
+            return v;
+        };
+        steer_tab.assign((size_t) c.n_layer * 2, SteerSub{});
+        int nw = 0;
+        for (const auto& kv : h.o) {
+            const std::string& nm = kv.first;
+            if (nm == "__metadata__" || nm.size() < 3 || nm.compare(nm.size() - 2, 2, ".B") != 0) continue;
+            const std::string w = nm.substr(0, nm.size() - 2);
+            size_t lp = w.find("layers.");
+            size_t ln = lp != std::string::npos ? lp + 7 : (w.compare(0, 4, "blk.") == 0 ? 4 : std::string::npos);
+            if (ln == std::string::npos) throw std::runtime_error(bad + "no layer number in " + nm);
+            const int l = std::atoi(w.c_str() + ln);
+            if (l < 0 || l >= c.n_layer) throw std::runtime_error(bad + "layer out of range in " + nm);
+            const std::string rest = w.substr(ln);
+            const int sub = (rest.find("mlp") != std::string::npos || rest.find("ffn") != std::string::npos) ? 1 : 0;
+            if (sub == 0 && rest.find("attn") == std::string::npos && rest.find("ssm_out") == std::string::npos)
+                throw std::runtime_error(bad + "unknown writer " + nm);
+            const JV& shp = kv.second["shape"];
+            if (!shp.is_arr() || shp.a.size() != 2 || shp.a[0].as_int() != c.D) throw std::runtime_error(bad + nm + " must be [" + std::to_string(c.D) + ", k]");
+            const int k = (int) shp.a[1].as_int();
+            if (k < 1 || k > STEER_KMAX) throw std::runtime_error(bad + nm + ": rank " + std::to_string(k) + " (1.." + std::to_string(STEER_KMAX) + ")");
+            const std::vector<float> B = data(kv.second, (size_t) c.D * k, nm);
+            const JV* sj = h.get(w + ".s");
+            if (!sj) throw std::runtime_error(bad + "no strength " + w + ".s");
+            const float str = data(*sj, 1, w + ".s")[0];
+            std::vector<float> rows((size_t) k * c.D);   // [D][k] -> [k][D]
+            for (int i = 0; i < c.D; ++i) for (int j = 0; j < k; ++j) rows[(size_t) j * c.D + i] = B[(size_t) i * k + j];
+            SteerSub& e = steer_tab[(size_t) l * 2 + sub];
+            if (e.set && (e.k != k || e.s != str || e.B != rows))
+                throw std::runtime_error(bad + "the writers of layer " + std::to_string(l) + (sub ? " (FFN)" : " (attention)") +
+                                         " have different edits: not a projection of the sublayer output");
+            e.B = std::move(rows); e.k = k; e.s = str; e.set = true;
+            ++nw;
+        }
+        if (!nw) throw std::runtime_error(bad + "no edits (<writer>.B tensors)");
+        if (c.D != 2048) throw std::runtime_error("steering needs D 2048");
+        steer_h.assign((size_t) c.n_layer * 2, 0.f);
+        int nsub = 0, l0 = c.n_layer, l1 = -1;
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            s.steer_coef = dalloc<float>((size_t) c.n_layer * 2, s.bytes);
+            for (int l = 0; l < c.n_layer; ++l)
+                for (int sub = 0; sub < 2; ++sub) {
+                    const SteerSub& e = steer_tab[(size_t) l * 2 + sub];
+                    if (!e.set) continue;
+                    Mixer& m = sub ? s.L[l].mf : s.L[l].ma;
+                    m.sb = upload(e.B, s.bytes); m.sk = e.k; m.sa = s.steer_coef + (size_t) l * 2 + sub;
+                    if (g == 0) { ++nsub; l0 = std::min(l0, l); l1 = std::max(l1, l); }
+                }
+        }
+        steer_hash = hs; steer_file = path;
+        if (o.verbose) std::fprintf(stderr, "[q4] steering: %d writers, %d sublayers in layers %d-%d from %s (scale 0 until set)\n", nw, nsub, l0, l1, path.c_str());
+    }
+    bool set_steer(float scale, std::string& err) {
+        if (!std::isfinite(scale)) { err = "steer must be a finite number"; return false; }
+        if (steer_tab.empty()) {
+            if (scale == 0.f) return true;
+            err = "this model has no steering file (--steer)"; return false;
+        }
+        if (scale == steer_scale) return true;
+        for (size_t i = 0; i < steer_tab.size(); ++i) steer_h[i] = steer_tab[i].set ? steer_tab[i].s * scale : 0.f;
+        for (int g = 0; g < NG; ++g) {   // stream-ordered: kernels already queued keep the old coefficients
+            QCK(cudaSetDevice(sh[g].dev));
+            QCK(cudaMemcpyAsync(sh[g].steer_coef, steer_h.data(), steer_h.size() * 4, cudaMemcpyHostToDevice, sh[g].st));
+            QCK(cudaStreamSynchronize(sh[g].st));
+        }
+        steer_scale = scale;
         return true;
     }
 
@@ -1087,17 +1277,21 @@ struct Q4Engine::Impl {
     }
     // all-reduce of the sublayer output (nslot partial rows of D at part) + combine with mixer m's injection; with
     // gamma also the next mixer's norm into s.xn
-    void post(int g, const float* part, int nslot, const float* gamma) {
+    // m: the mixer whose injection combines this output (its steering applies; null: none)
+    void post(int g, const float* part, int nslot, const float* gamma, const Mixer* m = nullptr) {
         Shard& s = sh[g];
         Shard& p = sh[1 - g];
+        const bool st = m && m->sb;
         if (fuse) {
             ArPostArgs a{part, nslot, p.recv, s.recv, p.flag, s.flag, s.step_base, ar_idx, c.D, s.out, s.R, s.LIP, c.hc_lr, lip_nsp, lip_sp,
                          1.f / (float) c.hc, gamma, s.xn, c.eps};
-            k_ar_post<<<1, 1024, 0, s.st>>>(a);
+            if (st) { a.sb = m->sb; a.sk = m->sk; a.coef = m->sa; k_ar_post<true><<<1, 1024, 0, s.st>>>(a); }
+            else k_ar_post<false><<<1, 1024, 0, s.st>>>(a);
             return;
         }
         if (nslot > 1) q4k::k_slot_sum<<<(c.D + 255) / 256, 256, 0, s.st>>>(part, s.part, c.D, nslot, 1);
         allreduce(g, c.D, s.out);
+        if (st) k_steer<<<1, 256, 0, s.st>>>(s.out, m->sb, m->sk, m->sa);
         hc_post(s);
     }
     // hyper-connection pre-mix: s.xn (normed streams; already there when normed), s.li (lo | inject), s.mixed
@@ -1227,7 +1421,7 @@ struct Q4Engine::Impl {
                 if (g == 0) dbg("hc_mixed_a-" + std::to_string(l), s.mixed, D);
                 mixer_layer(s, s.L[l], theta_scale);
             }
-            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); post(g, sh[g].part, 1, fuse ? sh[g].L[l].mf.norm : nullptr); }
+            for (int g = 0; g < NG; ++g) { QCK(cudaSetDevice(sh[g].dev)); post(g, sh[g].part, 1, fuse ? sh[g].L[l].mf.norm : nullptr, &sh[g].L[l].ma); }
             normed = fuse;
             dbg("mixer_out-" + std::to_string(l), sh[0].out, D);
             dbg("hc_combine_a-" + std::to_string(l), sh[0].R, NS * D);
@@ -1244,7 +1438,7 @@ struct Q4Engine::Impl {
                 Shard& s = sh[g];
                 QCK(cudaSetDevice(s.dev));
                 const float* gn = !fuse ? nullptr : l + 1 == c.n_layer ? s.mh.norm : l + 1 == c.ple_layer ? nullptr : s.L[l + 1].ma.norm;
-                post(g, s.ey, c.n_used + 1, gn);
+                post(g, s.ey, c.n_used + 1, gn, &s.L[l].mf);
                 normed = gn != nullptr;
             }
             dbg("ffn_out-" + std::to_string(l), sh[0].out, D);
@@ -2025,7 +2219,12 @@ struct Q4Engine::Impl {
                 break;
         }
     }
+    // steering of M output rows at s.OUT before mixer m's combine
+    void steer_m(Shard& s, const Mixer& m, int M) {
+        if (m.sb) k_steer<<<M, 256, 0, s.st>>>(s.OUT, m.sb, m.sk, m.sa);
+    }
     void hc_combine_norm(Shard& s, const Mixer& m, int M, const float* gamma) {
+        steer_m(s, m, M);
         q4k::k_hc_combine_norm<<<M, 1024, 0, s.st>>>(s.R4, s.OUT, s.LIP, c.hc_lr, m.down.rows, lip_nsp, lip_sp, 1.f / (float) c.hc, gamma, s.XN4,
                                                      c.D, c.eps);
     }
@@ -2056,10 +2255,12 @@ struct Q4Engine::Impl {
     const bool hc_epi = std::getenv("Q4_HCEPI") == nullptr || std::atoi(std::getenv("Q4_HCEPI")) != 0;   // prefill hc up: mix in the GEMM epilogue
     const bool hc_inj = std::getenv("Q4_HCINJ") == nullptr || std::atoi(std::getenv("Q4_HCINJ")) != 0;   // prefill hc down: injection rows apart
     void hc_post_norm_m(Shard& s, const Mixer& m, const float* gamma, int M) {
+        steer_m(s, m, M);
         q4k::k_hc_combine_norm_m<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, gamma, s.XN4, c.D, c.hc, c.eps);
     }
     void hc_post_m(Shard& s, const Mixer& m, int M) {
         const int NS = c.hc, D = c.D;
+        steer_m(s, m, M);
         q4k::k_hc_combine<<<(M * NS * D + 255) / 256, 256, 0, s.st>>>(s.R4, s.OUT, s.LI, c.hc_lr, m.down.rows, D, NS, M);
     }
     void mixer_m(Shard& s, Layer& L, int M, int pos0) {
@@ -2463,6 +2664,15 @@ struct Q4Engine::Impl {
 Q4Engine::Q4Engine() : p_(new Impl) {}
 Q4Engine::~Q4Engine() = default;
 bool Q4Engine::load(const std::string& path, const Q4Opts& opts, std::string& err) { return p_->load(path, opts, err); }
+bool Q4Engine::has_steer() const { return !p_->steer_tab.empty(); }
+bool Q4Engine::set_steer(float scale, std::string& err) { return p_->set_steer(scale, err); }
+float Q4Engine::steer() const { return p_->steer_scale; }
+uint64_t Q4Engine::steer_key() const {
+    if (p_->steer_scale == 0.f) return 0;
+    uint32_t b; std::memcpy(&b, &p_->steer_scale, 4);
+    uint64_t k = p_->steer_hash ^ ((uint64_t) b * 0x9E3779B97F4A7C15ull);
+    return k ? k : 1;
+}
 const Q4Config& Q4Engine::config() const { return p_->c; }
 bool Q4Engine::decode(int32_t token, int pos, float* logits, std::string& err) {
     if (token < 0 || token >= p_->c.vocab) { err = "decode: token " + std::to_string(token) + " outside the vocabulary"; return false; }

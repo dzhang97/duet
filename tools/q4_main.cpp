@@ -63,9 +63,15 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("Q4_CTX")) o.max_ctx = std::atoi(e);
     if (const char* e = std::getenv("Q4_BATCH")) o.max_batch = std::atoi(e);
     if (const char* e = std::getenv("Q4_MTP")) o.mtp_path = e;
+    if (const char* e = std::getenv("Q4_STEER")) o.steer_path = e;   // steering file; Q4_STEER_SCALE the scale (default 1)
     Q4Engine eng;
     std::string err;
     if (!eng.load(argv[2], o, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (eng.has_steer()) {
+        const float sc = std::getenv("Q4_STEER_SCALE") ? (float) std::atof(std::getenv("Q4_STEER_SCALE")) : 1.f;
+        if (!eng.set_steer(sc, err)) { std::fprintf(stderr, "steer: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "[q4] steering scale %g\n", sc);
+    }
     const int V = eng.config().vocab;
     std::vector<float> logits(V);
     if (mode == "acc") {

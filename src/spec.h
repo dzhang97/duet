@@ -129,7 +129,10 @@ inline int lookup_draft(const std::vector<int32_t>& h, int min_match, int max_dr
     return k;
 }
 
-struct SampleParams { double temperature = 0.6, top_p = 0.95, min_p = 0.0; int top_k = 0; uint64_t seed = 0; bool has_seed = false; };
+struct SampleParams {
+    double temperature = 0.6, top_p = 0.95, min_p = 0.0; int top_k = 0; uint64_t seed = 0; bool has_seed = false;
+    double steer = 0.0;   // steering scale for the whole request (prompt and generation; engines with a steering file)
+};
 
 // filtered next-token distribution (temperature, top_k, min_p, top_p), sorted by probability, normalised
 inline void filtered_probs(const float* logits, int n, const SampleParams& sp, std::vector<std::pair<int32_t, double>>& out) {

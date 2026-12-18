@@ -61,6 +61,14 @@ public:
     // sampled drafting: one draft step's best k (logit, id) candidates (step i follows step i - 1; i == 0 the anchor)
     virtual bool can_draft_topk() const { return false; }
     virtual bool draft_topk(int32_t, int, int, int, std::vector<std::pair<float, int32_t>>&, std::string& err) { err = "no drafter"; return false; }
+    // steering (Q4 with a steering file): the scale for the following calls; steer_key identifies the setting the
+    // engine state is computed with (0: unsteered), for the prompt cache
+    virtual bool has_steer() const { return false; }
+    virtual bool set_steer(float scale, std::string& err) {
+        if (scale == 0.f) return true;
+        err = "this model has no steering file (--steer)"; return false;
+    }
+    virtual uint64_t steer_key() const { return 0; }
 };
 
 class InkLlm : public LlmEngine {
@@ -143,6 +151,9 @@ public:
 class Q4Llm : public LlmEngine {
 public:
     Q4Engine e;
+    bool has_steer() const override { return e.has_steer(); }
+    bool set_steer(float scale, std::string& err) override { return e.set_steer(scale, err); }
+    uint64_t steer_key() const override { return e.steer_key(); }
     int vocab() const override { return e.config().vocab; }
     int embed_width() const override { return e.config().D; }
     void set_image_rows(const float* rows) override { e.set_image_rows(rows); }

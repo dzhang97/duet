@@ -62,7 +62,8 @@ long long unix_time() { return (long long) std::time(nullptr); }
 
 // ---------------------------------------------------------------- sampling
 // ---------------------------------------------------------------- engine service (one live sequence)
-struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; };
+// sk: the steering setting the state was computed with (engine steer_key; 0 unsteered): states match only the same one
+struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; uint64_t sk = 0; };
 // parked conversation state: in the engine's pinned pool (id != 0) and / or in a record file (SSD tier); prefix = shared
 // system block (kept when its conversation is superseded)
 struct Parked {
@@ -72,6 +73,7 @@ struct Parked {
     std::vector<int32_t> toks; std::vector<float> logits;
     bool prefix = false;
     uint64_t used = 0;
+    uint64_t sk = 0;
 };
 struct PrepStats {
     int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false;
@@ -106,7 +108,10 @@ public:
     int32_t image_pad = -1;                // the template's one-per-picture placeholder token
     const PicSet* pics = nullptr;          // the running request's pictures (set under mu)
 
-    bool prepare(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err) {
+    bool prepare(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err, double steer = 0) {
+        // steering of this request (prompt and generation): cached states computed with another setting do not match
+        if (!engp->set_steer((float) steer, err)) return false;
+        cur_sk_ = engp->steer_key();
         // text prefills turn with their cache positions; the picture prompt's own positions come with each call
         const bool mrope = engp->uses_mrope();
         if (mrope) engp->set_rope_delta(0);
@@ -128,7 +133,7 @@ public:
         auto lcp = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
             size_t i = 0; while (i < a.size() && i < b.size() && a[i] == b[i]) ++i; return i;
         };
-        const size_t l_live = lcp(live_, prompt);
+        const size_t l_live = live_sk_ == cur_sk_ ? lcp(live_, prompt) : 0;
         if (std::getenv("DUET_DEBUG_CACHE")) {
             std::fprintf(stderr, "[cache] live %zu prompt %zu lcp %zu:", live_.size(), prompt.size(), l_live);
             for (size_t i = l_live > 3 ? l_live - 3 : 0; i < l_live + 4 && i < std::max(live_.size(), prompt.size()); ++i)
@@ -138,14 +143,15 @@ public:
         int start = -1;
         if (l_live == live_.size() && live_.size() < prompt.size()) {
             start = (int) live_.size();   // pure extension of the live sequence
-            if (start == 0) engp->reset();
+            if (start == 0) { engp->reset(); live_sk_ = cur_sk_; }
         } else {
             // the live sequence is about to be replaced: keep its latest prompt-end state in host memory
             park_live(prompt, st);
             // longest checkpoint that is a prefix of the prompt and of the live tokens (its global KV is still live)
             Ckpt* best = nullptr;
             for (Ckpt& c : ck_) {
-                if (c.toks.empty() || c.toks.size() > prompt.size() || c.toks.size() > live_.size()) continue;
+                // (its global KV is the live sequence's: computed with the same steering only if the live one was)
+                if (c.toks.empty() || c.sk != cur_sk_ || c.sk != live_sk_ || c.toks.size() > prompt.size() || c.toks.size() > live_.size()) continue;
                 if (c.toks.size() == prompt.size() && c.logits.empty()) continue;
                 if (lcp(c.toks, prompt) != c.toks.size() || lcp(c.toks, live_) != c.toks.size()) continue;
                 if (!best || c.toks.size() > best->toks.size()) best = &c;
@@ -153,7 +159,7 @@ public:
             // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt
             Parked* pbest = nullptr;
             for (Parked& q : pk_) {
-                if (q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !alive(q)) continue;
+                if (q.sk != cur_sk_ || q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !alive(q)) continue;
                 if (q.toks.size() == prompt.size() && q.logits.empty()) continue;
                 if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
             }
@@ -163,6 +169,7 @@ public:
                 if (!restore(*pbest, pos, err)) return false;
                 st.unparked = true;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
+                live_sk_ = cur_sk_;
                 if ((size_t) pos == prompt.size()) {
                     logits = pbest->logits;
                     st.cached = pos; st.prefilled = 0; st.ms = (now_s() - t0) * 1e3;
@@ -174,6 +181,7 @@ public:
                 if (!engp->restore_checkpoint(best->slot, pos, err)) return false;
                 best->used = ++tick_;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
+                live_sk_ = cur_sk_;
                 if ((size_t) pos == prompt.size()) {   // identical prompt: reuse its logits
                     logits = best->logits;
                     st.cached = pos; st.prefilled = 0; st.ms = (now_s() - t0) * 1e3;
@@ -183,6 +191,7 @@ public:
             } else {
                 engp->reset();
                 live_.clear();
+                live_sk_ = cur_sk_;
                 start = 0;
             }
         }
@@ -193,7 +202,7 @@ public:
         const size_t pe = fmt ? fmt->prefix_end(tk, prompt) : 0;
         if (pe > (size_t) start && (int) pe >= park_min_ && pe + 1 < prompt.size()) {
             bool have = false;
-            for (const Parked& q : pk_) if (q.toks.size() == pe && lcp(q.toks, prompt) == pe && alive(q)) have = true;
+            for (const Parked& q : pk_) if (q.sk == cur_sk_ && q.toks.size() == pe && lcp(q.toks, prompt) == pe && alive(q)) have = true;
             if (!have) {
                 const int slot = alloc_slot();
                 int reached = start;
@@ -204,7 +213,7 @@ public:
                 std::string e2;
                 if (engp->save_checkpoint(slot, (int) pe, e2)) {
                     register_ckpt(slot, pt, {});
-                    if (park_slot(slot, pt, {}, true)) st.parked = true;
+                    if (park_slot(slot, pt, {}, true, cur_sk_)) st.parked = true;
                 }
             }
         }
@@ -214,7 +223,7 @@ public:
         int tslot = -1;
         if (ts > (size_t) start && ts + 1 < prompt.size()) {
             bool have = false;
-            for (Ckpt& c : ck_) if (c.toks.size() == ts && lcp(c.toks, prompt) == ts) { have = true; c.used = ++tick_; }
+            for (Ckpt& c : ck_) if (c.sk == cur_sk_ && c.toks.size() == ts && lcp(c.toks, prompt) == ts) { have = true; c.used = ++tick_; }
             if (!have) tslot = alloc_slot();
         }
         int reached = start;
@@ -333,12 +342,12 @@ public:
     void park_partial(const std::vector<int32_t>& prompt, int reached) {
         if (!g_stopping || reached < park_min_) return;
         std::vector<int32_t> pt(prompt.begin(), prompt.begin() + reached);
-        for (const Parked& q : pk_) if (q.toks == pt && alive(q)) return;
+        for (const Parked& q : pk_) if (q.sk == cur_sk_ && q.toks == pt && alive(q)) return;
         const int slot = alloc_slot();
         std::string e;
         if (!engp->save_checkpoint(slot, reached, e)) { std::fprintf(stderr, "[duet-server] partial prefill: %s\n", e.c_str()); return; }
         register_ckpt(slot, pt, {});
-        if (park_slot(slot, pt, {}, false))
+        if (park_slot(slot, pt, {}, false, cur_sk_))
             std::fprintf(stderr, "[duet-server] prefill stopped at %d of %zu tokens; kept for the next request\n", reached, prompt.size());
     }
     // decode `tok` at the next position; logits of the following position into `logits` (or null for greedy argmax)
@@ -468,15 +477,17 @@ private:
     void park_live(const std::vector<int32_t>& prompt, PrepStats& st) {
         Ckpt* c = nullptr;
         for (Ckpt& k : ck_)
-            if (!k.toks.empty() && k.toks.size() <= live_.size() && lcp(k.toks, live_) == k.toks.size() && (!c || k.toks.size() > c->toks.size())) c = &k;
-        if (!c || (int) c->toks.size() < park_min_ || lcp(c->toks, prompt) + 64 >= c->toks.size()) return;
+            if (!k.toks.empty() && k.sk == live_sk_ && k.toks.size() <= live_.size() && lcp(k.toks, live_) == k.toks.size() && (!c || k.toks.size() > c->toks.size())) c = &k;
+        if (!c || (int) c->toks.size() < park_min_ || (c->sk == cur_sk_ && lcp(c->toks, prompt) + 64 >= c->toks.size())) return;
         prune();
-        for (const Parked& q : pk_) if (q.toks == c->toks) return;   // already parked
-        if (!park_slot(c->slot, c->toks, c->logits, false)) return;
+        for (const Parked& q : pk_) if (q.toks == c->toks && q.sk == c->sk) return;   // already parked
+        if (!park_slot(c->slot, c->toks, c->logits, false, c->sk)) return;
         // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
         const std::vector<int32_t> top = c->toks;
+        const uint64_t tsk = c->sk;
         for (Parked& q : pk_) {
-            const bool covered = !q.prefix && q.toks.size() < top.size() && lcp(q.toks, top) == q.toks.size() && lcp(q.toks, prompt) != q.toks.size();
+            const bool usable = q.sk == cur_sk_ && lcp(q.toks, prompt) == q.toks.size();
+            const bool covered = !q.prefix && q.sk == tsk && q.toks.size() < top.size() && lcp(q.toks, top) == q.toks.size() && !usable;
             if (covered) drop(q);
         }
         prune();
@@ -498,7 +509,8 @@ private:
     }
     std::string new_file() { return cache_dir_ + "/rec-" + std::to_string(++file_seq_) + ".bin"; }
     static void rm_rec(const std::string& f) { if (!f.empty()) { ::unlink((f + ".meta").c_str()); ::unlink(f.c_str()); } }
-    // a record file is described by FILE.meta ("DUETREC1", identity, pos, bytes, flags, toks, logits), written (atomically)
+    // a record file is described by FILE.meta ("DUETREC2", identity, pos, bytes, flags, steering key, toks, logits; the
+    // older "DUETREC1" has no steering key: unsteered), written (atomically)
     // once the data is complete, so the SSD tier survives a crash; the data file's mtime is the record's last use
     bool write_meta(const Parked& q, bool sync) {
         if (sync) { const int fd = ::open(q.file.c_str(), O_RDONLY); if (fd >= 0) { ::fdatasync(fd); ::close(fd); } }
@@ -508,9 +520,10 @@ private:
         bool ok = true;
         auto W = [&](const void* p, size_t n) { if (ok && n && std::fwrite(p, 1, n, f) != n) ok = false; };
         auto W32 = [&](uint32_t v) { W(&v, 4); };
-        W("DUETREC1", 8);
+        W("DUETREC2", 8);
         W32((uint32_t) cache_id.size()); W(cache_id.data(), cache_id.size());
         W32((uint32_t) q.pos); const uint64_t b = q.bytes; W(&b, 8); W32(q.prefix ? 1u : 0u);
+        W(&q.sk, 8);
         W32((uint32_t) q.toks.size()); W(q.toks.data(), q.toks.size() * 4);
         W32((uint32_t) q.logits.size()); W(q.logits.data(), q.logits.size() * 4);
         if (std::fclose(f) != 0) ok = false;
@@ -547,9 +560,9 @@ private:
     }
     // park checkpoint `slot` as a new record: into the pool, spilling least recently used pool records to disk to make
     // room; straight to a file when it cannot fit the pool
-    bool park_slot(int slot, const std::vector<int32_t>& toks, const std::vector<float>& logits, bool prefix) {
+    bool park_slot(int slot, const std::vector<int32_t>& toks, const std::vector<float>& logits, bool prefix, uint64_t sk) {
         std::string err;
-        Parked r; r.toks = toks; r.logits = logits; r.prefix = prefix; r.used = ++tick_;
+        Parked r; r.toks = toks; r.logits = logits; r.prefix = prefix; r.used = ++tick_; r.sk = sk;
         r.id = engp->park_checkpoint(slot, err);
         while (!r.id && !cache_dir_.empty()) {
             Parked* lru = nullptr;
@@ -600,8 +613,8 @@ public:
         for (Ckpt& c : ck_) {
             if ((int) c.toks.size() < park_min_) continue;
             bool have = false;
-            for (const Parked& q : pk_) if (q.toks == c.toks && alive(q)) have = true;
-            if (!have) park_slot(c.slot, c.toks, c.logits, false);
+            for (const Parked& q : pk_) if (q.toks == c.toks && q.sk == c.sk && alive(q)) have = true;
+            if (!have) park_slot(c.slot, c.toks, c.logits, false, c.sk);
         }
         prune();
         size_t total = 0, written = 0;
@@ -642,13 +655,15 @@ public:
             std::string id(il < 4096 ? il : 0, '\0');
             if (il >= 4096) ok = false;
             R(id.data(), id.size());
-            ok = ok && std::memcmp(magic, "DUETREC1", 8) == 0;
+            const bool v2 = std::memcmp(magic, "DUETREC2", 8) == 0;
+            ok = ok && (v2 || std::memcmp(magic, "DUETREC1", 8) == 0);
             const bool mine = ok && id == cache_id;
             Found F;
             Parked& q = F.q;
             if (mine) {
                 q.file = bin;
                 q.pos = (int) R32(); uint64_t b = 0; R(&b, 8); q.bytes = b; q.prefix = (R32() & 1u) != 0;
+                if (v2) R(&q.sk, 8);
                 const uint32_t nt = R32(); if (nt > (1u << 24)) ok = false;
                 if (ok) { q.toks.resize(nt); R(q.toks.data(), nt * 4); }
                 const uint32_t nl = R32(); if (nl > (1u << 24)) ok = false;
@@ -689,6 +704,7 @@ public:
     }
 private:
     uint64_t tick_ = 0;
+    uint64_t cur_sk_ = 0, live_sk_ = 0;   // steering key of the running request / of the live sequence
     int nslots_ = 4;
     // slot for a new checkpoint: a free one, else the least recently used (its record is cleared)
     int alloc_slot() {
@@ -703,10 +719,10 @@ private:
         return slot;
     }
     void register_ckpt(int slot, std::vector<int32_t> toks, std::vector<float> logits) {
-        for (Ckpt& c : ck_) if (c.slot == slot) { c.toks = std::move(toks); c.logits = std::move(logits); c.used = ++tick_; }
+        for (Ckpt& c : ck_) if (c.slot == slot) { c.toks = std::move(toks); c.logits = std::move(logits); c.used = ++tick_; c.sk = cur_sk_; }
     }
     void save_ckpt(const std::vector<int32_t>& prompt, const std::vector<float>& logits) {
-        for (Ckpt& c : ck_) if (c.toks == prompt) { c.used = ++tick_; return; }
+        for (Ckpt& c : ck_) if (c.toks == prompt && c.sk == cur_sk_) { c.used = ++tick_; return; }
         const int slot = alloc_slot();
         std::string err;
         if (!engp->save_checkpoint(slot, (int) prompt.size(), err)) { std::fprintf(stderr, "[duet-server] checkpoint: %s\n", err.c_str()); return; }
@@ -735,6 +751,7 @@ SampleParams parse_sampling(const JV& req) {
     if (req["min_p"].is_num()) sp.min_p = req["min_p"].as_num();
     if (req["top_k"].is_num()) sp.top_k = (int) req["top_k"].as_int();
     if (req["seed"].is_num()) { sp.seed = (uint64_t) req["seed"].as_int(); sp.has_seed = true; }
+    if (const JV* st = req.get("steer"); st && !st->is_null()) sp.steer = st->is_num() ? st->as_num() : std::nan("");   // non-number: rejected in prepare
     return sp;
 }
 std::vector<std::string> parse_stop(const JV& req) {
@@ -825,7 +842,7 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
               ChatSink& sink, ChatOut& out, std::string& err, const char* label) {
     Service& S = *g_svc;
     std::vector<float> logits;
-    if (!S.prepare(prompt, logits, out.ps, err)) return false;
+    if (!S.prepare(prompt, logits, out.ps, err, sp.steer)) return false;
     max_tokens = std::max(1, std::min(max_tokens, S.max_ctx - (int) prompt.size() - 1));
     sink.start();
     std::unique_ptr<ChatParser> csp = S.fmt->parser(S.tk, prompt, tools);
@@ -1417,7 +1434,7 @@ void handle_completion(int fd, const JV& req) {
     std::vector<float> logits;
     PrepStats ps;
     std::string err;
-    if (!S.prepare(prompt, logits, ps, err)) { respond_error(fd, 400, err); return; }
+    if (!S.prepare(prompt, logits, ps, err, sp.steer)) { respond_error(fd, 400, err); return; }
     max_tokens = std::max(1, std::min(max_tokens, S.max_ctx - (int) prompt.size() - 1));
     Sse sse{fd};
     if (stream) sse.begin();
@@ -1481,6 +1498,9 @@ void handle_conn(int fd) {
             m.set("created", JV::num(unix_time())); m.set("owned_by", JV::str("duet"));
             // the served window (--ctx); clients such as Hermes read these instead of guessing from the model name
             m.set("context_length", JV::num(g_svc->max_ctx)); m.set("max_model_len", JV::num(g_svc->max_ctx));
+            if (g_svc->engp->has_steer()) {   // requests may set "steer" (scale of the steering file; this default otherwise)
+                JV st = JV::obj(); st.set("default", JV::real(g_svc->defaults.steer)); m.set("steer", st);
+            }
             JV data = JV::arr(); data.push(m);
             JV out = JV::obj(); out.set("object", JV::str("list")); out.set("data", data);
             respond(fd, 200, out.dump());
@@ -1526,6 +1546,7 @@ int main(int argc, char** argv) {
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
     std::string mtp_path;   // Qwen4: the MTP GGUF (default: the one mtp-*.gguf next to the model)
+    std::string steer_path; // Qwen4: steering file (requests set "steer"; --steer-scale the default)
     Service* svc = new Service();
     bool user_temp = false, user_topp = false, user_topk = false, user_minp = false;
     for (int i = 1; i < argc; ++i) {
@@ -1537,6 +1558,8 @@ int main(int argc, char** argv) {
         else if (a == "--park-disk-gb") disk_gb = std::atof(next().c_str());
         else if (a == "--vision") vision_path = next();
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--steer") steer_path = next();
+        else if (a == "--steer-scale") svc->defaults.steer = std::atof(next().c_str());
         else if (a == "--vision-max-tokens") vision_max = std::atoi(next().c_str());
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
@@ -1560,7 +1583,8 @@ int main(int argc, char** argv) {
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
                              "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-dir DIR] [--park-disk-gb N]\n"
                              "                   [--vision Inkling-2-Mini-Vision.strata | mmproj.gguf] [--vision-max-tokens N]\n"
-                             "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n");
+                             "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n"
+                             "                   [--steer EDIT.safetensors [--steer-scale S]]   (Qwen4: per-request \"steer\")\n");
         return 2;
     }
     std::string err;
@@ -1611,6 +1635,7 @@ int main(int argc, char** argv) {
                 else if (found.size() > 1) std::fprintf(stderr, "[duet-server] several mtp-*.gguf next to the model: pass --mtp FILE\n");
             }
             if (spec) o.mtp_path = mtp_path;
+            o.steer_path = steer_path;
             if (!q4->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
             svc->fmt = make_qwen4_format();
         } else {
@@ -1622,6 +1647,8 @@ int main(int argc, char** argv) {
             svc->fmt = make_qwen_format();
         }
     }
+    if (!steer_path.empty() && !svc->engp->has_steer()) { std::fprintf(stderr, "--steer: Qwen4 models only\n"); return 2; }
+    if (svc->defaults.steer != 0 && !svc->engp->has_steer()) { std::fprintf(stderr, "--steer-scale needs --steer\n"); return 2; }
     svc->max_ctx = ctx; svc->vocab = svc->engp->vocab(); svc->model_name = name;
     svc->set_slots(ckpts);
     svc->spec_on = spec && svc->engp->has_drafter();
