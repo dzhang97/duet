@@ -87,6 +87,14 @@ public:
     size_t park_record_bytes(int pos) const;
     bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err);
     bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err);
+    // restore points inside a parked record: a state blob (state_bytes(): per GPU the recurrent state + the two tokens
+    // before its position, the layout of a record's per-GPU header) taken from checkpoint `slot` or from a parked record
+    // (pool id, or file when id == 0); restore_prefix loads [0, rows) of a record (rows <= its pos) with such a blob
+    size_t state_bytes() const;
+    bool checkpoint_state(int slot, std::vector<uint8_t>& out, std::string& err);
+    bool parked_state(int id, const std::string& file, int pos, std::vector<uint8_t>& out, std::string& err);
+    bool restore_prefix(int id, const std::string& file, int pos, size_t bytes, int rows, const std::vector<uint8_t>& state,
+                        std::string& err);
     // ---- speculative decoding with the MTP layer (as QwEngine): drafts from the MTP block, verify through the model
     bool has_mtp() const;
     bool prepare_speculative(std::string& err);   // capture the draft / verify graphs (warm-up)

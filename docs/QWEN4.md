@@ -209,6 +209,23 @@ llama.cpp before 2026-12-03 (`-p100`, `-merge`, upstream 11-23) cannot load the 
 * MTP: `[rms(embed(next)) repeated per stream ; rms(h) per stream] -> eh_proj` (4096 -> 2048 per stream), one HC
   attention + MoE block, its own head mixer, shared LM head; the next draft step reads its 4-stream residual.
 
+## Fixed 2026-12-17: prefill chunks of 2-17 tokens used stale hyper-connection coefficients
+
+Since c1d19ee (2026-12-05) `hc_pre_m` took the verify path's fused small-row route (`hc_down` + `upmix_m`) for any
+M <= VMAX (17). That route leaves the low-rank / injection coefficients in the split-K partials `LIP`, which the verify
+combine (`hc_combine_norm`) reads; the prefill combine (`hc_post_norm_m` / `hc_post_m`) reads `LI`, which still held
+the rows of the last prefill chunk of more than 17 tokens. So every short prefill (a follow-up of a few tokens after a
+cache hit, or the two pieces a short suffix is split into at the last-message checkpoint) mixed its residual streams
+with another chunk's coefficients: from the same conversation's previous long chunk, or, after a switch, from the
+other conversation. Symptoms: replies that ignored the newest message (asked "And the smallest?", it answered the
+previous question again), a reply opening with a second `<think>`, mid-sentence starts, and output that depended on
+which conversation ran before. Found by bisecting per-layer hashes of identical restored states (KV, scales, pooled
+keys, recurrent state and tail tokens bit-identical; the residual after layer 0 differed, the mixer output did not).
+Now only callers that combine from `LIP` (verify) or need no combine (MTP catch-up, the verify LM-head pre-mix) take
+the fused route; prefill always writes `LI`. Check: the same request after a restore gives bit-identical output
+whatever ran before (four histories), and a cold full prefill agrees with the cached path except for ordinary
+rounding drift.
+
 ## Next
 
 1. Per-launch fixed cost, not bytes, is what is left: ~660 kernels per token, most 5-15 us. One-row k_gq launches cost

@@ -12,7 +12,10 @@
 // and the live sequence is restored, and only the remainder is prefilled. A request identical to a checkpointed prompt
 // reuses the stored last-token logits and prefills nothing. Before a request replaces the live sequence, the latest
 // prompt-end checkpoint of it (>= --park-min tokens) is parked in host memory with its global-attention KV; a later
-// request that starts with a parked sequence restores it (bit-exact) instead of prefilling it again.
+// request that starts with a parked sequence restores it (bit-exact) instead of prefilling it again. The sequence's other
+// checkpoints (message starts, earlier prompt ends) stay with the record as restore points (recurrent state only, host
+// memory up to --points-mb): a request that shares only part of it (a rewritten last message, a side request branched
+// off the conversation) restores the record's KV up to the point.
 #include <cuda_runtime.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -64,8 +67,10 @@ long long unix_time() { return (long long) std::time(nullptr); }
 // ---------------------------------------------------------------- engine service (one live sequence)
 // sk: the steering setting the state was computed with (engine steer_key; 0 unsteered): states match only the same one
 struct Ckpt { int slot; std::vector<int32_t> toks; std::vector<float> logits; uint64_t used = 0; uint64_t sk = 0; };
+// a restore point inside a parked record: the recurrent state after toks[0, pos) (host memory; the KV is the record's)
+struct Point { int pos = 0; std::shared_ptr<std::vector<uint8_t>> st; uint64_t used = 0; };
 // parked conversation state: in the engine's pinned pool (id != 0) and / or in a record file (SSD tier); prefix = shared
-// system block (kept when its conversation is superseded)
+// system block (kept when its conversation is superseded); pts = earlier message boundaries of the same sequence
 struct Parked {
     int id = 0;
     std::string file;
@@ -74,9 +79,10 @@ struct Parked {
     bool prefix = false;
     uint64_t used = 0;
     uint64_t sk = 0;
+    std::vector<Point> pts;
 };
 struct PrepStats {
-    int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false;
+    int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false, point = false;
     int pics = 0, pic_tokens = 0, encoded = 0; double enc_ms = 0;
 };
 // a picture of the request: its image tokens are the prompt's [start, start + nx * ny), with keys derived from the
@@ -156,20 +162,48 @@ public:
                 if (lcp(c.toks, prompt) != c.toks.size() || lcp(c.toks, live_) != c.toks.size()) continue;
                 if (!best || c.toks.size() > best->toks.size()) best = &c;
             }
-            // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt
-            Parked* pbest = nullptr;
+            // or a parked sequence (any earlier conversation) that is a longer prefix of the prompt, or a restore point
+            // inside one (a message boundary the prompt shares with it: the client rewrote a later message, or a
+            // side request branched off the conversation there)
+            Parked* pbest = nullptr; Point* ptbest = nullptr; size_t plen = 0;
             for (Parked& q : pk_) {
-                if (q.sk != cur_sk_ || q.toks.size() > prompt.size() || lcp(q.toks, prompt) != q.toks.size() || !alive(q)) continue;
-                if (q.toks.size() == prompt.size() && q.logits.empty()) continue;
-                if (!pbest || q.toks.size() > pbest->toks.size()) pbest = &q;
+                if (q.sk != cur_sk_ || !alive(q)) continue;
+                const size_t l = lcp(q.toks, prompt);
+                if (l == q.toks.size() && !(l == prompt.size() && q.logits.empty())) {
+                    if (l > plen) { pbest = &q; ptbest = nullptr; plen = l; }
+                    continue;
+                }
+                for (Point& p : q.pts)
+                    if ((size_t) p.pos <= l && (size_t) p.pos < prompt.size() && (size_t) p.pos > plen) { pbest = &q; ptbest = &p; plen = (size_t) p.pos; }
             }
-            if (pbest && (!best || pbest->toks.size() > best->toks.size())) {
+            if (pbest && (!best || plen > best->toks.size())) {
                 int pos = 0;
-                st.from_disk = pbest->id == 0;
-                if (!restore(*pbest, pos, err)) return false;
+                st.from_disk = !(pbest->id && engp->parked_alive(pbest->id));
+                if (ptbest) {
+                    pbest->used = ptbest->used = ++tick_;
+                    std::string e2;
+                    if (!engp->restore_prefix(st.from_disk ? 0 : pbest->id, pbest->file, pbest->pos, pbest->bytes, ptbest->pos, *ptbest->st, e2)) {
+                        // (the state may be half loaded: start over)
+                        std::fprintf(stderr, "[duet-server] restore point: %s\n", e2.c_str());
+                        pbest->pts.erase(pbest->pts.begin() + (ptbest - pbest->pts.data()));
+                        engp->reset(); live_.clear(); live_sk_ = cur_sk_;
+                        return prepare_inner(prompt, logits, st, err);
+                    }
+                    if (st.from_disk) ::utimensat(AT_FDCWD, pbest->file.c_str(), nullptr, 0);
+                    pos = ptbest->pos;
+                    st.point = true;
+                } else if (!restore(*pbest, pos, err)) return false;
                 st.unparked = true;
                 live_.assign(prompt.begin(), prompt.begin() + pos);
                 live_sk_ = cur_sk_;
+                // keep the restored state as a checkpoint: a restore point of this sequence when it is parked again
+                if (engp->state_bytes() > 0 && pos >= park_min_ && (size_t) pos < prompt.size()) {
+                    bool have = false;
+                    for (Ckpt& c : ck_) if (c.sk == cur_sk_ && c.toks.size() == (size_t) pos && lcp(c.toks, prompt) == (size_t) pos) have = true;
+                    std::string e2;
+                    const int slot = have ? -1 : alloc_slot();
+                    if (slot >= 0 && engp->save_checkpoint(slot, pos, e2)) register_ckpt(slot, std::vector<int32_t>(prompt.begin(), prompt.begin() + pos), {});
+                }
                 if ((size_t) pos == prompt.size()) {
                     logits = pbest->logits;
                     st.cached = pos; st.prefilled = 0; st.ms = (now_s() - t0) * 1e3;
@@ -217,7 +251,7 @@ public:
                 }
             }
         }
-        // checkpoint at the start of the final turn too (the next request of the conversation re-renders that turn):
+        // checkpoint at the start of the last message too (the next request may rewrite it, or branch off there):
         // taken inside the same forward
         const size_t ts = fmt ? fmt->turn_start(tk, prompt) : 0;
         int tslot = -1;
@@ -482,16 +516,62 @@ private:
         prune();
         for (const Parked& q : pk_) if (q.toks == c->toks && q.sk == c->sk) return;   // already parked
         if (!park_slot(c->slot, c->toks, c->logits, false, c->sk)) return;
-        // earlier states of the same conversation are covered by this one (unless the new prompt can still use them)
+        const size_t ni = pk_.size() - 1;   // the new record
         const std::vector<int32_t> top = c->toks;
         const uint64_t tsk = c->sk;
-        for (Parked& q : pk_) {
+        const bool points = engp->state_bytes() > 0 && pts_budget_ > 0;
+        std::vector<Point> pts;
+        // the other checkpoints of the live sequence become restore points of the record (message boundaries where the
+        // client may rewrite the conversation or branch off it)
+        if (points)
+            for (const Ckpt& k : ck_) {
+                if (&k == c || k.toks.empty() || k.sk != tsk || (int) k.toks.size() < park_min_ || k.toks.size() >= top.size() ||
+                    lcp(k.toks, top) != k.toks.size()) continue;
+                Point p; p.pos = (int) k.toks.size(); p.used = k.used; p.st = std::make_shared<std::vector<uint8_t>>();
+                std::string e;
+                if (engp->checkpoint_state(k.slot, *p.st, e)) pts.push_back(std::move(p));
+            }
+        // earlier states of the same conversation are covered by this one (unless the new prompt can still use them):
+        // their records go, their states stay as restore points
+        for (size_t i = 0; i < pk_.size(); ++i) {
+            Parked& q = pk_[i];
+            if (i == ni) continue;
             const bool usable = q.sk == cur_sk_ && lcp(q.toks, prompt) == q.toks.size();
             const bool covered = !q.prefix && q.sk == tsk && q.toks.size() < top.size() && lcp(q.toks, top) == q.toks.size() && !usable;
-            if (covered) drop(q);
+            if (!covered) continue;
+            if (points && alive(q)) {
+                Point p; p.pos = (int) q.toks.size(); p.used = q.used; p.st = std::make_shared<std::vector<uint8_t>>();
+                std::string e;
+                const bool pool = q.id && engp->parked_alive(q.id);
+                if (engp->parked_state(pool ? q.id : 0, q.file, q.pos, *p.st, e)) pts.push_back(std::move(p));
+                else std::fprintf(stderr, "[duet-server] restore point: %s\n", e.c_str());
+                for (Point& x : q.pts) pts.push_back(std::move(x));
+            }
+            drop(q);
+        }
+        // one point per position, none where a record of the whole prefix exists (the shared system block)
+        std::sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.pos < b.pos || (a.pos == b.pos && a.used > b.used); });
+        for (const Point& p : pts) {
+            if (!pk_[ni].pts.empty() && pk_[ni].pts.back().pos == p.pos) continue;
+            bool rec = false;
+            for (const Parked& q : pk_) if (alive(q) && q.sk == tsk && (int) q.toks.size() == p.pos && lcp(q.toks, top) == q.toks.size()) rec = true;
+            if (!rec) pk_[ni].pts.push_back(p);
         }
         prune();
+        points_budget();
         st.parked = true;
+    }
+    // restore points live in host memory: least recently used ones go beyond --points-mb
+public:
+    size_t pts_budget_ = (size_t) 1 << 30;
+private:
+    void points_budget() {
+        for (;;) {
+            size_t tot = 0; Point* lru = nullptr; Parked* owner = nullptr;
+            for (Parked& q : pk_) for (Point& p : q.pts) { tot += p.st ? p.st->size() : 0; if (!lru || p.used < lru->used) { lru = &p; owner = &q; } }
+            if (tot <= pts_budget_ || !lru) return;
+            owner->pts.erase(owner->pts.begin() + (lru - owner->pts.data()));
+        }
     }
     // ------------------------------------------------ parked-state store: pinned pool (engine) + record files (SSD tier)
     std::string cache_dir_;          // empty: no SSD tier (the pool evicts least recently used records)
@@ -905,7 +985,7 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
     char pic[160] = "";
     if (ps.pics) std::snprintf(pic, sizeof pic, " [%d picture%s, %d tokens; %d encoded in %.0f ms]", ps.pics, ps.pics > 1 ? "s" : "", ps.pic_tokens, ps.encoded, ps.enc_ms);
     std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s%s | gen %d in %.0f ms (%.1f t/s) | %s\n",
-                 label, ps.prompt, ps.cached, ps.unparked ? (ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
+                 label, ps.prompt, ps.cached, ps.unparked ? (ps.point ? (ps.from_disk ? " from disk, restore point" : " from host, restore point") : ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
                  pic, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), out.finish.c_str());
     return true;
 }
@@ -1568,6 +1648,7 @@ int main(int argc, char** argv) {
         else if (a == "--checkpoints") ckpts = std::atoi(next().c_str());
         else if (a == "--park-mb") park_mb = std::atoi(next().c_str());
         else if (a == "--park-min") svc->park_min_ = std::atoi(next().c_str());
+        else if (a == "--points-mb") svc->pts_budget_ = (size_t) std::max(0, std::atoi(next().c_str())) << 20;
         else if (a == "--name") name = next();
         else if (a == "--temp") { svc->defaults.temperature = std::atof(next().c_str()); user_temp = true; }
         else if (a == "--top-p") { svc->defaults.top_p = std::atof(next().c_str()); user_topp = true; }
@@ -1581,7 +1662,7 @@ int main(int argc, char** argv) {
     if (pack.empty() || (is_strata && tok_path.empty())) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
-                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--cache-dir DIR] [--park-disk-gb N]\n"
+                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--points-mb MB] [--cache-dir DIR] [--park-disk-gb N]\n"
                              "                   [--vision Inkling-2-Mini-Vision.strata | mmproj.gguf] [--vision-max-tokens N]\n"
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--no-spec]\n"
                              "                   [--steer EDIT.safetensors [--steer-scale S]]   (Qwen4: per-request \"steer\")\n");

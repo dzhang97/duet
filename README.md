@@ -87,7 +87,7 @@ Server (OpenAI-compatible; the tokenizer and chat format are read from the Inkli
 ```
 ./build/duet-server --model /path/Inkling-2-Mini-SQ-20.strata --tokenizer /path/Inkling-2-Mini-UD-Q4_K_XL.gguf \
     --port 8080 --ctx 32768 [--host 0.0.0.0] [--batch 2048] [--checkpoints 4] [--park-mb 4096] [--park-min 1024] \
-    [--temp 0.6 --top-p 0.95] [--no-spec]
+    [--points-mb 1024] [--temp 0.6 --top-p 0.95] [--no-spec]
 ```
 
 * `POST /v1/chat/completions` — `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
@@ -120,6 +120,20 @@ sliding-window state over PCIe: ~0.1 s for 10k tokens) and prefills only the rem
 (`duet parkcheck`). Example: agent turns of 9.2k tokens interleaved with side requests reuse 9.1k–9.3k tokens each
 (0.3 s instead of 10 s of prefill); parking adds ~80 ms to the side request that triggers it. A sequence too large
 for the pool (more than ~95k tokens with the default 4 GiB) is not parked.
+
+**Restore points (Qwen4).** Agents rewrite the end of a conversation as well as extend it: Hermes appends "You just
+executed tool calls but returned an empty response..." to the last tool result and drops it again on the next turn,
+and after each answer it sends skill / memory review requests that branch off the conversation. With one
+conversation the GPU checkpoints absorb this (the per-request checkpoint sits at the start of the last message, where
+such edits happen). When another conversation takes the engine, the parked record also keeps the other checkpoints
+of the displaced sequence as restore points: the recurrent state only (~66 MB, host memory, `--points-mb`, default
+1024, least recently used dropped), the KV being the record's prefix. A record that a newer one of the same
+conversation covers becomes a restore point of the newer one instead of being deleted. A prompt that shares only part
+of a record resumes from the last restore point at or before the divergence (`restore point` in the log; output
+identical to resuming from the live checkpoint). Example from the live log before this: a 199k-token Hermes
+conversation interleaved with a second chat fell back to its 22k-token system block three times (175k tokens
+re-prefilled, ~140 s each); the replay test now prefills 13-1125 tokens on those turns. Restore points are not kept
+across restarts (the records are).
 
 CLI tools:
 
@@ -429,8 +443,8 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
   (M-RoPE positions also for the sparse-attention indexer): [docs/QWEN4.md](docs/QWEN4.md).
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
-  parked sequences in host memory and must match from their start (a parked record is not used for a shorter shared
-  prefix; the system block is parked separately for that). Each parked record holds its whole prefix, so records of
+  parked sequences in host memory and must match from their start or from one of their restore points (Qwen4 only;
+  other engines need the whole record as a prefix; the system block is parked separately for that). Each parked record holds its whole prefix, so records of
   one conversation duplicate the shared part (the 4 GiB pool holds ~7 Qwen records of 6k tokens).
 * Qwen at long context (stock Q6_K, 128k configuration): a 117.5k-token prompt prefills in 22 min (87 t/s; the fp32
   flash attention is quadratic), then decodes at 32 t/s with MTP; parked to disk (4.5 GB record) and reused in 9.4 s with

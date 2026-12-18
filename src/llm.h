@@ -50,6 +50,14 @@ public:
     virtual size_t park_record_bytes(int pos) const = 0;
     virtual bool park_checkpoint_file(int slot, const std::string& path, int& pos, size_t& bytes, std::string& err) = 0;
     virtual bool restore_file(const std::string& path, int pos, size_t bytes, std::string& err) = 0;
+    // restore points inside parked records (engines without them: state_bytes() == 0): the state blob of a checkpoint
+    // slot or of a parked record (pool id, or file when id == 0), and the restore of [0, rows) of a record with a blob
+    virtual size_t state_bytes() const { return 0; }
+    virtual bool checkpoint_state(int, std::vector<uint8_t>&, std::string& err) { err = "no restore points"; return false; }
+    virtual bool parked_state(int, const std::string&, int, std::vector<uint8_t>&, std::string& err) { err = "no restore points"; return false; }
+    virtual bool restore_prefix(int, const std::string&, int, size_t, int, const std::vector<uint8_t>&, std::string& err) {
+        err = "no restore points"; return false;
+    }
     // speculative decoding (engines without it: has_drafter() false and can_verify() false)
     virtual bool has_drafter() const { return false; }
     virtual bool can_verify() const { return false; }
@@ -181,6 +189,14 @@ public:
     size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
     bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
     bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
+    size_t state_bytes() const override { return e.state_bytes(); }
+    bool checkpoint_state(int s, std::vector<uint8_t>& out, std::string& err) override { return e.checkpoint_state(s, out, err); }
+    bool parked_state(int id, const std::string& f, int pos, std::vector<uint8_t>& out, std::string& err) override {
+        return e.parked_state(id, f, pos, out, err);
+    }
+    bool restore_prefix(int id, const std::string& f, int pos, size_t n, int rows, const std::vector<uint8_t>& st, std::string& err) override {
+        return e.restore_prefix(id, f, pos, n, rows, st, err);
+    }
     bool has_drafter() const override { return e.has_mtp(); }
     bool can_verify() const override { return e.has_mtp(); }
     int max_verify() const override { return e.max_verify(); }

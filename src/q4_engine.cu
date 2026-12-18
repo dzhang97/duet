@@ -1563,7 +1563,7 @@ struct Q4Engine::Impl {
         mm(s, s.meh_e, s.MIX, D, s.P, D, n);
         mm(s, s.meh_h, s.XN4, D, s.G4, D, n * NS);
         q4k::k_mtp_res<<<(n * NS * D + 255) / 256, 256, 0, s.st>>>(s.P, s.G4, s.R4, D, NS, n);
-        hc_pre_m(s, s.ML.ma, n);
+        hc_pre_m(s, s.ML.ma, n, false, true);
         Layer& L = s.ML;
         mm(s, L.in[1], s.MIX, D, s.KK, nkv_l * c.hd, n);
         mm(s, L.in[2], s.MIX, D, s.VV, nkv_l * c.hd, n);
@@ -1727,7 +1727,7 @@ struct Q4Engine::Impl {
                     q4k::k_ple_gate<<<M, 1024, 0, s.st>>>(s.PK, s.PV, s.R4, s.ple_kn, s.ple_qn, s.ple_cn, s.PG, s.PN, D, NS, c.eps);
                     q4k::k_ple_conv<<<(NS * D + 255) / 256, 256, 0, s.st>>>(s.PN, s.PG, s.ple_hist, s.ple_cw, s.R4, NS * D, c.ple_kernel, c.ple_ngram, M);
                 }
-                hc_pre_m(s, s.L[l].ma, M, normed);
+                hc_pre_m(s, s.L[l].ma, M, normed, true);
                 mixer_v(s, s.L[l], M);
             }
             ar_v(M);
@@ -1736,7 +1736,7 @@ struct Q4Engine::Impl {
                 QCK(cudaSetDevice(s.dev));
                 if (fuse) hc_combine_norm(s, s.L[l].ma, M, s.L[l].mf.norm);
                 else hc_post_m(s, s.L[l].ma, M);
-                hc_pre_m(s, s.L[l].mf, M, fuse);
+                hc_pre_m(s, s.L[l].mf, M, fuse, true);
                 moe_v(s, s.L[l], M);
             }
             ar_v(M);
@@ -1752,7 +1752,7 @@ struct Q4Engine::Impl {
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
-            hc_pre_m(s, s.mh, M, normed);
+            hc_pre_m(s, s.mh, M, normed, true);
             head_mm(s, s.MIX, c.D, s.VL, M);
             for (int m = 0; m < M; ++m) argmax(s, s.VL + (size_t) m * V_l, g * V_l, s.vam_val + m, s.vam_idx + m);
         }
@@ -2228,11 +2228,13 @@ struct Q4Engine::Impl {
         q4k::k_hc_combine_norm<<<M, 1024, 0, s.st>>>(s.R4, s.OUT, s.LIP, c.hc_lr, m.down.rows, lip_nsp, lip_sp, 1.f / (float) c.hc, gamma, s.XN4,
                                                      c.D, c.eps);
     }
-    void hc_pre_m(Shard& s, const Mixer& m, int M, bool normed = false) {
+    // lip: the caller combines from the split-K partials (hc_combine_norm) or needs no combine, so the fused small-row
+    // path may leave its coefficients in LIP; the prefill combines (hc_post_m / hc_post_norm_m) read LI
+    void hc_pre_m(Shard& s, const Mixer& m, int M, bool normed = false, bool lip = false) {
         const int NS = c.hc, D = c.D;
         const int N1 = m.down.rows;
         if (!normed) q4k::k_hc_norm<<<dim3(M, c.hc), 256, 0, s.st>>>(s.R4, m.norm, s.XN4, D, NS, c.eps);
-        if (fuse && M <= VMAX) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
+        if (fuse && lip && M <= VMAX) { hc_down(s, m, s.XN4, M); upmix_m(s, m, M); return; }
         if (M > VMAX && hc_inj && m.down.fmt == q4k::WF_BF16 && N1 == c.hc_lr + NS && c.hc_lr % 128 == 0) {
             // the low-rank rows as a GEMM of whole 128-column tiles, the NS injection rows by k_hc_inj
             gemm(s, m.down, s.XN4, NS * D, s.LI, N1, M, 0, c.hc_lr);
@@ -2572,38 +2574,105 @@ struct Q4Engine::Impl {
         return st_elems() * 4 + 8 + (size_t) n_attn_all() * nkv_l * 2 * pos * (c.hd + c.hd / 32 * 2) +
                (size_t) n_attn_all() * (pos / 4) * pooled_row_elems() * 2;
     }
-    void park_copy(int slot, int pos, uint8_t* host, bool to_host) {
+    // record <-> GPUs. Restores may stop at `rows` <= pos (KV / pooled keys of [0, rows) only) and take the per-GPU
+    // header (state + tail) from `hdr` (a state blob, see state_bytes) instead of the record: the state at `rows`
+    size_t hdr_gpu_bytes() const { return st_elems() * 4 + 8; }
+    void park_copy(int slot, int pos, uint8_t* host, bool to_host, int rows = -1, const uint8_t* hdr = nullptr) {
+        if (rows < 0 || to_host) rows = pos;
         std::array<int32_t, 2> tail = to_host ? ck_tail[slot] : std::array<int32_t, 2>{kNoTok, kNoTok};
         for (int g = 0; g < NG; ++g) {
             Shard& s = sh[g];
             QCK(cudaSetDevice(s.dev));
             if (to_host) QCK(cudaMemcpy(s.tail_dev, tail.data(), 8, cudaMemcpyHostToDevice));
             uint8_t* h = host + (size_t) g * park_gpu_bytes(pos);
-            auto cp = [&](void* dev, size_t n) {
+            // n bytes of a record field of `total` bytes (a prefix of it when restoring fewer rows)
+            auto cp = [&](void* dev, size_t n, size_t total) {
                 if (to_host) QCK(pio.copy(h, dev, n, s.st));
-                else QCK(pio.copy(dev, h, n, s.st));
-                h += n;
+                else if (n) QCK(pio.copy(dev, h, n, s.st));
+                h += total;
             };
-            cp(to_host ? s.ck[slot] : s.stbuf, st_elems() * 4);
-            cp(s.tail_dev, 8);
+            if (hdr && !to_host) {
+                const uint8_t* b = hdr + (size_t) g * hdr_gpu_bytes();
+                QCK(cudaMemcpyAsync(s.stbuf, b, st_elems() * 4, cudaMemcpyHostToDevice, s.st));
+                QCK(cudaMemcpyAsync(s.tail_dev, b + st_elems() * 4, 8, cudaMemcpyHostToDevice, s.st));
+                QCK(cudaStreamSynchronize(s.st));   // pageable source
+                h += hdr_gpu_bytes();
+            } else {
+                cp(to_host ? s.ck[slot] : s.stbuf, st_elems() * 4, st_elems() * 4);
+                cp(s.tail_dev, 8, 8);
+            }
             for (int la = 0; la < n_attn_all(); ++la)
                 for (int hh = 0; hh < nkv_l; ++hh) {
                     const size_t base = ((size_t) la * nkv_l + hh) * o.max_ctx * c.hd;
-                    cp(s.kc + base, (size_t) pos * c.hd);
-                    cp(s.vc + base, (size_t) pos * c.hd);
-                    cp(s.ksc + base / 32, (size_t) pos * c.hd / 32 * 2);
-                    cp(s.vsc + base / 32, (size_t) pos * c.hd / 32 * 2);
+                    cp(s.kc + base, (size_t) rows * c.hd, (size_t) pos * c.hd);
+                    cp(s.vc + base, (size_t) rows * c.hd, (size_t) pos * c.hd);
+                    cp(s.ksc + base / 32, (size_t) rows * c.hd / 32 * 2, (size_t) pos * c.hd / 32 * 2);
+                    cp(s.vsc + base / 32, (size_t) rows * c.hd / 32 * 2, (size_t) pos * c.hd / 32 * 2);
                 }
             if (c.idx_nh > 0)
                 for (int la = 0; la < n_attn_all(); ++la)
-                    cp(s.pooled + (size_t) la * (o.max_ctx / 4) * 128, (size_t) (pos / 4) * 128 * 2);
+                    cp(s.pooled + (size_t) la * (o.max_ctx / 4) * 128, (size_t) (rows / 4) * 128 * 2, (size_t) (pos / 4) * 128 * 2);
         }
         sync_all();
         if (!to_host) {
             QCK(cudaSetDevice(sh[0].dev));
             QCK(cudaMemcpy(tail.data(), sh[0].tail_dev, 8, cudaMemcpyDeviceToHost));
-            set_tail(pos, tail);
+            set_tail(rows, tail);
         }
+    }
+    // state blob of checkpoint `slot`
+    void ckpt_state(int slot, std::vector<uint8_t>& out) {
+        out.resize((size_t) NG * hdr_gpu_bytes());
+        for (int g = 0; g < NG; ++g) {
+            Shard& s = sh[g];
+            QCK(cudaSetDevice(s.dev));
+            uint8_t* b = out.data() + (size_t) g * hdr_gpu_bytes();
+            QCK(cudaMemcpy(b, s.ck[slot], st_elems() * 4, cudaMemcpyDeviceToHost));
+            std::memcpy(b + st_elems() * 4, ck_tail[slot].data(), 8);
+        }
+    }
+    // state blob of a parked record (its per-GPU headers): pool record id, or the file when id == 0
+    void rec_state(int id, const std::string& file, int pos, std::vector<uint8_t>& out) {
+        out.resize((size_t) NG * hdr_gpu_bytes());
+        if (id) {
+            for (const ParkRec& r : parked)
+                if (r.id == id) {
+                    for (int g = 0; g < NG; ++g)
+                        std::memcpy(out.data() + (size_t) g * hdr_gpu_bytes(), park_mem + r.off + (size_t) g * park_gpu_bytes(r.pos), hdr_gpu_bytes());
+                    return;
+                }
+            throw std::runtime_error("parked sequence no longer available");
+        }
+        const int fd = ::open(file.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("cannot open " + file);
+        for (int g = 0; g < NG; ++g) {
+            uint8_t* b = out.data() + (size_t) g * hdr_gpu_bytes();
+            size_t got = 0;
+            while (got < hdr_gpu_bytes()) {
+                const ssize_t n = ::pread(fd, b + got, hdr_gpu_bytes() - got, (off_t) ((size_t) g * park_gpu_bytes(pos) + got));
+                if (n <= 0) { ::close(fd); throw std::runtime_error("cannot read " + file); }
+                got += (size_t) n;
+            }
+        }
+        ::close(fd);
+    }
+    // [0, rows) of a record with the state of blob `st`
+    void restore_prefix(int id, const std::string& file, int pos, size_t bytes, int rows, const std::vector<uint8_t>& st) {
+        if (rows <= 0 || st.size() != (size_t) NG * hdr_gpu_bytes()) throw std::runtime_error("bad restore point");
+        if (id) {
+            for (ParkRec& r : parked)
+                if (r.id == id) {
+                    if (rows > r.pos) throw std::runtime_error("bad restore point");
+                    park_copy(0, r.pos, park_mem + r.off, false, rows, st.data());
+                    r.used = ++park_tick;
+                    return;
+                }
+            if (file.empty()) throw std::runtime_error("parked sequence no longer available");
+        }
+        if (rows > pos || bytes != NG * park_gpu_bytes(pos)) throw std::runtime_error("bad restore point");
+        pio.open(file, bytes, false);
+        try { park_copy(0, pos, (uint8_t*) pio.base, false, rows, st.data()); } catch (...) { pio.close(); throw; }
+        pio.close();
     }
     bool park_alloc(size_t size, size_t& off) {
         if (size > park_cap) return false;
@@ -2752,6 +2821,21 @@ bool Q4Engine::park_checkpoint_file(int slot, const std::string& path, int& pos,
 }
 bool Q4Engine::restore_file(const std::string& path, int pos, size_t bytes, std::string& err) {
     try { p_->unpark_file(path, pos, bytes); return true; } catch (const std::exception& e) { err = e.what(); return false; }
+}
+size_t Q4Engine::state_bytes() const { return NG * p_->hdr_gpu_bytes(); }
+bool Q4Engine::checkpoint_state(int slot, std::vector<uint8_t>& out, std::string& err) {
+    if (slot < 0 || slot >= (int) p_->ck_pos.size() || p_->ck_pos[slot] < 0) { err = "bad checkpoint slot"; return false; }
+    try { p_->ckpt_state(slot, out); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::parked_state(int id, const std::string& file, int pos, std::vector<uint8_t>& out, std::string& err) {
+    try { p_->rec_state(id, file, pos, out); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+bool Q4Engine::restore_prefix(int id, const std::string& file, int pos, size_t bytes, int rows, const std::vector<uint8_t>& state,
+                              std::string& err) {
+    try { p_->restore_prefix(id, file, pos, bytes, rows, state); } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
 }
 void Q4Engine::set_image_rows(const float* rows) { p_->img_rows = rows; }
 bool Q4Engine::has_mtp() const { return p_->mtp; }

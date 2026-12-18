@@ -495,10 +495,18 @@ public:
     bool is_end(const Tokenizer& tk, int32_t tok) const override {
         return tok == tk.eos() || tok == tk.special("<|im_end|>") || tok == tk.special("<|endoftext|>");
     }
+    // the start of the last message before the generation prompt ("<|im_start|>assistant\n<think>..."): clients rewrite
+    // that message (agents append a nudge to the last tool result and drop it again later) or branch off before it (a
+    // side request after an answer); the generation prompt itself re-renders as a prefix of the answer, so the
+    // prompt-end checkpoint already covers it
     size_t turn_start(const Tokenizer& tk, const std::vector<int32_t>& prompt) const override {
         const int32_t s = tk.special("<|im_start|>");
-        for (size_t k = prompt.size(); k > 0; --k) if (prompt[k - 1] == s) return k - 1;
-        return 0;
+        size_t k = prompt.size();
+        while (k > 0 && prompt[k - 1] != s) --k;   // the generation prompt
+        if (k == 0) return 0;
+        --k;
+        while (k > 0 && prompt[k - 1] != s) --k;   // the message before it
+        return k > 0 ? k - 1 : 0;
     }
     size_t prefix_end(const Tokenizer& tk, const std::vector<int32_t>& prompt) const override {   // after "<|im_start|>system ... <|im_end|>\n"
         const int32_t s = tk.special("<|im_start|>");
