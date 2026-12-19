@@ -461,6 +461,11 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
   pipeline hiding the all-reduce, one-pass sparse attention, column-split DeltaNet scan), served as `qwen4-35b-a3b`. Q4_K /
   Q6_K weights are repacked at load for a mantissa-read GEMV. Pictures via `--vision mmproj-Qwen4-35B-A3B-BF16.gguf`
   (M-RoPE positions also for the sparse-attention indexer): [docs/QWEN4.md](docs/QWEN4.md).
+  Unsloth's UD-Q4_K_XL also loads (split GGUF, IQ4_NL embedding and n-gram table, Q8_0 dense matrices, mixed
+  Q4_K / Q5_K / Q6_K experts, MTP layer inside the pack): it loops less on long agent prompts (llama.cpp: reasoning
+  closed in 14 of 16 samples vs 5 of 16 for Q4_K_M), decodes at 90 t/s and needs ~0.9 GiB more per GPU, so 262144
+  context with MTP takes `--batch 1536` or less, and less again for full-size pictures (docs/QWEN4.md, "Unsloth
+  UD-Q4_K_XL").
 
 * One live sequence (requests are served one at a time; concurrent requests wait). Other conversations are kept as
   parked sequences in host memory and must match from their start or from one of their restore points (Qwen4 only;

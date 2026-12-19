@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace duet {
@@ -14,13 +15,13 @@ const char* ggml_type_name(uint32_t t) {
         case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1";
         case GT_Q5_0: return "Q5_0"; case GT_Q5_1: return "Q5_1"; case GT_Q8_0: return "Q8_0"; case GT_Q2_K: return "Q2_K";
         case GT_Q3_K: return "Q3_K"; case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
-        case GT_BF16: return "BF16"; default: return "?";
+        case GT_IQ4_NL: return "IQ4_NL"; case GT_BF16: return "BF16"; default: return "?";
     }
 }
 size_t ggml_block_bytes(uint32_t t) {
     switch (t) {
         case GT_F32: return 4; case GT_F16: return 2; case GT_BF16: return 2;
-        case GT_Q4_0: return 18; case GT_Q4_1: return 20; case GT_Q5_0: return 22; case GT_Q5_1: return 24; case GT_Q8_0: return 34;
+        case GT_Q4_0: case GT_IQ4_NL: return 18; case GT_Q4_1: return 20; case GT_Q5_0: return 22; case GT_Q5_1: return 24; case GT_Q8_0: return 34;
         case GT_Q2_K: return 84; case GT_Q3_K: return 110; case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
         default: return 0;
     }
@@ -28,7 +29,7 @@ size_t ggml_block_bytes(uint32_t t) {
 int ggml_block_elems(uint32_t t) {
     switch (t) {
         case GT_F32: case GT_F16: case GT_BF16: return 1;
-        case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q5_1: case GT_Q8_0: return 32;
+        case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q5_1: case GT_Q8_0: case GT_IQ4_NL: return 32;
         case GT_Q2_K: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 256;
         default: return 0;
     }
@@ -88,19 +89,40 @@ int64_t rd_int(Buf& b, uint32_t t) {
 double rd_float(Buf& b, uint32_t t) { return t == 6 ? (double) b.rd<float>() : b.rd<double>(); }
 }  // namespace
 
-Gguf::~Gguf() { if (fd_ >= 0) ::close(fd_); }
+Gguf::~Gguf() { for (int fd : fds_) if (fd >= 0) ::close(fd); }
 
 bool Gguf::open(const std::string& path, std::string& err) {
     path_ = path;
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) { err = "cannot open " + path; return false; }
-    Buf b{fd_};
+    if (!parse(0, true, path, err)) return false;
+    // a split model: the other parts are NAME-0000k-of-0000N.gguf next to the first
+    const int64_t nsplit = get_int("split.count", 1);
+    if (nsplit > 1) {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "-00001-of-%05lld.gguf", (long long) nsplit);
+        const size_t at = path.size() >= std::strlen(tag) ? path.size() - std::strlen(tag) : std::string::npos;
+        if (at == std::string::npos || path.compare(at, std::string::npos, tag) != 0) {
+            err = "a split model opens from its first part (" + std::string(tag + 1) + "): " + path; return false;
+        }
+        for (int64_t k = 2; k <= nsplit; ++k) {
+            std::snprintf(tag, sizeof tag, "-%05lld-of-%05lld.gguf", (long long) k, (long long) nsplit);
+            if (!parse((int) k - 1, false, path.substr(0, at) + tag, err)) return false;
+        }
+    }
+    return true;
+}
+
+bool Gguf::parse(int file, bool first, const std::string& path, std::string& err) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "cannot open " + path; return false; }
+    fds_.push_back(fd); paths_.push_back(path);
+    Buf b{fd};
     char magic[4];
     b.raw(magic, 4);
     if (!b.ok || std::memcmp(magic, "GGUF", 4) != 0) { err = "not a GGUF file: " + path; return false; }
     const uint32_t version = b.rd<uint32_t>();
     if (version < 2) { err = "unsupported GGUF version"; return false; }
     const uint64_t nt = b.rd<uint64_t>(), nkv = b.rd<uint64_t>();
+    uint64_t align = 32;
     for (uint64_t i = 0; i < nkv && b.ok; ++i) {
         std::string key = b.str();
         const uint32_t t = b.rd<uint32_t>();
@@ -120,28 +142,30 @@ bool Gguf::open(const std::string& path, std::string& err) {
             else if (is_float(t)) v.f = rd_float(b, t);
             else { err = "unsupported value type in " + key; return false; }
         }
-        kv_.emplace(std::move(key), std::move(v));
+        if (key == "general.alignment" && !v.is_array && is_int(v.type)) align = (uint64_t) v.i;
+        if (first) kv_.emplace(std::move(key), std::move(v));   // the metadata of a split model are those of part 1
     }
-    tensors_.resize(nt);
+    const size_t t0 = tensors_.size();
+    tensors_.resize(t0 + nt);
     for (uint64_t i = 0; i < nt && b.ok; ++i) {
-        GgufTensor& T = tensors_[i];
+        GgufTensor& T = tensors_[t0 + i];
         T.name = b.str();
         const uint32_t nd = b.rd<uint32_t>();
         T.ne.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) T.ne[d] = (int64_t) b.rd<uint64_t>();
         T.type = b.rd<uint32_t>();
         T.offset = b.rd<uint64_t>();
+        T.file = file;
     }
     if (!b.ok) { err = "truncated GGUF header: " + path; return false; }
-    const uint64_t align = (uint64_t) get_int("general.alignment", 32);
     const uint64_t data_off = (b.pos + align - 1) / align * align;
-    for (size_t i = 0; i < tensors_.size(); ++i) {
+    for (size_t i = t0; i < tensors_.size(); ++i) {
         GgufTensor& T = tensors_[i];
         T.offset += data_off;
         const int be = ggml_block_elems(T.type);
         if (be == 0) { T.nbytes = 0; }
         else { int64_t n = 1; for (int64_t d : T.ne) n *= d; T.nbytes = (size_t) (n / be) * ggml_block_bytes(T.type); }
-        index_[T.name] = i;
+        if (!index_.emplace(T.name, i).second) { err = "tensor " + T.name + " twice in " + path_; return false; }
     }
     return true;
 }
@@ -173,7 +197,7 @@ bool Gguf::read(const GgufTensor& t, size_t offset, size_t nbytes, void* dst, st
     uint8_t* p = (uint8_t*) dst;
     uint64_t pos = t.offset + offset;
     while (nbytes) {
-        const ssize_t r = pread(fd_, p, std::min<size_t>(nbytes, 1u << 30), (off_t) pos);
+        const ssize_t r = pread(fds_[t.file], p, std::min<size_t>(nbytes, 1u << 30), (off_t) pos);
         if (r <= 0) { err = "read failed: " + t.name; return false; }
         p += r; pos += (uint64_t) r; nbytes -= (size_t) r;
     }

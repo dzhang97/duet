@@ -1671,8 +1671,11 @@ void handle_completion(int fd, const JV& req) {
         return c;
     };
     ThinkGuard guard(S.tk, prompt, S.loop_guard, S.reasoning_budget);   // a prompt that ends inside <think>
+    const bool want_toks = !stream && req["return_tokens"].truthy();   // the generated ids, for offline analysis
+    std::vector<int32_t> toks;
     GenResult R = generate(S, logits, max_tokens, sp, [&](int32_t tok) {
         if (S.fmt->is_end(S.tk, tok)) return false;
+        if (want_toks) toks.push_back(tok);
         pending += S.tk.decode(tok);
         // emit complete UTF-8 only
         size_t n = pending.size(), i = n;
@@ -1701,6 +1704,13 @@ void handle_completion(int fd, const JV& req) {
         return;
     }
     JV c = chunk(text, finish.c_str()); c.set("usage", usage_json(ps, R.n, R.ms)); c.set("timings", timings_json(ps, R.n, R.ms, R.drafted, R.accepted));
+    if (want_toks) {
+        JV ta = JV::arr();
+        for (int32_t t : toks) ta.push(JV::num(t));
+        JV ch = c["choices"].a[0];
+        ch.set("tokens", ta);
+        JV arr = JV::arr(); arr.push(ch); c.set("choices", arr);
+    }
     respond(fd, 200, c.dump());
 }
 
@@ -1864,6 +1874,8 @@ int main(int argc, char** argv) {
                 }
                 if (found.size() == 1) mtp_path = found[0];
                 else if (found.size() > 1) std::fprintf(stderr, "[duet-server] several mtp-*.gguf next to the model: pass --mtp FILE\n");
+                // none: a model that carries its MTP layer (blk.<n_layer>.nextn.*, e.g. unsloth's quants) is its own MTP file
+                else if (meta.get_int("qwen4exp.nextn_predict_layers", 0) > 0) mtp_path = pack;
             }
             if (spec) o.mtp_path = mtp_path;
             o.steer_path = steer_path;

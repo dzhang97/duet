@@ -255,6 +255,58 @@ the fused route; prefill always writes `LI`. Check: the same request after a res
 whatever ran before (four histories), and a cold full prefill agrees with the cached path except for ordinary
 rounding drift.
 
+## Unsloth UD-Q4_K_XL (2026-12-18)
+
+Why: the looping above depends on the quantization. On the 197k-token prompt in llama.cpp (temperature 1.0, top-k 20,
+8 samples per file and KV type, 16k-token cap, the server's loop criteria applied offline), Unsloth's
+`Qwen4-35B-A3B-UD-Q4_K_XL` closed `</think>` in 14 of 16 samples (f16 KV 8 / 8, q8_0 KV 6 / 8), the ggml-org Q4_K_M
+in 5 of 16 (2 / 8, 3 / 8; Fisher p = 0.003). The KV type mattered less (loops 3 of 16 with f16 vs 9 of 16 with q8_0,
+p = 0.07), and removing earlier looped reasoning from the history changed nothing measurable. In duet with UD (8-bit
+KV, `--no-loop-guard`, 16 samples, seeds 1000-1015): 10 closed the reasoning and gave the correct answer, 3 looped, 3
+were still reasoning at the cap; in line with llama.cpp on the same file (6 / 8, p = 0.22 against 14 / 16; 0.16
+against Q4_K_M's 5 / 16).
+
+The file differs from the ggml-org one in ways duet had to learn:
+
+* Split GGUF (`-00001-of-00002.gguf`, 24.7 + 11.5 GB): `Gguf::open` reads `split.count` parts; each tensor records its
+  part (the n-gram table is in the second one and is mmapped from there).
+* IQ4_NL token embedding and n-gram table (`k_embed<20>`, the IQ4_NL branch of `ple_gather`); Q8_0 embeddings too.
+* Q8_0 attention, GDN (`ssm_out`, `ssm_beta_alpha`, `attn_qkv_gate`), shared experts and hyper-connection matrices.
+  Q8_0 rows are repacked at load to `WF_Q8R` (per row: the K int8 values, then the K / 32 fp16 scales; exact) for
+  16-byte loads in the GEMVs and the GEMM tile loader. The fused hyper-connection kernels (`k_hc_upmix`, `gvx` down)
+  take Q8_0 as well as BF16.
+* Mixed expert formats: per layer the routed gate / up are Q4_K or Q5_K and down Q5_K or Q6_K, the shared expert Q8_0.
+  `gv_moe` launches the routed slots and the shared slot separately (the shared one on a side stream, concurrently),
+  `slot0` / `nsl` in `GV` select the slot range.
+* MTP layer embedded (`blk.40`, `qwen4exp.nextn_predict_layers` = 1): the server uses the pack itself when no
+  `mtp-*.gguf` is beside it. Its hyper-connection matrices are Q5_K, widened to BF16 at load (no fused Q5_K path).
+
+Results: KLD against llama.cpp on the same file 0.0281, top-1 94.7 % (assistant window at 22,903; Q4_K_M against its
+llama.cpp on the same window 0.0275 / 94.5 %); Q4_K_M logits bit-identical to before (4.5k-position dump).
+Decode (`q4 bench`, 512 tokens) 90 t/s vs 109 for Q4_K_M; through the server at 197k context with MTP 86.5 t/s on the
+loop prompt; prefill of the 197k prompt 1083 t/s at `--batch 1536`. Q8_0 repacking took decode from 78 to 88 t/s,
+the shared expert on a side stream and 8-byte loads in the Q5_K rows to 90. What is left of the gap: the Q8_0 GEMVs
+(attention, GDN, shared experts; `k_gv<WF_Q8R>`, one row per warp) and the Q5_K experts, which have no repacked path.
+
+Memory: UD costs ~0.9 GiB more per GPU than Q4_K_M (Q8_0 dense matrices, Q5_K / Q6_K experts; the n-gram table stays
+in host memory). At 262144 context `--batch 2560` does not load; 2048 loads without room for the speculation graphs
+(the server then runs without MTP); 1536 leaves 0.39 GiB free with MTP, vision and steering, but a 1024-token picture
+is then refused ("needs 325 MiB, 19 MiB free": the vision tower's weights and workspace come out of that). For
+pictures, MTP and 262144 together the batch has to go to ~512-768, or the context to ~229k at batch 1024 (unmeasured
+with a picture); the daemon still runs Q4_K_M.
+
+| Configuration (MTP on) | free per GPU |
+| --- | --- |
+| UD, 131072, batch 2560 | 0.76 GiB |
+| UD, 180224, batch 2560 | 0.44 GiB |
+| UD, 229376, batch 1024 | 0.82 GiB |
+| UD, 262144, batch 1024 | 0.62 GiB |
+| UD, 262144, batch 1536 | 0.39 GiB |
+
+Fixed on the way: when capturing a CUDA graph failed (out of memory while building the speculation graphs) the stream
+stayed in capture mode, so the next request and SIGTERM hung. `capture()` now ends the capture on every stream,
+destroys the partial graphs and clears the error; the server continues without speculation.
+
 ## Next
 
 1. Per-launch fixed cost, not bytes, is what is left: ~660 kernels per token, most 5-15 us. One-row k_gq launches cost
@@ -287,9 +339,8 @@ rounding drift.
    (+0.6 % more read speed, 1590-1596 t/s) does not fit a picture. fp16 normed streams (item 2) would shrink the
    prefill buffers (~570 KB per chunk row now) and make 3072 fit; so would ~192k context.
 5. Not measured yet: prefill with the power limit raised (`sudo nvidia-smi -pl 250`; clocks sit at ~1.18-1.23 GHz of
-   1.33 under the 125 W cap, so ~+10 % expected, less for decode), and Unsloth's UD-Q4_K_XL (Q8_0 attention / GDN /
-   shared-expert matrices, IQ4_NL n-gram table: needs IQ4_NL and fast Q8_0 paths, ~1.4 GB more per GPU, a 36 GB
-   download; likely more accurate, probably slower decode).
+   1.33 under the 125 W cap, so ~+10 % expected, less for decode). UD-Q4_K_XL decode (90 vs 109 t/s): a repacked
+   Q5_K expert path, and Q8_0 GEMVs that read more rows per warp (see "Unsloth UD-Q4_K_XL").
 6. Caveat: the chunk's n-gram rows go through one pinned host buffer (`h_ple_m`) that a multi-chunk `prefill` call
    refills while the previous chunk's upload may still be queued. Safe today only because kernel launches block once
    the launch queue fills (checked: identical logits with a sync after every chunk); double-buffer it with an event

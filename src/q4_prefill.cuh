@@ -71,6 +71,12 @@ __device__ __forceinline__ void deq16(const uint8_t* __restrict__ row, int sb, i
             const int q = ((ql[l] >> (4 * (quad >> 1))) & 15) | (((qh[l] >> (2 * quad)) & 3) << 4);
             out[i] = d * (float) sc[8 * n + l / 16 + 2 * quad] * (float) (q - 32);
         }
+    } else if (FMT == WF_Q8R) {   // values of chunk sb at sb * 32, its scale after the K values
+        const float d = __half2float(*(const __half*) (row + K + (size_t) sb * 2));
+        const uint4 w = __ldg((const uint4*) (row + (size_t) sb * 32 + 16 * h));
+        const int8_t* q = (const int8_t*) &w;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) out[i] = d * (float) q[i];
     } else if (FMT == WF_Q8_0) {
         const uint8_t* B = row + (size_t) sb * 34;
         const float d = __half2float(*(const __half*) B);
