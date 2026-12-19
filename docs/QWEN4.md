@@ -1,4 +1,4 @@
-# Qwen4: status and what duet needs (2026-12-04)
+# Qwen4: status and what duet needs (2026-12-04, updated 2026-12-18)
 
 ## Released models
 
@@ -232,7 +232,8 @@ The looping seen with Hermes (reasoning that repeats "Making the call." / "I'm p
 ever closing `</think>`) is the model: on the 197k-token prompt that once ran 65,040 tokens to the context limit, 2 of 3
 samples (temperature 1.0, top-k 20) looped within 16k tokens, and it is no better at 70k (the same question with 127k
 tokens of older history removed: 4 of 6 samples still reasoning at 4096 tokens, vs 3 of 6 at 197k) or with
-`presence_penalty` 1.5 (5 of 6). The server's reasoning guard ends such loops (README, "Reasoning loops"): with it,
+`presence_penalty` 1.5 (5 of 6). It does depend on the quantization: see "Unsloth UD-Q4_K_XL" (Q4_K_M loops far
+more often than UD on this prompt). The server's reasoning guard ends such loops (README, "Reasoning loops"): with it,
 4 of 4 samples of that prompt finished (two closed by the guard at 10-12k reasoning tokens, then a correct answer or
 a sensible tool call; two finished on their own), and none of 6 unrelated long-reasoning prompts (code with a review
 pass, number theory, primes, an itinerary, a red-black tree trace, a recurrence) triggered it.
@@ -257,6 +258,11 @@ rounding drift.
 
 ## Unsloth UD-Q4_K_XL (2026-12-18)
 
+Status: duet loads and serves `models/Qwen4-35B-A3B-UD/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (commit
+750ce34), but the daemon (`models.json`, `qwen4-35b-a3b`) still runs the ggml-org Q4_K_M at `--ctx 262144 --batch
+2560`: with UD that configuration does not load, and no tested UD configuration yet has 262144 context, MTP and
+full-size pictures together (see Memory below; the choice of what to give up is open, item 8 of "Next").
+
 Why: the looping above depends on the quantization. On the 197k-token prompt in llama.cpp (temperature 1.0, top-k 20,
 8 samples per file and KV type, 16k-token cap, the server's loop criteria applied offline), Unsloth's
 `Qwen4-35B-A3B-UD-Q4_K_XL` closed `</think>` in 14 of 16 samples (f16 KV 8 / 8, q8_0 KV 6 / 8), the ggml-org Q4_K_M
@@ -272,7 +278,8 @@ The file differs from the ggml-org one in ways duet had to learn:
   part (the n-gram table is in the second one and is mmapped from there).
 * IQ4_NL token embedding and n-gram table (`k_embed<20>`, the IQ4_NL branch of `ple_gather`); Q8_0 embeddings too.
 * Q8_0 attention, GDN (`ssm_out`, `ssm_beta_alpha`, `attn_qkv_gate`), shared experts and hyper-connection matrices.
-  Q8_0 rows are repacked at load to `WF_Q8R` (per row: the K int8 values, then the K / 32 fp16 scales; exact) for
+  Q8_0 rows of the projections (not the hyper-connection mixers, which stay ggml Q8_0 for the fused kernels) are
+  repacked at load to `WF_Q8R` (per row: the K int8 values, then the K / 32 fp16 scales; exact) for
   16-byte loads in the GEMVs and the GEMM tile loader. The fused hyper-connection kernels (`k_hc_upmix`, `gvx` down)
   take Q8_0 as well as BF16.
 * Mixed expert formats: per layer the routed gate / up are Q4_K or Q5_K and down Q5_K or Q6_K, the shared expert Q8_0.
@@ -302,6 +309,31 @@ with a picture); the daemon still runs Q4_K_M.
 | UD, 229376, batch 1024 | 0.82 GiB |
 | UD, 262144, batch 1024 | 0.62 GiB |
 | UD, 262144, batch 1536 | 0.39 GiB |
+
+How it was checked (repeat these after any change to the paths above):
+
+* Q4_K_M unchanged: `q4 dump <Q4_K_M> ids.txt out.bin 4500` before and after, `cmp` (bit-identical).
+* Accuracy: `q4 acc <UD> ids.txt ref.bin 24576` against a reference from `llref` built on llama.cpp-qwen4
+  (`g++ -O2 -std=c++17 tools/llref.cpp -I$Q/include -I$Q/ggml/include -L$Q/build/bin -lllama -lggml -lggml-base
+  -Wl,-rpath,$Q/build/bin`, `Q` = the llama.cpp-qwen4 checkout), window on assistant tokens (see "Long context").
+* Speed: `q4 bench <model> 512`; per kernel `nsys profile -t cuda --cuda-graph-trace=node` then
+  `nsys stats -r cuda_gpu_kern_sum -f csv` (`cuda_gpu_trace` for per-launch grid sizes).
+* Loops: the 197k prompt (as token ids) to `/v1/completions` with `return_tokens: true`, a seed per sample, server
+  started with `--no-loop-guard`; the prefix cache reuses the prefill, so samples after the first cost only their
+  decode. Each sample is classified offline with ThinkGuard's criteria (answered = `</think>` emitted; loop = the
+  line / 16-gram repetition thresholds fired first; unfinished = neither by the cap).
+* Memory: start the server with the exact daemon arguments and read `GPUn: ... free` and `speculative on/off` in its
+  log, then send a 1024-token picture: free memory after load is not the whole story (see below).
+
+Lessons:
+
+* Estimating memory from the file's tensor sizes said +0.4 GiB per GPU for UD; loading showed +0.9. Measure by loading.
+* `speculative off` in the ready line means the speculation graphs (~0.45 GiB) did not fit; the server says nothing
+  else, so check that line when changing `--ctx` / `--batch` or the model.
+* The vision tower's per-picture workspace (325 MiB for 1024 tokens) is allocated at request time from what the
+  engine left free, so a configuration can load with vision on and still refuse every large picture.
+* Loop rates need many samples: 16 per arm separated Q4_K_M from UD (p = 0.003) but not clearly the KV types (3 vs 9
+  loops of 16, p = 0.07). Duet and llama.cpp on the same file agree within that noise (10 / 16 vs 6 / 8).
 
 Fixed on the way: when capturing a CUDA graph failed (out of memory while building the speculation graphs) the stream
 stayed in capture mode, so the next request and SIGTERM hung. `capture()` now ends the capture on every stream,
@@ -339,8 +371,7 @@ destroys the partial graphs and clears the error; the server continues without s
    (+0.6 % more read speed, 1590-1596 t/s) does not fit a picture. fp16 normed streams (item 2) would shrink the
    prefill buffers (~570 KB per chunk row now) and make 3072 fit; so would ~192k context.
 5. Not measured yet: prefill with the power limit raised (`sudo nvidia-smi -pl 250`; clocks sit at ~1.18-1.23 GHz of
-   1.33 under the 125 W cap, so ~+10 % expected, less for decode). UD-Q4_K_XL decode (90 vs 109 t/s): a repacked
-   Q5_K expert path, and Q8_0 GEMVs that read more rows per warp (see "Unsloth UD-Q4_K_XL").
+   1.33 under the 125 W cap, so ~+10 % expected, less for decode). UD-Q4_K_XL: items 8 and 9.
 6. Caveat: the chunk's n-gram rows go through one pinned host buffer (`h_ple_m`) that a multi-chunk `prefill` call
    refills while the previous chunk's upload may still be queued. Safe today only because kernel launches block once
    the launch queue fills (checked: identical logits with a sync after every chunk); double-buffer it with an event
@@ -363,6 +394,17 @@ destroys the partial graphs and clears the error; the server continues without s
    `hash(file) ^ f(scale)`; 0 -> 1 -> 0 -> 1 -> 0.5 alternation reproduces each answer from its own cache.
    Not done: additive control vectors, a direction-extraction tool (`q4 resid`), per-effort directions, and a
    capability sweep over scales (the published s = 1.5 overshoots: the component is reversed, x-0.5 at scale 1).
+
+8. UD-Q4_K_XL in the daemon (open): pick what to give up at 262144, then confirm with the daemon's arguments and a
+   1024-token picture before editing `models.json` (it takes effect on the daemon's next load of qwen4). Candidates:
+   `--batch` ~768 (keeps 262144; prefill slower, how much unmeasured), `--ctx` ~229376 at `--batch` 1024, or no
+   full-size pictures at `--batch` 1536. Also unmeasured: Q4_K_M prefill on the same 197k prompt (UD did 1083 t/s at
+   batch 1536), needed to state UD's prefill cost.
+9. UD speed: decode 90 vs 109 t/s. The Q8_0 GEMVs read one row per warp (`row_q8r` / `rowx_q8r`); several rows per
+   warp or a `k_gq`-style kernel for Q8R is the next step, then a repacked Q5_K expert format. Prefill: the
+   injection kernel `k_hc_inj` needs BF16 hyper-connection down matrices (`m.down.fmt == WF_BF16` in `hc_pre_m`), so
+   UD's Q8_0 ones take the generic GEMM path; a Q8R `k_hc_inj` would close that. The MTP layer's Q5_K mixers are
+   widened to BF16 at load (memory, not speed).
 
 Measured against Scream-P100 (Megla123/Scream-P100, a Pascal fork of Strata's split engine; their numbers are
 self-reported single runs at 125 W, UD-Q4_K_XL, 768k profile), 2026-12-05 after the second pass, also at 125 W:
