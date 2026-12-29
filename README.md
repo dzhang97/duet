@@ -1,10 +1,11 @@
 # duet — a bespoke inference engine for 2× Tesla P100
 
-duet runs **Inkling-2-Mini** (SQ-20 `.strata` pack) and **Qwen3.5 / 3.8 dense hybrids** (GGUF arch `qwen35`, e.g.
-Qwen3.8-27B Q6_K; see [Qwen](#qwen35--38-gguf)) on two 16 GB P100s (sm_60, PCIe through the host bridge) with every
-operation tensor-parallel across both cards. It is written from scratch for this machine: fp32 math on Pascal,
-weights decoded on the fly (BF16 trunk, SF4/NVFP4 and MX8 experts exactly as stored), CUDA graphs for decode,
-batched GEMM prefill, and an OpenAI-compatible server with prefix reuse.
+duet runs **Inkling-2-Mini** (SQ-20 `.strata` pack), **Qwen3.5 / 3.8 dense hybrids** (GGUF arch `qwen35`),
+**Qwen4-35B-A3B** (GGUF arch `qwen4exp`), and **Muse Glimmer 1.5 (30B)** (GGUF arch `muse-glimmer`, NVFP4 + DFlash-2
+speculative decoding + vision; see [docs/GLIMMER.md](docs/GLIMMER.md)) on two 16 GB P100s (sm_60, PCIe through the host
+bridge) with every operation tensor-parallel across both cards. It is written from scratch for this machine: fp32/fp16
+math on Pascal, weights decoded on the fly (BF16 trunk, SF4/NVFP4, Q4_K/Q6_K and MX8), CUDA graphs for decode and
+verification, batched GEMM prefill, and an OpenAI-compatible server with prefix reuse.
 
 ## Results (this machine, GPUs ≤ 70 °C)
 
@@ -155,6 +156,17 @@ conversation interleaved with a second chat fell back to its 22k-token system bl
 re-prefilled, ~140 s each); the replay test now prefills 13-1125 tokens on those turns. Restore points are not kept
 across restarts (the records are).
 
+**Automated SSD auto-save (`--cache-dir`).** When `--cache-dir` is enabled (automatic for every LLM worker under
+`duet-daemon`), `duet-server` periodically streams unsaved cache state directly from GPU to SSD (`fdatasync` + atomic
+`.meta` rename + directory `fsync`) so a sudden power loss or crash loses at most a few minutes of work instead of an
+entire 128k+ conversation:
+* `--auto-save-idle SEC` (default `60`, `0` disables): flushes unsaved state in the background once the server has been
+  idle for `SEC` seconds (non-blocking `try_lock`, zero impact on active requests).
+* `--auto-save-max SEC` (default `300`, `0` disables): flushes at least every `SEC` seconds during continuous back-to-back
+  agent turns (after sending the response) and mid-prefill during long cold prefills.
+* Once the new snapshot is durably `fsync`'d, older superseded strict-prefix files of the same conversation are removed
+  automatically so a growing chat uses only one file on disk.
+
 CLI tools:
 
 ```
@@ -299,12 +311,13 @@ disk-bound).
 
 ## Pictures
 
-All three models (Inkling-2-Mini, Qwen3.8, Qwen4) read pictures (PNG, JPEG, WebP via the system libwebp, BMP, GIF) in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
+All four model families (Inkling-2-Mini, Qwen3.8, Qwen4, Muse Glimmer 1.5) read pictures (PNG, JPEG, WebP via the system libwebp, BMP, GIF) in chat messages (OpenAI `image_url` parts, Responses `input_image`, as base64 `data:` URLs;
 the server fetches no remote URLs) in user and tool messages:
 
 ```sh
-./build/duet-server ... --vision ../models/Inkling-2-Mini/Inkling-2-Mini-Vision.strata          # Inkling
-./build/duet-server ... --vision ../models/Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf             # both Qwen files
+./build/duet-server ... --vision ../models/Inkling-2-Mini/Inkling-2-Mini-Vision.strata              # Inkling
+./build/duet-server ... --vision ../models/Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf                 # Qwen3.8 / Qwen4
+./build/duet-server ... --vision ../models/Muse-Glimmer-1.5-30B/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf # Muse Glimmer 1.5
 ```
 
 * Towers (`vision.cu`): Inkling's (23 layers, 20 px patches, CLS, LayerScale, axial 2D rotary, 2x2 merge -> 2304) and
@@ -371,8 +384,8 @@ Every weight file, its source repository, size, licence notes and conversions: [
   prompt (merged into one the client wrote there); for videos they go over the model's `"defaults"` in the job.
   Load-time settings (weights, GPU placement, `--linear-scale`) stay in `models.json`. The turbo / distilled models run
   at `--cfg-scale 1.0`, where a negative prompt has no effect; a scale above 1 doubles the steps' cost.
-* Edits (`/v1/images/edits`, `image[]` plus optional `mask`) need a model marked `"edits": true` in `models.json`: only
-  `minimax-h3-image` (its Qwen3-VL-32B encoder carries the vision tower; `/v1/models` lists `"edits": true|false` on
+* Edits (`/v1/images/edits`, `image[]` plus optional `mask`) need a model marked `"edits": true` in `models.json`:
+  `minimax-h3-image` and `minimax-h3-image-comfy` (their Qwen3-VL-32B encoder carries the vision tower; `/v1/models` lists `"edits": true|false` on
   every image model, so clients can pick edit-capable models from it); refer to the inputs as `<Picture 1>`,
   `<Picture 2>`, ... in the prompt (768x768 in ~2 min with the model switch). A request naming another image model gets a 400 (Z-Image-Turbo is
   text-to-image only and its worker aborts on a reference image; Qwen-Image 2.1 can edit but needs its encoder's
@@ -399,17 +412,51 @@ Every weight file, its source repository, size, licence notes and conversions: [
   settings above) returns a
   job at once; poll `GET /v1/videos/{id}` (`status`, `progress`) and fetch `/content` (MP4: H.264 + AAC, remuxed by the
   daemon to a standard `+faststart` file; needs the system `ffmpeg`, which sd-server also uses to encode).
-* Measured (2x P100): MiniMax-H3-Image (20B, UD-Q4_K_XL, 6 steps, Qwen3-VL-32B Q2 encoder on the second GPU)
-  1024x1024 in 42 s; Krea-2 Turbo (Q8_0) 113 s. LTX-2.5 distilled (22B Q4_K_M split over both GPUs, 8 steps with
-  Lightricks' fixed distilled sigmas, Gemma 4 12B encoder at Q8_0): 864x480 with a soundtrack, 49 frames (2 s) in
-  175 s. Its encoder must stay Q8_0: a Q4_K conversion loses the prompt (every clip becomes a generic talking person);
-  the encoder and VAEs come from Lightricks' gated repo (licence accepted on Hugging Face, read token). MiniMax-H3 HyperFlow H3 Flash (14B Q6_K, 6 steps): 864x480 with a
-  soundtrack, 56 frames (2.3 s) in 366-475 s. It needs `--linear-scale` /
-  `--attn-scale` 0.0078125, without which fp16 overflows above ~512x288 (black frames); the undistilled pruned H3
-  overflowed too and takes 20 steps (~19 min a clip), so it is not configured.
-  Z-Image-Turbo 1024x1024 in 57 s (8 steps), Qwen-Image-2.1-Turbo 70 s;
-  Wan2.2-TI2V-5B 832x480 2 s (33 frames, 20 steps) in 290 s, 640x352 2 s in 180 s through the API; Pocket TTS ~4x
-  real time on the CPU, Qwen3-TTS ~2x on a GPU; Qwen3-ASR-0.6B on the CPU: a 4 s voice note in under 1 s.
+* **Pascal (`sm_60`) & Dual-GPU Tensor Parallelism (`sd.cpp`):** all 7 image and video diffusion models run with
+  true simultaneous 2× P100 Tensor Parallelism (`--backend ...,diffusion=cuda0&cuda1,... --split-mode diffusion=tp`),
+  direct GPU↔GPU P2P BF16 AllReduce (`allreduce.cu`), dual-GPU layer-split Text Encoders (`te=cuda0&cuda1`,
+  `--split-mode te=layer,diffusion=tp`) on standalone MiniMax-H3 image & video so TE + DiT + VAE stay 100% resident,
+  cached per-subgraph `ggml_ext` fusion plans (`sd.rope_apply`, `sd.modulate`, `sd_rms_affine`, `gated_residual`) on
+  `Meta(CUDA0,CUDA1)`, `sm_60` `half2` (`__hfma2` + `ex2.approx`) tiled FlashAttention (`2.0×` faster `flash_attn_tile`),
+  vectorized 100%-occupancy Pascal `half2` K-quant dequantizers (`dequantize_block_q4_K/q5_K/q6_K_f16_fast` in
+  `convert.cu`) + small-M fused `half2` QGEMM (`mmq-f16-pascal.cu`, `32 ≤ M ≤ 256`), Pascal `half2` `conv3d.cu` Video
+  VAE decode (`1.36×` faster Wan2.2 VAE), unlocked `sm_60` `swiglu_f16`, FP16 MLP GEMMs on MiniMax-H3 (with
+  `--linear-scale 0.0078125`), and `--cache-mode easycache` on 20-step `wan2.2-ti2v-5b`. Further optimization
+  opportunities (LTX-2.5 AllReduce fusion, CFG data parallelism, dual-GPU temporal VAE tiling):
+  [docs/MEDIA_OPT.md](docs/MEDIA_OPT.md).
+* Measured (2× P100, per-step denoising `s/it` and PSNR vs single-GPU reference):
+  - **MiniMax-H3-Image** (20B UD-Q4_K_XL, 1024×1024, 6 steps): **6.20 → 2.51 s/it (2.47× faster)**; **17.2 s warm end-to-end** (`0.6 s` TE + `15.1 s` sampling + `1.2 s` VAE, down from 63.1 s via `te=layer,diffusion=tp` full VRAM residency; PSNR 24.3 dB vs 1-GPU).
+  - **Krea-2-Turbo** (Q8_0, 1024×1024, 8 steps): **10.22 → 5.64 s/it (1.81× TP speedup)**; 45.1 s warm denoising (PSNR 31.4 dB).
+  - **Z-Image-Turbo** (Q8_0, 1024×1024, 8 steps): **5.11 → 2.98 s/it (1.72× TP speedup)**; 23.8 s warm denoising (PSNR 33.4 dB).
+  - **Qwen-Image-2.1-Turbo** (Q8_0, 1024×1024, 8 steps, `qwen_image_2_1_prefix_cache=false`): **5.90 → 3.75 s/it (1.57× TP speedup)**; 30.0 s warm denoising (PSNR 36.7 dB).
+  - **LTX-2.5 distilled** (22B Q4_K_M, 864×480, 25 frames, 8 steps, video + audio): **5.41 → 3.57 s/it (1.52× faster)**; 28.6 s warm denoising (PSNR 30.7 dB vs baseline). Its Gemma 4 12B encoder must stay Q8_0 (Q4_K loses the prompt).
+  - **MiniMax-H3 HyperFlow Flash** (14B Q6_K, 864×480, 22 frames, 6 steps, video + audio): **9.85 → 5.49 s/it (1.79× TP speedup)** on top of Pascal FA + FP16 MLP; **48.1 s warm end-to-end** (`2.0 s` TE + `34.0 s` sampling + `9.5 s` VAE, saving `−45.1 s`/clip via `te=layer,diffusion=tp` full VRAM residency; PSNR 33.0 dB vs 1-GPU). Requires `--linear-scale 0.0078125 --attn-scale 0.0078125` to prevent FP16 overflow.
+  - **Wan2.2-TI2V-5B** (Q8_0, 832×480, 33 frames, 20 steps, CFG 5.0): **7.27 → 4.66 s/it** with TP (154.8 → 102.6 s, 1.56×), **55.7 s (2.78× faster sampling)** with TP + `--cache-mode easycache` (PSNR 25.3 dB, skips 10/20 steps), and **68 → 50.0 s (1.36× faster)** Video VAE decode via Pascal `half2` `conv3d.cu`.
+  - Pocket TTS ~4× real time on CPU, Qwen3-TTS ~2× on GPU; Qwen3-ASR-0.6B on CPU: a 4 s voice note in under 1 s.
+* **ComfyUI Co-Resident Generator + VLM Reviewer (`co_resident`):** `duet-daemon` supports symmetric `"co_resident"`
+  GPU worker pairing in `models.json` so a compact VLM reviewer stays loaded on `CUDA1` alongside a 2× P100 TP image
+  or video generator — eliminating the 1–2 minute disk swap on every generate → critique → rewrite iteration.
+  - **VLM Reviewer:** `qwen3.5-9b-vlm` (aliases `vlm`, `reviewer`, `qwen3.5-9b`) runs `Qwen3.5-9B-UD-Q4_K_XL.gguf` +
+    `mmproj-Qwen3.5-9B-F16.gguf` on `CUDA1` via `llama-server` (`CUDA_VISIBLE_DEVICES=1`, 8192 ctx, Q8_0 KV,
+    `--image-max-tokens 1024`, `--reasoning-budget 384`, **6.6 GiB idle / 7.4 GiB active**, **~59–60 t/s** decode,
+    `2.6 s` single-image / `3.9 s` 4-frame prefill, `~12 s` thinking critique). Use variant `qwen3.5-9b-vlm-fast`
+    (aliases `vlm-fast`, `reviewer-fast`, `enable_thinking: false`) for **`~4.6 s`** direct critique + prompt rewrite
+    with zero reload.
+  - **Zero-swap scheduling:** requests for any already-loaded worker run immediately; starting a compatible peer
+    bypasses `switch_idle`; switching between co-resident generators (e.g. `qwen-image-2.1-turbo` → `wan2.2-ti2v-5b`)
+    keeps `qwen3.5-9b-vlm` loaded; requesting a full-32 GB LLM (`muse-glimmer-1.5`, `qwen4-35b-a3b`, etc.) cleanly
+    unloads both workers in parallel. `GET /v1/daemon/status` reports `"loaded_models": [...]`.
+  - **Verified co-resident pairings with `qwen3.5-9b-vlm` (all 7 media models supported, all 7 in 2× P100 TP):**
+    - `minimax-h3-image-comfy` (image + `/v1/images/edits`, 1024×1024, 2× P100 TP w/ stage cycling; standalone `minimax-h3-image` keeps fast 17.2 s resident TE): **~62 s** warm iter + **10.8 s** review; peak VRAM `12.2 / 14.5 GiB`.
+    - `qwen-image-2.1-turbo` (image, 1024×1024, 2× P100 TP): **35 s** warm iter + **4.6–12 s** review; steady VRAM `7.3 / 11.4 GiB`.
+    - `z-image-turbo` (image, 1024×1024, 2× P100 TP): **~27 s** warm iter + **4.8 s** review; steady VRAM `8.4 / 10.8 GiB`.
+    - `krea-2-turbo` (image, 1024×1024, 2× P100 TP): **~50 s** warm iter + **4.6 s** review; steady VRAM `11.3 / 14.6 GiB`.
+    - `wan2.2-ti2v-5b` (video, 832×480, 4 s / 65 f, 2× P100 TP + EasyCache + `half2` VAE): **~75 s** sampling + VAE + **12.6 s** 4-frame review; steady VRAM `5.8 / 10.3 GiB`.
+    - `ltx-2.5` (video + audio, 864×480, 3 s / 73 f, 2× P100 TP, Q8_0 Gemma-4 TE via `--params-backend te=disk,diffusion=disk,vae=disk --disable-segmented-compute`): **163–165 s** full clip + **12.5 s** 4-frame review; peak VRAM `15.6 / 15.9 GiB` (verified at default 864×480 3 s; for longer clips use `wan2.2-ti2v-5b` or unload the VLM).
+    - `minimax-h3-comfy` (video + audio, 14B `Q4_K_M`, 864×480, 3 s / 73 f, 2× P100 TP w/ stage cycling; standalone `minimax-h3` keeps `Q6_K` + resident TE): **214.1 s** full clip (**−108.2 s / 1.51× faster** than single-GPU `Q6_K`) + **12.3 s** 4-frame review; peak VRAM `12.8 / 15.1 GiB`.
+  - **GPU split notes:** **All 7 of 7** co-resident generators run 2× P100 TP (`diffusion=cuda0&cuda1`).
+    `qwen3.5-9b-vlm` is intentionally pinned to `CUDA1` on `llama.cpp-p100` (`-fa on`, CUDA graphs, FP16 `mmproj`) so
+    all `16.3 GiB` of `CUDA0` remains free for heavy text encoders and VAEs (`12–15 GiB`).
 * Workers to build once: `~/lcpp/sd.cpp` (`cmake -B build -DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60`),
   `~/lcpp/pockettts.cpp` (`cmake -B build`, CPU), `~/lcpp/qwentts.cpp` (`cmake -B build -DGGML_CUDA=ON
   -DCMAKE_CUDA_ARCHITECTURES=60`); weights under `~/lcpp/models/media/`.
@@ -455,6 +502,18 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 
 ## Limitations / next
 
+* **Muse Glimmer 1.5 (30B)** (GGUF arch `muse-glimmer`, `Muse-Glimmer-1.5-30B-NVFP4.gguf`, served as
+  `muse-glimmer-1.5`, aliases `glimmer` / `muse-glimmer` / `muse`): **47.1 t/s** plain decode at 512 ctx (**46.4** at
+  4k, **44.9** at 32k, **41.4** at 150k, **38.5** at 256k, **33.3** at 512k, **25.8 t/s at 1M** via `NV4P` HFMA2 GEMV
+  438–506 GB/s, `BK=32` tiled `ex2`/HFMA2 16-head shared-KV Flash-Decoding, and register-cached FP16 P2P all-reduce),
+  **41–46+ t/s** on sampled (`T=1.0`, `extra_high`) agentic/tool-calling workloads via exact single-kernel GPU top-K
+  sampling, **68–76 t/s** greedy with DFlash-2 (`dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, 15-token block drafts +
+  selector lattice, CUDA-graphed draft & verify), **108.1 t/s** on code edits (prompt lookup + verify-16), **315 / 280
+  / 195 t/s** prefill (512 / 4k / 32k), full **1M native context (`--ctx 1048576`)** with `1.36 / 1.56 GiB` free
+  VRAM/GPU (`3.96 / 4.16 GiB` at 256k), 8-bit global KV (13 global NoPE + 39 SWA-2048 FP16 layers), streaming Q8_0
+  44-layer vision tower (`--vision mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 1024 tokens/image), ATEM XML tool calls,
+  reasoning effort (`none`..`xhigh`/`extra_high`), checkpoints/parking/SSD auto-save; KLD 0.00058 vs `llama.cpp`
+  (top-1 98.4 %, PPL 20.35 vs 20.36): [docs/GLIMMER.md](docs/GLIMMER.md).
 * Qwen4-35B-A3B (GGUF arch `qwen4exp`) runs: 109 t/s decode (llama.cpp 41.6; 87 t/s at 500k context), 111-114 t/s
   fresh writing with MTP speculation through the server (llama.cpp 48), 251-270 t/s on edits (prompt lookup, verify of
   up to 16 tokens), 1550-1592 t/s prefill from 5k to 37k tokens (llama.cpp 598 at 512; fp16 GEMM tiles, two-half
@@ -497,3 +556,4 @@ OpenAI-style `/v1/videos` API above works from any OpenAI SDK.
 * Images are not supported.
 * Steering: only the projection ("ablate") mode with published edit files; no additive control vectors, no tool to
   derive directions here, and the capability cost per scale is unmeasured ([Steering](#steering-qwen4)).
+* Engine audit (2026-12-20): documented correctness findings (32-bit P2P spin-flag wraparound across `ink_*`/`qw_*`/`q4_*`, `auto_save_cache` ↔ `park_live` restore-point interaction, engine-specific races/edge cases) and throughput/context-window roadmap for Inkling, Qwen3.8, and Qwen4 in [docs/ENGINE_AUDIT.md](docs/ENGINE_AUDIT.md).

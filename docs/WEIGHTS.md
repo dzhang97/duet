@@ -11,6 +11,8 @@ choice. Paths are under `~/lcpp/models/`. Download with
 | --- | --- | --- | --- |
 | `Inkling-2-Mini/Inkling-2-Mini-Vision.strata` | `strata-engine/Inkling-2-Mini-Strata` | 0.64 GB | Lossless BF16 (422 tensors). Pairs with the SQ packs (`-v2` pairs with SQv2). SHA-256 `6589eff4...` matches the repo's SHA256SUMS. |
 | `Qwen3.8-27B/mmproj-Qwen3.8-27B-BF16.gguf` | `unsloth/Qwen3.8-27B-GGUF` `mmproj-BF16.gguf` | 0.93 GB | Used by both Qwen files: Huihui's `mmproj-model-bf16.gguf` has identical tensors (all 334 compared), only metadata differs. |
+| `Muse-Glimmer-1.5-30B/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 2.37 GB | 44-layer MetaClip2 / Pixtral-style ViT (`patch=16`, `2x2` merge -> 6656, up to 1024 tokens). Streamed layer-by-layer from mmapped GGUF (~12 MB permanent host RAM, 0 VRAM idle). Pairs with `Muse-Glimmer-1.5-30B-NVFP4.gguf` (16.5 GiB) and `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` (2.54 GiB) from the same repo. |
+| `Qwen3.5-9B/Qwen3.5-9B-UD-Q4_K_XL.gguf` + `mmproj-Qwen3.5-9B-F16.gguf` | `unsloth/Qwen3.5-9B-GGUF` (`Qwen3.5-9B-UD-Q4_K_XL.gguf`, `mmproj-F16.gguf`) | 5.97 + 0.92 GB | Co-resident ComfyUI VLM reviewer (`qwen3.5-9b-vlm` / `qwen3.5-9b-vlm-fast`) on `CUDA1` via `llama-server` (`-c 8192 -ctk q8_0 -ctv q8_0 --image-max-tokens 1024 --reasoning-budget 384`, 6.6–7.4 GiB VRAM, ~60 t/s). FP16 mmproj chosen over BF16 for native Pascal `sm_60` `half2` math. |
 
 ## Images (`sd-server`, stable-diffusion.cpp `f93d45b`)
 
@@ -29,7 +31,7 @@ Splitting one denoiser over both GPUs (`diffusion=cuda0&cuda1`) is a layer pipel
 | Model | Files (source) | Size | Measured (864x480, with soundtrack) |
 | --- | --- | --- | --- |
 | `ltx-2.5` (default) | `distilled/ltx-2.5-22b-distilled-transformer-Q4_K_M.gguf` (`vantagewithai/LTX-2.5-GGUF`, ungated mirror); from the **gated** `Lightricks/LTX-2.5` (licence accepted on Hugging Face, read token in `~/lcpp/hf.token`): `vae/ltx-2.5-video-vae-conv-bf16.safetensors` (the conv VAE; the default one is a diffusion decoder sd.cpp lacks), `vae/ltx-2.5-audio-vae-bf16.safetensors`, `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` | 15.7 + 1.8 + 26.3 GB | 49 frames (2 s) in 175 s |
-| `minimax-h3` | `fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q6_K.gguf` (`VideoRebirthAI/hyperflow-h3-flash`), `qwen3vl_32b_minimax_h3-Q2_K_M.gguf` (`leejet/MiniMax-H3-GGUF`), `vae/minimax_h3_video_vae_fp16.safetensors` and `vae/minimax_h3_audio_vae_fp32.safetensors` (`Comfy-Org/MiniMax-H3`) | 30.5 GB | 56 frames (2.3 s) in 366-475 s |
+| `minimax-h3` | `fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q6_K.gguf` (11.5 GB, standalone) & `minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf` (9.05 GB, co-resident `minimax-h3-comfy` 2× P100 TP) (`VideoRebirthAI/hyperflow-h3-flash`), `qwen3vl_32b_minimax_h3-Q2_K_M.gguf` (`leejet/MiniMax-H3-GGUF`), `vae/minimax_h3_video_vae_fp16.safetensors` and `vae/minimax_h3_audio_vae_fp32.safetensors` (`Comfy-Org/MiniMax-H3`) | 39.6 GB (incl. both DiT quants) | 22 f warm in 48.1 s (`Q6_K` standalone, resident TE); 73 f (3 s) in 214.1 s (`Q4_K_M` TP co-resident w/ VLM) |
 | `wan2.2-ti2v-5b` | `Wan2.2-TI2V-5B-Q8_0.gguf` (`QuantStack/Wan2.2-TI2V-5B-GGUF`), `umt5-xxl-encoder-Q8_0.gguf` (`city96/umt5-xxl-encoder-gguf`), `wan2.2_vae.safetensors` (`Comfy-Org/Wan_2.2_ComfyUI_Repackaged` `split_files/vae/`) | 12.9 GB | 33 frames (2 s, silent) in 290 s |
 
 The LTX-2.5 text encoder is converted once, on the CPU (90 s):
