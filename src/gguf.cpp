@@ -15,22 +15,25 @@ const char* ggml_type_name(uint32_t t) {
         case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1";
         case GT_Q5_0: return "Q5_0"; case GT_Q5_1: return "Q5_1"; case GT_Q8_0: return "Q8_0"; case GT_Q2_K: return "Q2_K";
         case GT_Q3_K: return "Q3_K"; case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
-        case GT_IQ4_NL: return "IQ4_NL"; case GT_BF16: return "BF16"; default: return "?";
+        case GT_IQ4_NL: return "IQ4_NL"; case GT_IQ4_XS: return "IQ4_XS"; case GT_BF16: return "BF16";
+        case GT_MXFP4: return "MXFP4"; case GT_NVFP4: return "NVFP4"; default: return "?";
     }
 }
 size_t ggml_block_bytes(uint32_t t) {
     switch (t) {
         case GT_F32: return 4; case GT_F16: return 2; case GT_BF16: return 2;
+        case GT_MXFP4: return 17; case GT_NVFP4: return 36;
         case GT_Q4_0: case GT_IQ4_NL: return 18; case GT_Q4_1: return 20; case GT_Q5_0: return 22; case GT_Q5_1: return 24; case GT_Q8_0: return 34;
-        case GT_Q2_K: return 84; case GT_Q3_K: return 110; case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
+        case GT_Q2_K: return 84; case GT_Q3_K: return 110; case GT_IQ4_XS: return 136; case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
         default: return 0;
     }
 }
 int ggml_block_elems(uint32_t t) {
     switch (t) {
         case GT_F32: case GT_F16: case GT_BF16: return 1;
-        case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q5_1: case GT_Q8_0: case GT_IQ4_NL: return 32;
-        case GT_Q2_K: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 256;
+        case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q5_1: case GT_Q8_0: case GT_IQ4_NL: case GT_MXFP4: return 32;
+        case GT_NVFP4: return 64;
+        case GT_Q2_K: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: case GT_IQ4_XS: return 256;
         default: return 0;
     }
 }

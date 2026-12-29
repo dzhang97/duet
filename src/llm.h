@@ -9,6 +9,7 @@
 #include "ink_engine.h"
 #include "qw_engine.h"
 #include "q4_engine.h"
+#include "gl_engine.h"
 
 namespace duet {
 
@@ -62,6 +63,7 @@ public:
     virtual bool has_drafter() const { return false; }
     virtual bool can_verify() const { return false; }
     virtual int max_verify() const { return 17; }   // tokens per verify (anchor + drafts)
+    virtual int max_draft() const { return 7; }     // max drafter tokens per round (15 for DFlash-2, 7 for DSpark/MTP)
     virtual bool prepare_speculative(std::string& err) { err = "no speculative decoding"; return false; }
     virtual bool verify(const int32_t*, int, int, float*, int32_t*, std::string& err) { err = "no verify"; return false; }
     virtual bool commit(int, std::string& err) { err = "no verify"; return false; }
@@ -69,6 +71,25 @@ public:
     // sampled drafting: one draft step's best k (logit, id) candidates (step i follows step i - 1; i == 0 the anchor)
     virtual bool can_draft_topk() const { return false; }
     virtual bool draft_topk(int32_t, int, int, int, std::vector<std::pair<float, int32_t>>&, std::string& err) { err = "no drafter"; return false; }
+    // DFlash-2 tree speculation (full 15x16x16 lattice + tree verify + KV compaction)
+    virtual bool can_tree_spec() const { return false; }
+    virtual bool draft_lattice(int32_t, int, int32_t[15][16], float[15][16][16], std::string& err) { err = "no lattice"; return false; }
+    virtual bool verify_tree(const int32_t*, const int*, const uint16_t*, int, int, float*, int32_t*, std::string& err) { err = "no tree verify"; return false; }
+    virtual bool verify_tree_topk(const int32_t*, const int*, const uint16_t*, int, int, int, float,
+                                  std::vector<std::vector<std::pair<float, int32_t>>>&, std::vector<double>&, std::string& err) {
+        err = "no tree verify"; return false;
+    }
+    virtual bool commit_tree(const int*, int, std::string& err) { err = "no tree commit"; return false; }
+    // GPU top-K sampling (avoids full-vocab PCIe logit copy + CPU nth_element)
+    virtual bool can_topk_sample() const { return false; }
+    virtual bool decode_topk(int32_t, int, int, float, std::vector<std::pair<float, int32_t>>&, double&, std::string& err) {
+        err = "no gpu topk"; return false;
+    }
+    virtual bool verify_topk(const int32_t*, int, int, int, float,
+                             std::vector<std::vector<std::pair<float, int32_t>>>&, std::vector<double>&, std::string& err) {
+        err = "no gpu topk"; return false;
+    }
+    virtual bool read_logits_row(int, float*, std::string& err) { err = "no gpu topk"; return false; }
     // steering (Q4 with a steering file): the scale for the following calls; steer_key identifies the setting the
     // engine state is computed with (0: unsteered), for the prompt cache
     virtual bool has_steer() const { return false; }
@@ -210,6 +231,79 @@ public:
     bool draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) override {
         return e.draft_topk(t, pos, i, k, out, err);
     }
+};
+
+class GlLlm : public LlmEngine {
+public:
+    GlEngine e;
+    int vocab() const override { return e.config().vocab; }
+    int embed_width() const override { return e.config().D; }
+    void set_image_rows(const float* rows) override { e.set_image_rows(rows); }
+    bool decode(int32_t t, int pos, float* l, std::string& err) override { return e.decode(t, pos, l, err); }
+    bool prefill(const int32_t* t, int n, int pos, float* l, std::string& err) override { return e.prefill(t, n, pos, l, err); }
+    int32_t last_argmax() override { return e.last_argmax(); }
+    void reset() override { e.reset(); }
+    bool save_checkpoint(int s, int pos, std::string& err) override { return e.save_checkpoint(s, pos, err); }
+    bool restore_checkpoint(int s, int& pos, std::string& err) override { return e.restore_checkpoint(s, pos, err); }
+    int park_checkpoint(int s, std::string& err) override { return e.park_checkpoint(s, err); }
+    bool restore_parked(int id, int& pos, std::string& err) override { return e.restore_parked(id, pos, err); }
+    bool parked_alive(int id) const override { return e.parked_alive(id); }
+    void drop_parked(int id) override { e.drop_parked(id); }
+    bool parked_data(int id, const void*& d, size_t& n, int& pos) const override { return e.parked_data(id, d, n, pos); }
+    int import_parked(const void* d, size_t n, int pos, std::string& err) override { return e.import_parked(d, n, pos, err); }
+    void set_park_evict(bool on) override { e.set_park_evict(on); }
+    size_t park_record_bytes(int pos) const override { return e.park_record_bytes(pos); }
+    bool park_checkpoint_file(int s, const std::string& path, int& pos, size_t& n, std::string& err) override { return e.park_checkpoint_file(s, path, pos, n, err); }
+    bool restore_file(const std::string& path, int pos, size_t n, std::string& err) override { return e.restore_file(path, pos, n, err); }
+    size_t state_bytes() const override { return e.state_bytes(); }
+    bool checkpoint_state(int s, std::vector<uint8_t>& out, std::string& err) override { return e.checkpoint_state(s, out, err); }
+    bool parked_state(int id, const std::string& f, int pos, std::vector<uint8_t>& out, std::string& err) override {
+        return e.parked_state(id, f, pos, out, err);
+    }
+    bool restore_prefix(int id, const std::string& f, int pos, size_t n, int rows, const std::vector<uint8_t>& st, std::string& err) override {
+        return e.restore_prefix(id, f, pos, n, rows, st, err);
+    }
+    bool has_drafter() const override { return e.has_dflash(); }
+    bool can_verify() const override { return true; }
+    int max_verify() const override { return e.max_verify(); }
+    int max_draft() const override { return e.max_draft(); }
+    bool prepare_speculative(std::string& err) override { return e.prepare_speculative(err); }
+    bool verify(const int32_t* t, int m, int pos, float* l, int32_t* am, std::string& err) override { return e.verify(t, m, pos, l, am, err); }
+    bool commit(int n, std::string& err) override { return e.commit(n, err); }
+    bool spec_round(int32_t a, int pos, int nd, int32_t* d, int32_t* am, float* l, std::string& err) override {
+        return e.spec_round(a, pos, nd, d, am, l, err);
+    }
+    bool can_draft_topk() const override { return e.has_dflash(); }
+    bool draft_topk(int32_t t, int pos, int i, int k, std::vector<std::pair<float, int32_t>>& out, std::string& err) override {
+        return e.draft_topk(t, pos, i, k, out, err);
+    }
+    bool can_tree_spec() const override { return e.has_dflash(); }
+    bool draft_lattice(int32_t anchor, int pos, int32_t cand_out[15][16], float scores_out[15][16][16], std::string& err) override {
+        return e.draft_lattice(anchor, pos, cand_out, scores_out, err);
+    }
+    bool verify_tree(const int32_t* t, const int* depth, const uint16_t* mask, int m, int pos,
+                     float* l, int32_t* am, std::string& err) override {
+        return e.verify_tree(t, depth, mask, m, pos, l, am, err);
+    }
+    bool verify_tree_topk(const int32_t* t, const int* depth, const uint16_t* mask, int m, int pos,
+                          int k, float temp, std::vector<std::vector<std::pair<float, int32_t>>>& out,
+                          std::vector<double>& sums_all, std::string& err) override {
+        return e.verify_tree_topk(t, depth, mask, m, pos, k, temp, out, sums_all, err);
+    }
+    bool commit_tree(const int* accept_slots, int n, std::string& err) override {
+        return e.commit_tree(accept_slots, n, err);
+    }
+    bool can_topk_sample() const override { return true; }
+    bool decode_topk(int32_t t, int pos, int k, float temp, std::vector<std::pair<float, int32_t>>& out,
+                     double& sum_all, std::string& err) override {
+        return e.decode_topk(t, pos, k, temp, out, sum_all, err);
+    }
+    bool verify_topk(const int32_t* t, int m, int pos, int k, float temp,
+                     std::vector<std::vector<std::pair<float, int32_t>>>& out, std::vector<double>& sums_all,
+                     std::string& err) override {
+        return e.verify_topk(t, m, pos, k, temp, out, sums_all, err);
+    }
+    bool read_logits_row(int row, float* dst, std::string& err) override { return e.read_logits_row(row, dst, err); }
 };
 
 }  // namespace duet

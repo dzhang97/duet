@@ -20,10 +20,12 @@ add_library(duet_core STATIC
   src/tokenizer.cpp
   src/chat.cpp
   src/qwen_chat.cpp
+  src/glimmer_chat.cpp
   src/ink_engine.cu
   src/gguf.cpp
   src/qw_engine.cu
   src/q4_engine.cu
+  src/gl_engine.cu
   src/vision.cu
 )
 target_include_directories(duet_core PUBLIC src)
@@ -31,7 +33,7 @@ target_link_libraries(duet_core PUBLIC CUDA::cudart CUDA::cublas :libzstd.so.1 p
 set_target_properties(duet_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
 # kernel headers: make every .cu rebuild when any of them changes (nvcc depfiles are not always picked up)
 file(GLOB DUET_KERNEL_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h)
-set_source_files_properties(src/ink_engine.cu src/qw_engine.cu src/q4_engine.cu PROPERTIES OBJECT_DEPENDS "${DUET_KERNEL_HEADERS}")
+set_source_files_properties(src/ink_engine.cu src/qw_engine.cu src/q4_engine.cu src/gl_engine.cu PROPERTIES OBJECT_DEPENDS "${DUET_KERNEL_HEADERS}")
 
 add_executable(duet src/main.cpp)
 target_link_libraries(duet PRIVATE duet_core)
@@ -67,6 +69,9 @@ target_link_libraries(tok_test PRIVATE duet_core)
 
 add_executable(q4 tools/q4_main.cpp)
 target_link_libraries(q4 PRIVATE duet_core)
+
+add_executable(gl tools/gl_main.cpp)
+target_link_libraries(gl PRIVATE duet_core)
 
 add_executable(qw tools/qw_main.cpp)
 target_link_libraries(qw PRIVATE duet_core)

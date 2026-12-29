@@ -40,6 +40,7 @@ public:
 std::unique_ptr<ChatFormat> make_inkling_format();
 std::unique_ptr<ChatFormat> make_qwen_format();
 std::unique_ptr<ChatFormat> make_qwen4_format();
+std::unique_ptr<ChatFormat> make_glimmer_format();
 
 // Qwen3.5+ chat template (tokenizer.chat_template of the qwen35 GGUFs), exposed for tests
 bool render_qwen(const Tokenizer& tk, const JV& messages, const JV& tools, const JV& reasoning_effort, std::vector<int32_t>& out,
@@ -47,5 +48,8 @@ bool render_qwen(const Tokenizer& tk, const JV& messages, const JV& tools, const
 // Qwen4 chat template (tokenizer.chat_template of the qwen4exp GGUFs)
 bool render_qwen4(const Tokenizer& tk, const JV& messages, const JV& tools, const JV& reasoning_effort, std::vector<int32_t>& out,
                   std::string& err, std::string* text_out = nullptr);
+// Muse Glimmer 1.5 chat template
+bool render_glimmer(const Tokenizer& tk, const JV& messages, const JV& tools, const JV& reasoning_effort, std::vector<int32_t>& out,
+                    std::string& err, std::string* text_out = nullptr);
 
 }  // namespace duet
