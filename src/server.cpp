@@ -115,10 +115,99 @@ public:
     int reasoning_budget = -1;  // end reasoning at this many tokens (-1: no limit)
     int max_ctx = 0, vocab = 0;
     std::mutex mu;   // one request on the engine at a time
+    int req_fd = -1; // active client socket while mu is held (for disconnect detection)
     // pictures
     std::unique_ptr<VisionTower> vision;
     int32_t image_pad = -1;                // the template's one-per-picture placeholder token
     const PicSet* pics = nullptr;          // the running request's pictures (set under mu)
+
+    // live progress for long prefill / decode (lock-free reads from GET /status + live TTY bar / stderr heartbeats)
+    struct LiveProgress {
+        // 0 = idle, 1 = restore, 2 = prefill, 3 = decode
+        std::atomic<int> phase{0};
+        std::atomic<int> prompt_tokens{0};
+        std::atomic<int> cached_tokens{0};
+        std::atomic<int> prefill_done{0};
+        std::atomic<int> prefill_total{0};
+        std::atomic<int> decode_done{0};
+        std::atomic<int> decode_max{0};
+        std::atomic<int> live_ctx{0};
+        std::atomic<double> t_phase{0.0};
+        int prefill_base = 0;      // under mu
+        double last_log_s = 0.0;   // under mu
+    } prog;
+    bool tty_err = ::isatty(STDERR_FILENO) != 0;
+    std::mutex tty_mu;
+    bool tty_dirty = false;
+    static void fmt_dur(double s, char* buf, size_t n) {
+        const int t = std::max(0, (int) std::lround(s));
+        if (t < 60) std::snprintf(buf, n, "%ds", t);
+        else if (t < 3600) std::snprintf(buf, n, "%dm%02ds", t / 60, t % 60);
+        else std::snprintf(buf, n, "%dh%02dm", t / 3600, (t % 3600) / 60);
+    }
+    void clear_live_line() {
+        if (!tty_err) return;
+        std::lock_guard<std::mutex> lk(tty_mu);
+        if (tty_dirty) { std::fputs("\r\033[K", stderr); std::fflush(stderr); tty_dirty = false; }
+    }
+    void draw_live_line() {
+        if (!tty_err) return;
+        std::lock_guard<std::mutex> lk(tty_mu);
+        const int ph = prog.phase.load(std::memory_order_relaxed);
+        if (ph == 0) {
+            if (tty_dirty) { std::fputs("\r\033[K", stderr); std::fflush(stderr); tty_dirty = false; }
+            return;
+        }
+        const double tph = prog.t_phase.load(std::memory_order_relaxed);
+        const double el = tph > 0 ? std::max(0.0, now_s() - tph) : 0.0;
+        char eb[24], etab[24], line[256] = "";
+        fmt_dur(el, eb, sizeof eb);
+        if (ph == 1) {
+            if (el < 0.5) return;
+            std::snprintf(line, sizeof line, "[duet-server] restore: %d cached tokens from disk... (%s)",
+                          prog.cached_tokens.load(std::memory_order_relaxed), eb);
+        } else if (ph == 2) {
+            const int done = prog.prefill_done.load(std::memory_order_relaxed);
+            const int tot  = prog.prefill_total.load(std::memory_order_relaxed);
+            if (tot <= 0 || (tot <= batch_ && el < 1.0)) return;
+            const double frac = std::max(0.0, std::min(1.0, (double) done / tot));
+            const int fill = (int) std::lround(frac * 20.0);
+            char bar[21];
+            for (int i = 0; i < 20; ++i) bar[i] = i < fill ? '=' : (i == fill && done < tot ? '>' : ' ');
+            bar[20] = '\0';
+            if (done <= 0 || el < 0.05) {
+                std::snprintf(line, sizeof line, "[duet-server] prefill [%s] 0/%d (0.0%%) | %s", bar, tot, eb);
+            } else {
+                const double tps = done / el;
+                fmt_dur((tot - done) / std::max(1e-6, tps), etab, sizeof etab);
+                std::snprintf(line, sizeof line, "[duet-server] prefill [%s] %d/%d (%.1f%%) | %.1f t/s | %s | ETA %s",
+                              bar, done, tot, 100.0 * frac, tps, eb, etab);
+            }
+        } else if (ph == 3) {
+            if (el < 0.8) return;
+            const int done = prog.decode_done.load(std::memory_order_relaxed);
+            const double tps = el > 0.05 ? done / el : 0.0;
+            std::snprintf(line, sizeof line, "[duet-server] decode: %d tok | %.1f t/s | %s | ctx %d",
+                          done, tps, eb, prog.live_ctx.load(std::memory_order_relaxed));
+        }
+        if (line[0]) {
+            std::fprintf(stderr, "\r\033[K%s", line);
+            std::fflush(stderr);
+            tty_dirty = true;
+        }
+    }
+    struct PhaseGuard {
+        Service& S;
+        ~PhaseGuard() { S.prog.phase.store(0, std::memory_order_relaxed); S.clear_live_line(); }
+    };
+
+    // auto-save state (all defaults active when --cache-dir is set; 0 disables each trigger)
+    double auto_save_idle = 60.0;          // save to SSD after this many idle seconds
+    double auto_save_max  = 300.0;         // save at least this often during active turns or long prefills
+    std::atomic<bool> req_busy{false};
+    std::atomic<double> last_activity_s{0.0};
+    std::atomic<double> last_save_atomic{0.0};
+    double last_save_s_ = 0.0;
 
     bool prepare(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err, double steer = 0) {
         // steering of this request (prompt and generation): cached states computed with another setting do not match
@@ -138,6 +227,7 @@ public:
         return ok;
     }
     bool prepare_inner(const std::vector<int32_t>& prompt, std::vector<float>& logits, PrepStats& st, std::string& err) {
+        PhaseGuard pg{*this};
         const double t0 = now_s();
         st = PrepStats{}; st.prompt = (int) prompt.size();
         if (prompt.empty()) { err = "empty prompt"; return false; }
@@ -152,10 +242,23 @@ public:
                 std::fprintf(stderr, " [%zu] live=%d prompt=%d", i, i < live_.size() ? live_[i] : -1, i < prompt.size() ? prompt[i] : -1);
             std::fprintf(stderr, "\n");
         }
+        // Check if any parked record (RAM pool or SSD) or restore point matches further than the current live sequence.
+        // Without this check, an empty live_ (right after startup, model switch, or an aborted prefill) satisfies
+        // l_live == live_.size() == 0 and would bypass the entire parked cache!
+        bool parked_longer = false;
+        if (!live_.empty() && l_live == live_.size() && live_.size() < prompt.size()) {
+            for (const Parked& q : pk_) {
+                if (q.sk != cur_sk_ || !alive(q)) continue;
+                const size_t l = lcp(q.toks, prompt);
+                if (l == q.toks.size() && l > live_.size() && !(l == prompt.size() && q.logits.empty())) { parked_longer = true; break; }
+                for (const Point& p : q.pts)
+                    if ((size_t) p.pos <= l && (size_t) p.pos < prompt.size() && (size_t) p.pos > live_.size()) { parked_longer = true; break; }
+                if (parked_longer) break;
+            }
+        }
         int start = -1;
-        if (l_live == live_.size() && live_.size() < prompt.size()) {
+        if (!live_.empty() && !parked_longer && l_live == live_.size() && live_.size() < prompt.size()) {
             start = (int) live_.size();   // pure extension of the live sequence
-            if (start == 0) { engp->reset(); live_sk_ = cur_sk_; }
         } else {
             // the live sequence is about to be replaced: keep its latest prompt-end state in host memory
             park_live(prompt, st);
@@ -185,6 +288,14 @@ public:
             if (pbest && (!best || plen > best->toks.size())) {
                 int pos = 0;
                 st.from_disk = !(pbest->id && engp->parked_alive(pbest->id));
+                prog.prompt_tokens.store((int) prompt.size(), std::memory_order_relaxed);
+                prog.cached_tokens.store((int) plen, std::memory_order_relaxed);
+                prog.t_phase.store(now_s(), std::memory_order_relaxed);
+                prog.phase.store(1, std::memory_order_relaxed);
+                if (!tty_err && st.from_disk && plen >= 16384) {
+                    std::fprintf(stderr, "[duet-server] restore: loading %zu cached tokens from disk%s...\n", plen, ptbest ? " (restore point)" : "");
+                    std::fflush(stderr);
+                }
                 if (ptbest) {
                     pbest->used = ptbest->used = ++tick_;
                     std::string e2;
@@ -237,6 +348,21 @@ public:
         }
         st.cached = start;
         st.prefilled = (int) prompt.size() - start;
+        prog.prompt_tokens.store((int) prompt.size(), std::memory_order_relaxed);
+        prog.cached_tokens.store(start, std::memory_order_relaxed);
+        prog.prefill_base = start;
+        prog.prefill_done.store(0, std::memory_order_relaxed);
+        prog.prefill_total.store(st.prefilled, std::memory_order_relaxed);
+        prog.live_ctx.store(start, std::memory_order_relaxed);
+        const double tpf = now_s();
+        prog.t_phase.store(tpf, std::memory_order_relaxed);
+        prog.last_log_s = tpf;
+        prog.phase.store(2, std::memory_order_relaxed);
+        if (!tty_err && st.prefilled > 2 * batch_) {
+            std::fprintf(stderr, "[duet-server] prefill: starting %d tokens (cached %d / %zu)\n", st.prefilled, start, prompt.size());
+            std::fflush(stderr);
+        }
+        if (tty_err && st.prefilled > batch_) draw_live_line();
         logits.assign((size_t) vocab, 0.f);
         // shared prefix (system prompt + tools): parked once, so new conversations with the same system block start there
         const size_t pe = fmt ? fmt->prefix_end(tk, prompt) : 0;
@@ -286,17 +412,40 @@ public:
         static const bool whole = std::getenv("DUET_NO_PIECES") != nullptr;   // A/B: one engine call
         while (!whole && b - a > 2 * batch_) {
             if (g_stopping) { err = "server shutting down"; return false; }
+            if (req_fd >= 0 && !client_alive(req_fd)) { err = "client disconnected"; return false; }
             const int e = a + batch_;
             const bool here = sslot >= 0 && snap > a && snap < e;
             if (!prefill_call(prompt, a, e - a, nullptr, here ? snap : -1, here ? sslot : -1, err)) return false;
             reached = e;
+            const int done = std::max(0, reached - prog.prefill_base);
+            const int tot = prog.prefill_total.load(std::memory_order_relaxed);
+            prog.prefill_done.store(done, std::memory_order_relaxed);
+            prog.live_ctx.store(reached, std::memory_order_relaxed);
+            const double now = now_s();
+            if (tty_err) {
+                draw_live_line();
+            } else if (tot > 2 * batch_ && done < tot && now - prog.last_log_s >= 10.0) {
+                const double el = std::max(1e-6, now - prog.t_phase.load(std::memory_order_relaxed));
+                const double tps = done / el;
+                const double eta = (tot - done) / std::max(1e-6, tps);
+                std::fprintf(stderr, "[duet-server] prefill: %d/%d tokens (%.1f%%, %.1f t/s, elapsed %.0fs, ETA %.0fs)\n",
+                             done, tot, 100.0 * done / tot, tps, el, eta);
+                std::fflush(stderr);
+                prog.last_log_s = now;
+            }
             if (sslot >= 0 && snap == e && !engp->save_checkpoint(sslot, snap, err)) return false;
+            if (!cache_dir_.empty() && auto_save_max > 0 && reached >= park_min_ && (now_s() - last_save_s_) >= auto_save_max) {
+                auto_save_partial(prompt, reached, sslot);
+            }
             a = e;
         }
         if (g_stopping) { err = "server shutting down"; return false; }
+        if (req_fd >= 0 && !client_alive(req_fd)) { err = "client disconnected"; return false; }
         const bool here = sslot >= 0 && snap > a && snap < b;
         if (!prefill_call(prompt, a, b - a, logits, here ? snap : -1, here ? sslot : -1, err)) return false;
         reached = b;
+        prog.prefill_done.store(std::max(0, reached - prog.prefill_base), std::memory_order_relaxed);
+        prog.live_ctx.store(reached, std::memory_order_relaxed);
         return true;
     }
     // one engine prefill of prompt[a, a + n): picture keys become rows of the mapped row table (encoded on demand)
@@ -396,9 +545,38 @@ public:
         if (pos >= max_ctx) { err = "context full"; return false; }
         const double t0 = now_s();
         if (!engp->decode(tok, pos, logits ? logits->data() : nullptr, err)) { live_.clear(); return false; }
-        if (spec_on) { const double dt = now_s() - t0; dpol[0].on_plain(dt); dpol[1].on_plain(dt); }
+        if (spec_on) { const double dt = now_s() - t0; dpol[0].on_plain(dt); dpol[1].on_plain(dt); tpol.on_plain(dt); }
         live_.push_back(tok);
         argmax = engp->last_argmax();
+        return true;
+    }
+    bool use_topk_gpu(const SampleParams& sp, int& k, float& temp) const {
+        if (!engp->can_topk_sample() || sp.temperature <= 0.0 || sp.penalized()) return false;
+        if (sp.top_k > 0 && sp.top_k <= 256) { k = sp.top_k; temp = 0.f; return true; }
+        if (sp.top_k <= 0 && (sp.top_p < 1.0 || sp.min_p > 0.0)) { k = 256; temp = (float) sp.temperature; return true; }
+        return false;
+    }
+    bool topk_row_probs(int row_idx, const std::vector<std::pair<float, int32_t>>& cand, double sum_all,
+                        const SampleParams& sp, std::vector<std::pair<int32_t, double>>& out, std::string& err) {
+        if (filtered_probs_topk(cand, sum_all, sp, out)) return true;
+        vrows.resize((size_t) vocab);
+        if (!engp->read_logits_row(row_idx, vrows.data(), err)) return false;
+        filtered_probs(vrows.data(), vocab, sp, out);
+        return true;
+    }
+    bool step_sample(int32_t tok, const SampleParams& sp, std::mt19937_64& rng, uint64_t step_idx, int32_t& out_tok, std::string& err) {
+        const int pos = (int) live_.size();
+        if (pos >= max_ctx) { err = "context full"; return false; }
+        int k = 0; float temp = 0.f;
+        if (!use_topk_gpu(sp, k, temp)) { err = "step_sample requires topk_gpu"; return false; }
+        const double t0 = now_s();
+        double sum_all = 0.0;
+        if (!engp->decode_topk(tok, pos, k, temp, tk_cand, sum_all, err)) { live_.clear(); return false; }
+        if (spec_on) { const double dt = now_s() - t0; dpol[0].on_plain(dt); dpol[1].on_plain(dt); tpol.on_plain(dt); }
+        live_.push_back(tok);
+        std::vector<std::pair<int32_t, double>> dist;
+        if (!topk_row_probs(0, tk_cand, sum_all, sp, dist, err)) { live_.clear(); return false; }
+        out_tok = gumbel_spec_on ? sample_gumbel(dist, gumbel_key, step_idx) : sample_from(dist, rng);
         return true;
     }
     size_t live_size() const { return live_.size(); }
@@ -407,13 +585,21 @@ public:
     // sampling), commit. emitted = accepted drafts + the following token (the new unprocessed anchor, last).
     // DSpark rounds (separate statistics for greedy and sampled requests: sampling accepts far fewer drafts) and
     // prompt-lookup rounds (short / long matched suffix)
-    SpecPolicy dpol[2], lpol[2] = {lookup_policy(), lookup_policy()};
+    SpecPolicy dpol[2], lpol[2] = {lookup_policy(), lookup_long_policy()};
+    TreeSpecPolicy tpol;
+    const bool tree_spec_on = !std::getenv("DUET_TREE_SPEC") || std::atoi(std::getenv("DUET_TREE_SPEC")) != 0;
+    const bool gumbel_spec_on = !std::getenv("DUET_GUMBEL") || std::atoi(std::getenv("DUET_GUMBEL")) != 0;
+    const bool wide_lookup_on = !std::getenv("DUET_WIDE_LOOKUP") || std::atoi(std::getenv("DUET_WIDE_LOOKUP")) != 0;
+    uint64_t gumbel_key = 0;
     int smode = 0;                                                    // 0 greedy, 1 sampled (set per request)
     SpecPolicy& pol() { return dpol[smode]; }
     int lbucket = 0;                                                  // bucket of the planned lookup round
     const bool trace = std::getenv("DUET_SPEC_TRACE") != nullptr;
     bool spec_on = false;
     std::vector<float> vrows;
+    std::vector<std::pair<float, int32_t>> tk_cand;
+    std::vector<std::vector<std::pair<float, int32_t>>> tk_cands;
+    std::vector<double> tk_sums;
     // draft plan for the next round: nd > 0 drafts (lookup: drafts filled from the context), 0 = plain decode
     int plan(int32_t anchor, int room, int32_t* lk, bool& lookup) {
         lookup = false;
@@ -421,34 +607,90 @@ public:
         live_.push_back(anchor);
         int ml = 0;
         const int vmax = engp->max_verify() - 1;
-        const int k = lookup_draft(live_, 4, std::min(std::min(SpecPolicy::ND_MAX, room), vmax), lk, 16384, &ml);
+        const int lvmax = wide_lookup_on ? vmax : std::min(15, vmax);
+        const int k = lookup_draft(live_, 4, std::min(std::min(SpecPolicy::ND_MAX, room), lvmax), lk, 32768, &ml);
         live_.pop_back();
         lbucket = lookup_bucket(ml);
         SpecPolicy& lp = lpol[lbucket];
         lp.t_plain = pol().t_plain;
         int bl = 0; double br = 0;
-        for (int nd = 1; nd <= k; ++nd) { const double r = lp.rate(nd); if (r > br) { br = r; bl = nd; } }
-        const int nd = pol().choose(std::min(std::min(7, vmax), room));
-        const double dr = nd > 0 ? pol().rate(nd) : pol().plain_rate();
+        const int kmax = std::min(k, lp.max_nd);
+        for (int nd = 1; nd <= kmax; ++nd) { const double r = lp.rate(nd); if (r > br) { br = r; bl = nd; } }
+        const int lim = std::min(std::min(engp->max_draft(), vmax), room);
+        int nd = 0;
+        double dr = pol().plain_rate();
+        if (smode == 1 && tree_spec_on && engp->can_tree_spec()) {
+            nd = tpol.choose(lim, &dr);
+        } else {
+            nd = pol().choose(lim);
+            dr = nd > 0 ? pol().rate(nd) : pol().plain_rate();
+        }
         if (bl > 0 && br > dr && br > pol().plain_rate() * 1.03) { lookup = true; return bl; }
         return nd;
     }
-    bool spec_step(int32_t anchor, int nd, const int32_t* lk, const SampleParams& sp, std::mt19937_64& rng, std::vector<int32_t>& emitted,
-                   std::string& err) {
+    bool spec_step(int32_t anchor, int nd, const int32_t* lk, const SampleParams& sp, std::mt19937_64& rng, uint64_t base_step,
+                   std::vector<int32_t>& emitted, std::string& err) {
         const int pos = (int) live_.size();
-        int32_t drafts[16], am[16];
+        int32_t drafts[SpecPolicy::ND_MAX + 1], am[SpecPolicy::ND_MAX + 1];
         const bool greedy = sp.temperature <= 0.0 && !sp.penalized();   // penalised argmax: from the rows
-        if (!greedy) vrows.resize((size_t) (nd + 1) * vocab);
+        int tk_k = 0; float tk_temp = 0.f;
+        const bool gpu_tk = !greedy && lk != nullptr && use_topk_gpu(sp, tk_k, tk_temp);
+        if (!greedy && !gpu_tk) vrows.resize((size_t) (nd + 1) * vocab);
         const double t0 = now_s();
         last_nd = nd;
+        if (sp.temperature > 0.0 && !lk && tree_spec_on && engp->can_tree_spec()) return spec_step_tree(anchor, nd, sp, rng, base_step, emitted, err);
         if (sp.temperature > 0.0 && !lk && draft_topk_k > 0 && engp->can_draft_topk()) return spec_step_sampled(anchor, nd, sp, rng, emitted, err);
-        if (lk) {
-            int32_t toks[16]; toks[0] = anchor;
-            for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
-            if (!engp->verify(toks, nd + 1, pos, greedy ? nullptr : vrows.data(), am, err)) { live_.clear(); return false; }
-        } else if (!engp->spec_round(anchor, pos, nd, drafts, am, greedy ? nullptr : vrows.data(), err)) { live_.clear(); return false; }
         int32_t next = 0;
-        const int k = accept_round(nd, drafts, am, greedy ? nullptr : vrows.data(), vocab, sp, rng, next);
+        int k = 0;
+        if (lk && gpu_tk) {
+            int32_t toks[SpecPolicy::ND_MAX + 1]; toks[0] = anchor;
+            for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
+            if (!engp->verify_topk(toks, nd + 1, pos, tk_k, tk_temp, tk_cands, tk_sums, err)) { live_.clear(); return false; }
+            std::vector<std::pair<int32_t, double>> d;
+            std::uniform_real_distribution<double> U(0.0, 1.0);
+            k = nd;
+            for (int j = 0; j <= nd; ++j) {
+                if (!topk_row_probs(j, tk_cands[j], tk_sums[j], sp, d, err)) { live_.clear(); return false; }
+                if (gumbel_spec_on) {
+                    const int32_t t_star = sample_gumbel(d, gumbel_key, base_step + (uint64_t) j);
+                    if (j < nd && drafts[j] == t_star) continue;
+                    next = t_star;
+                    k = j;
+                    break;
+                }
+                if (j == nd) { next = sample_from(d, rng); k = j; break; }
+                double p = 0.0;
+                for (const auto& x : d) if (x.first == drafts[j]) { p = x.second; break; }
+                if (p > 0.0 && U(rng) < p) continue;
+                next = sample_from(d, rng, drafts[j]);
+                k = j;
+                break;
+            }
+        } else {
+            if (lk) {
+                int32_t toks[SpecPolicy::ND_MAX + 1]; toks[0] = anchor;
+                for (int i = 0; i < nd; ++i) toks[1 + i] = drafts[i] = lk[i];
+                if (!engp->verify(toks, nd + 1, pos, greedy ? nullptr : vrows.data(), am, err)) { live_.clear(); return false; }
+            } else if (!engp->spec_round(anchor, pos, nd, drafts, am, greedy ? nullptr : vrows.data(), err)) { live_.clear(); return false; }
+            if (gumbel_spec_on && sp.temperature > 0.0) {
+                struct PenUndo { const SampleParams& sp; const int32_t* d; int n = 0; ~PenUndo() { if (sp.penalized()) for (int i = 0; i < n; ++i) sp.pen->sub(d[i]); } } undo{sp, drafts};
+                std::vector<std::pair<int32_t, double>> d;
+                k = nd;
+                for (int j = 0; j <= nd; ++j) {
+                    filtered_probs(vrows.data() + (size_t) j * vocab, vocab, sp, d);
+                    const int32_t t_star = sample_gumbel(d, gumbel_key, base_step + (uint64_t) j);
+                    if (j < nd && drafts[j] == t_star) {
+                        if (sp.penalized()) { sp.pen->add(drafts[j]); undo.n = j + 1; }
+                        continue;
+                    }
+                    next = t_star;
+                    k = j;
+                    break;
+                }
+            } else {
+                k = accept_round(nd, drafts, am, greedy ? nullptr : vrows.data(), vocab, sp, rng, next);
+            }
+        }
         if (!engp->commit(k + 1, err)) { live_.clear(); return false; }
         (lk ? lpol[lbucket] : pol()).on_round(nd, k, now_s() - t0);
         if (trace) std::fprintf(stderr, "[trace] %s nd=%d acc=%d %.1f ms | dspark acc %.2f lookup acc %.2f/%.2f tp %.1f ms\n", lk ? (lbucket ? "lookupL" : "lookupS") : "dspark", nd, k,
@@ -469,6 +711,89 @@ public:
     const double draft_pmin = std::getenv("DUET_DRAFT_PMIN") ? std::atof(std::getenv("DUET_DRAFT_PMIN")) : 0.2;
     std::vector<std::pair<float, int32_t>> dcand;
     std::vector<std::vector<std::pair<int32_t, double>>> dq;
+    int32_t lat_cand_[15][16] = {};
+    float lat_scores_[15][16][16] = {};
+    DraftTree dtree_;
+    bool spec_step_tree(int32_t anchor, int budget_nd, const SampleParams& sp, std::mt19937_64& rng, uint64_t base_step,
+                        std::vector<int32_t>& emitted, std::string& err) {
+        const int pos = (int) live_.size();
+        const double t0 = now_s();
+        if (!engp->draft_lattice(anchor, pos, lat_cand_, lat_scores_, err)) { live_.clear(); return false; }
+        if (gumbel_spec_on) {
+            build_dflash_tree_gumbel(anchor, lat_cand_, lat_scores_, sp, budget_nd + 1, budget_nd, tpol.step_acc, gumbel_key, base_step, dtree_);
+        } else {
+            build_dflash_tree(anchor, lat_cand_, lat_scores_, sp, budget_nd + 1, budget_nd, tpol.step_acc, rng, dtree_);
+        }
+        const int m = dtree_.n;
+        last_nd = m - 1;
+        int tk_k = 0; float tk_temp = 0.f;
+        const bool gpu_tk = use_topk_gpu(sp, tk_k, tk_temp);
+        int32_t next = 0;
+        int accept_slots[DraftTree::MAX_NODES];
+        int n_acc = 1;
+        accept_slots[0] = 0;
+        int first_trials = 0, first_accepts = 0;
+
+        if (m <= 1) {
+            if (gpu_tk) {
+                double sum_all = 0.0;
+                if (!engp->decode_topk(anchor, pos, tk_k, tk_temp, tk_cand, sum_all, err)) { live_.clear(); return false; }
+                std::vector<std::pair<int32_t, double>> d;
+                if (!topk_row_probs(0, tk_cand, sum_all, sp, d, err)) { live_.clear(); return false; }
+                next = gumbel_spec_on ? sample_gumbel(d, gumbel_key, base_step) : sample_from(d, rng);
+            } else {
+                vrows.resize((size_t) vocab);
+                if (!engp->decode(anchor, pos, vrows.data(), err)) { live_.clear(); return false; }
+                next = gumbel_spec_on ? sample_gumbel_logits(vrows.data(), vocab, sp, gumbel_key, base_step) : sample(vrows.data(), vocab, sp, rng);
+            }
+        } else {
+            if (gpu_tk) {
+                if (!engp->verify_tree_topk(dtree_.toks, dtree_.depth, dtree_.mask, m, pos, tk_k, tk_temp, tk_cands, tk_sums, err)) {
+                    live_.clear(); return false;
+                }
+            } else {
+                vrows.resize((size_t) m * vocab);
+                int32_t am[DraftTree::MAX_NODES];
+                if (!engp->verify_tree(dtree_.toks, dtree_.depth, dtree_.mask, m, pos, vrows.data(), am, err)) {
+                    live_.clear(); return false;
+                }
+            }
+            struct PenUndo {
+                const SampleParams& sp;
+                std::vector<int32_t> added;
+                ~PenUndo() { if (sp.penalized()) for (int32_t t : added) sp.pen->sub(t); }
+            } undo{sp};
+            std::vector<std::pair<int32_t, double>> dist;
+            int cur = 0;
+            for (;;) {
+                if (gpu_tk) {
+                    if (!topk_row_probs(cur, tk_cands[cur], tk_sums[cur], sp, dist, err)) { live_.clear(); return false; }
+                } else {
+                    filtered_probs(vrows.data() + (size_t) cur * vocab, vocab, sp, dist);
+                }
+                const int nxt_node = gumbel_spec_on
+                    ? accept_tree_node_gumbel(dtree_, cur, dist, gumbel_key, base_step, next, first_trials, first_accepts)
+                    : accept_tree_node(dtree_, cur, dist, rng, next, first_trials, first_accepts);
+                if (nxt_node < 0) break;
+                accept_slots[n_acc++] = nxt_node;
+                if (sp.penalized()) { sp.pen->add(dtree_.toks[nxt_node]); undo.added.push_back(dtree_.toks[nxt_node]); }
+                cur = nxt_node;
+            }
+            if (!engp->commit_tree(accept_slots, n_acc, err)) { live_.clear(); return false; }
+            tpol.on_round(budget_nd, accept_slots, n_acc, first_trials, first_accepts, now_s() - t0);
+        }
+        if (trace) std::fprintf(stderr, "[trace] tree m=%d/%d acc=%d %.1f ms | step_acc %.2f tp %.1f ms\n",
+                                m, budget_nd + 1, n_acc - 1, (now_s() - t0) * 1e3, tpol.step_acc, tpol.t_plain * 1e3);
+        live_.push_back(anchor);
+        emitted.clear();
+        for (int j = 1; j < n_acc; ++j) {
+            live_.push_back(dtree_.toks[accept_slots[j]]);
+            emitted.push_back(dtree_.toks[accept_slots[j]]);
+        }
+        emitted.push_back(next);
+        stats_rounds++; stats_tokens += n_acc;
+        return true;
+    }
     bool spec_step_sampled(int32_t anchor, int nd_max, const SampleParams& sp, std::mt19937_64& rng, std::vector<int32_t>& emitted,
                            std::string& err) {
         const int pos = (int) live_.size();
@@ -484,15 +809,44 @@ public:
             t = toks[1 + nd] = sample_from(dq[nd], rng);
         }
         last_nd = nd;
-        vrows.resize((size_t) (nd + 1) * vocab);
+        int tk_k = 0; float tk_temp = 0.f;
+        const bool gpu_tk = use_topk_gpu(sp, tk_k, tk_temp);
+        if (!gpu_tk) vrows.resize((size_t) (nd + 1) * vocab);
         int32_t next = 0;
         int k = 0;
         if (nd == 0) {   // nothing confident to draft: plain decode
-            if (!engp->decode(anchor, pos, vrows.data(), err)) { live_.clear(); return false; }
-            next = sample(vrows.data(), vocab, sp, rng);
+            if (gpu_tk) {
+                double sum_all = 0.0;
+                if (!engp->decode_topk(anchor, pos, tk_k, tk_temp, tk_cand, sum_all, err)) { live_.clear(); return false; }
+                std::vector<std::pair<int32_t, double>> d;
+                if (!topk_row_probs(0, tk_cand, sum_all, sp, d, err)) { live_.clear(); return false; }
+                next = sample_from(d, rng);
+            } else {
+                if (!engp->decode(anchor, pos, vrows.data(), err)) { live_.clear(); return false; }
+                next = sample(vrows.data(), vocab, sp, rng);
+            }
         } else {
-            if (!engp->verify(toks, nd + 1, pos, vrows.data(), am, err)) { live_.clear(); return false; }
-            k = accept_round_q(nd, toks + 1, dq, vrows.data(), vocab, sp, rng, next);
+            if (gpu_tk) {
+                if (!engp->verify_topk(toks, nd + 1, pos, tk_k, tk_temp, tk_cands, tk_sums, err)) { live_.clear(); return false; }
+                std::vector<std::pair<int32_t, double>> d, r;
+                std::uniform_real_distribution<double> U(0.0, 1.0);
+                k = nd;
+                for (int j = 0; j <= nd; ++j) {
+                    if (!topk_row_probs(j, tk_cands[j], tk_sums[j], sp, d, err)) { live_.clear(); return false; }
+                    if (j == nd) { next = sample_from(d, rng); k = j; break; }
+                    const double px = prob_of(d, toks[1 + j]), qx = prob_of(dq[j], toks[1 + j]);
+                    if (qx > 0.0 && U(rng) * qx < px) continue;
+                    r.clear();
+                    double tot = 0.0;
+                    for (const auto& x : d) { const double v = x.second - prob_of(dq[j], x.first); if (v > 0.0) { r.emplace_back(x.first, v); tot += v; } }
+                    next = tot > 0.0 ? sample_from(r, rng) : sample_from(d, rng);
+                    k = j;
+                    break;
+                }
+            } else {
+                if (!engp->verify(toks, nd + 1, pos, vrows.data(), am, err)) { live_.clear(); return false; }
+                k = accept_round_q(nd, toks + 1, dq, vrows.data(), vocab, sp, rng, next);
+            }
             if (!engp->commit(k + 1, err)) { live_.clear(); return false; }
             pol().on_round(nd, k, now_s() - t0);
         }
@@ -615,6 +969,10 @@ private:
         if (std::fclose(f) != 0) ok = false;
         if (ok && sync) { const int fd = ::open(tmp.c_str(), O_RDONLY); if (fd >= 0) { ::fdatasync(fd); ::close(fd); } }
         if (!ok || std::rename(tmp.c_str(), m.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+        if (sync) {
+            const int dfd = ::open(cache_dir_.c_str(), O_RDONLY | O_DIRECTORY);
+            if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+        }
         return true;
     }
     bool sync_meta_ = false;   // fdatasync records before their .meta (shutdown saves; spills during requests skip it)
@@ -667,6 +1025,10 @@ private:
                 return false;
             }
         }
+        if (r.id) {
+            const void* d = nullptr;
+            engp->parked_data(r.id, d, r.bytes, r.pos);
+        }
         if (!r.id && r.file.empty()) { if (!err.empty()) std::fprintf(stderr, "[duet-server] park: %s\n", err.c_str()); return false; }
         pk_.push_back(std::move(r));
         if (!cache_dir_.empty()) disk_budget();
@@ -681,29 +1043,141 @@ private:
         pos = q.pos;
         return true;
     }
+    // Stream checkpoint `slot` directly from GPU to SSD (zero pinned-RAM pool eviction) with fdatasync + dir fsync,
+    // then drop older superseded non-prefix disk records of the same conversation so growing chats don't bloat disk.
+    bool park_slot_to_disk(int slot, const std::vector<int32_t>& toks, const std::vector<float>& logits,
+                           bool prefix, uint64_t sk, size_t& written) {
+        if (cache_dir_.empty()) return false;
+        std::string err;
+        Parked r; r.toks = toks; r.logits = logits; r.prefix = prefix; r.used = ++tick_; r.sk = sk;
+        r.file = new_file();
+        if (!engp->park_checkpoint_file(slot, r.file, r.pos, r.bytes, err) || !write_meta(r, /*sync=*/true)) {
+            if (err.empty()) err = "cannot write " + r.file + ".meta";
+            rm_rec(r.file);
+            std::fprintf(stderr, "[duet-server] auto-save to disk: %s\n", err.c_str());
+            return false;
+        }
+        written += r.bytes;
+        const size_t new_len = r.toks.size();
+        pk_.push_back(std::move(r));
+        const size_t ni = pk_.size() - 1;
+        // Now that the new snapshot is durably fsync'd, remove older strict-prefix snapshots of the same conversation
+        // (preserving shared system-prompt prefix records and any restore points).
+        if (!prefix) {
+            for (size_t i = 0; i < pk_.size(); ++i) {
+                if (i == ni) continue;
+                Parked& q = pk_[i];
+                if (q.prefix || q.sk != sk || q.toks.size() >= new_len) continue;
+                if (lcp(q.toks, pk_[ni].toks) != q.toks.size()) continue;
+                for (Point& pt : q.pts) pk_[ni].pts.push_back(std::move(pt));
+                drop(q);
+            }
+            prune();
+            points_budget();
+        }
+        disk_budget();
+        return true;
+    }
+    // Mid-prefill periodic snapshot during very long cold prefills (e.g. 128k+ tokens): resumes from `reached` after power loss.
+    void auto_save_partial(const std::vector<int32_t>& prompt, int reached, int exclude_slot) {
+        if (cache_dir_.empty() || reached < park_min_) return;
+        std::vector<int32_t> pt(prompt.begin(), prompt.begin() + reached);
+        for (const Parked& q : pk_) {
+            if (q.sk == cur_sk_ && !q.file.empty() && q.toks.size() >= pt.size() && lcp(pt, q.toks) == pt.size()) return;
+        }
+        const double t0 = now_s();
+        const int slot = alloc_slot(exclude_slot);
+        std::string e;
+        if (!engp->save_checkpoint(slot, reached, e)) {
+            std::fprintf(stderr, "[duet-server] mid-prefill checkpoint: %s\n", e.c_str());
+            return;
+        }
+        register_ckpt(slot, pt, {});
+        size_t written = 0;
+        if (park_slot_to_disk(slot, pt, {}, false, cur_sk_, written)) {
+            last_save_s_ = now_s(); last_save_atomic.store(last_save_s_);
+            clear_live_line();
+            std::fprintf(stderr, "[duet-server] auto-save (mid-prefill %d/%zu tokens): %.2f GiB written in %.1f s\n",
+                         reached, prompt.size(), written / 1073741824.0, now_s() - t0);
+        }
+    }
+    bool ckpt_matches_live(const Ckpt& c) const {
+        return !c.toks.empty() && c.sk == live_sk_ && c.toks.size() <= live_.size() && lcp(c.toks, live_) == c.toks.size();
+    }
+    bool on_disk(const std::vector<int32_t>& toks, uint64_t sk) const {
+        for (const Parked& q : pk_) if (!q.file.empty() && q.sk == sk && q.toks == toks) return true;
+        return false;
+    }
 public:
     int park_min_ = 1024;
     // ------------------------------------------------ prompt-cache persistence (model switches, restarts, crashes)
-    // --cache-dir DIR: parked records spill to DIR/rec-N.bin (+ .meta) when the pinned pool is full. save_cache (shutdown)
-    // parks every checkpoint of >= park_min tokens and writes the pool records that have no file yet; on load the records
-    // are registered as files (read back only when a prompt uses one). A crash loses only the pool's unwritten records.
+    // --cache-dir DIR: parked records spill to DIR/rec-N.bin (+ .meta) when the pinned pool is full. auto_save_cache
+    // periodically flushes unsaved state to disk (idle / periodic / mid-prefill) with fdatasync + dir fsync so a sudden
+    // power loss loses at most a few minutes of work. save_cache (shutdown / POST /admin/save) saves everything cleanly.
     std::string cache_id;
     void set_cache_dir(const std::string& d, size_t budget) {
         cache_dir_ = d; disk_budget_ = budget;
         ::mkdir(d.c_str(), 0755);
         engp->set_park_evict(false);
+        last_save_s_ = now_s();
+        last_save_atomic.store(last_save_s_);
+    }
+    // Crash-safe incremental auto-save (caller holds S.mu). Silent no-op when nothing new needs writing.
+    void auto_save_cache(const char* reason) {
+        if (cache_dir_.empty()) return;
+        const double t0 = now_s();
+        sync_meta_ = true;
+        size_t written = 0;
+        uint32_t saved = 0;
+        // 1. Flush any pinned-pool records not yet backed by a file on disk
+        for (Parked& q : pk_) {
+            if (q.id && engp->parked_alive(q.id) && q.file.empty()) {
+                if (persist(q)) {
+                    written += q.bytes; ++saved;
+                    ::utimensat(AT_FDCWD, q.file.c_str(), nullptr, 0);
+                }
+            }
+        }
+        // 2. Stream the longest valid GPU checkpoint of the live sequence directly to SSD if not already on disk
+        Ckpt* best = nullptr;
+        for (Ckpt& c : ck_) {
+            if ((int) c.toks.size() < park_min_ || !ckpt_matches_live(c)) continue;
+            if (!best || c.toks.size() > best->toks.size()) best = &c;
+        }
+        if (best && !on_disk(best->toks, best->sk)) {
+            if (park_slot_to_disk(best->slot, best->toks, best->logits, false, best->sk, written)) ++saved;
+        }
+        disk_budget();
+        sync_meta_ = false;
+        last_save_s_ = now_s();
+        last_save_atomic.store(last_save_s_);
+        if (saved > 0) {
+            size_t total = 0; uint32_t n = 0;
+            for (const Parked& q : pk_) if (!q.file.empty()) { ++n; total += q.bytes; }
+            std::fprintf(stderr, "[duet-server] auto-save (%s): %u sequence%s written (%.2f GiB in %.1f s; %u sequences, %.2f GiB total on disk)\n",
+                         reason, saved, saved > 1 ? "s" : "", written / 1073741824.0, now_s() - t0, n, total / 1073741824.0);
+        }
+    }
+    void maybe_periodic_save() {
+        if (cache_dir_.empty() || auto_save_max <= 0) return;
+        if ((now_s() - last_save_s_) >= auto_save_max) auto_save_cache("periodic");
     }
     bool save_cache(std::string& err) {
         if (cache_dir_.empty()) { err = "no --cache-dir"; return false; }
         sync_meta_ = true;
+        size_t written = 0;
+        Ckpt* best = nullptr;
         for (Ckpt& c : ck_) {
-            if ((int) c.toks.size() < park_min_) continue;
-            bool have = false;
-            for (const Parked& q : pk_) if (q.toks == c.toks && q.sk == c.sk && alive(q)) have = true;
-            if (!have) park_slot(c.slot, c.toks, c.logits, false, c.sk);
+            if ((int) c.toks.size() < park_min_ || !ckpt_matches_live(c)) continue;
+            if (!best || c.toks.size() > best->toks.size()) best = &c;
+        }
+        if (best && !on_disk(best->toks, best->sk)) {
+            bool in_pool = false;
+            for (const Parked& q : pk_) if (q.toks == best->toks && q.sk == best->sk && alive(q)) in_pool = true;
+            if (!in_pool) park_slot_to_disk(best->slot, best->toks, best->logits, false, best->sk, written);
         }
         prune();
-        size_t total = 0, written = 0;
+        size_t total = 0;
         uint32_t n = 0, failed = 0;
         for (Parked& q : pk_) {
             const bool had = !q.file.empty();
@@ -713,6 +1187,8 @@ public:
         disk_budget();
         for (const Parked& q : pk_) if (!q.file.empty()) { ++n; total += q.bytes; }
         sync_meta_ = false;
+        last_save_s_ = now_s();
+        last_save_atomic.store(last_save_s_);
         std::fprintf(stderr, "[duet-server] prompt cache saved: %u sequences, %.1f GiB on disk (%.1f GiB written) in %s\n", n,
                      total / 1073741824.0, written / 1073741824.0, cache_dir_.c_str());
         if (failed) { err = std::to_string(failed) + " sequences could not be written"; return false; }
@@ -793,12 +1269,16 @@ private:
     uint64_t cur_sk_ = 0, live_sk_ = 0;   // steering key of the running request / of the live sequence
     int nslots_ = 4;
     // slot for a new checkpoint: a free one, else the least recently used (its record is cleared)
-    int alloc_slot() {
+    int alloc_slot(int exclude = -1) {
         int slot = -1;
         if ((int) ck_.size() < nslots_) { slot = (int) ck_.size(); ck_.push_back(Ckpt{slot, {}, {}, 0}); }
         else {
-            Ckpt* v = &ck_[0];
-            for (Ckpt& c : ck_) if (c.used < v->used) v = &c;
+            Ckpt* v = nullptr;
+            for (Ckpt& c : ck_) {
+                if (c.slot == exclude) continue;
+                if (!v || c.used < v->used) v = &c;
+            }
+            if (!v) v = &ck_[0];
             slot = v->slot;
         }
         for (Ckpt& c : ck_) if (c.slot == slot) { c.toks.clear(); c.logits.clear(); c.used = ++tick_; }
@@ -977,18 +1457,46 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
     SampleParams sp = sp_req;
     sp.pen = &pen;
     std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
+    S.gumbel_key = sp.has_seed ? gumbel_mix64(sp.seed) : rng();
     const bool greedy = sp.temperature <= 0.0 && !sp.penalized();   // penalties need the logits, also for argmax
-    int32_t tok = sample(logits.data(), S.vocab, sp, rng);
+    int32_t tok = (S.gumbel_spec_on && sp.temperature > 0.0)
+                      ? sample_gumbel_logits(logits.data(), S.vocab, sp, S.gumbel_key, 0)
+                      : sample(logits.data(), S.vocab, sp, rng);
     S.smode = greedy ? 0 : 1;
-    S.pol().soften(0.25); S.lpol[0].soften(0.25); S.lpol[1].soften(0.25);
+    S.pol().soften(0.25); S.tpol.soften(0.25); S.lpol[0].soften(0.25); S.lpol[1].soften(0.25);
     const double t0 = now_s();
+    Service::PhaseGuard pg{S};
+    S.prog.decode_done.store(0, std::memory_order_relaxed);
+    S.prog.decode_max.store(max_tokens, std::memory_order_relaxed);
+    S.prog.live_ctx.store((int) S.live_size(), std::memory_order_relaxed);
+    S.prog.t_phase.store(t0, std::memory_order_relaxed);
+    S.prog.last_log_s = t0;
+    S.prog.phase.store(3, std::memory_order_relaxed);
+    int last_prog_n = 0;
+    auto report_decode = [&]() {
+        S.prog.decode_done.store(R.n, std::memory_order_relaxed);
+        S.prog.live_ctx.store((int) S.live_size(), std::memory_order_relaxed);
+        if (!S.tty_err && R.n - last_prog_n >= 16) {
+            last_prog_n = R.n;
+            const double now = now_s();
+            if (now - S.prog.last_log_s >= 15.0) {
+                const double el = std::max(1e-6, now - t0);
+                std::fprintf(stderr, "[duet-server] decode: %d tokens (%.1f t/s, elapsed %.0fs, ctx %zu)\n",
+                             R.n, R.n / el, el, S.live_size());
+                std::fflush(stderr);
+                S.prog.last_log_s = now;
+            }
+        }
+    };
     std::vector<int32_t> em, forced;
     size_t nforced = 0;
     for (;;) {
         ++R.n;
+        report_decode();
         pen.add(tok);
         if (guard) guard->after(tok);
         if (!on_token(tok)) break;
+        if ((R.n & 15) == 0 && S.req_fd >= 0 && !client_alive(S.req_fd)) { R.finish = "aborted"; break; }
         if (R.n >= max_tokens || g_stopping) { R.finish = "length"; break; }
         if ((int) S.live_size() + 1 >= S.max_ctx) { R.finish = "length"; break; }
         // the reasoning guard: tok (emitted, not decoded yet) is followed by the closing tokens, one plain step each
@@ -1004,11 +1512,12 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
         int32_t lk[SpecPolicy::ND_MAX + 1]; bool lookup = false;
         const int nd = S.plan(tok, room, lk, lookup);
         if (nd > 0) {
-            if (!S.spec_step(tok, nd, lookup ? lk : nullptr, sp, rng, em, R.err)) break;
+            if (!S.spec_step(tok, nd, lookup ? lk : nullptr, sp, rng, (uint64_t) R.n, em, R.err)) break;
             R.drafted += S.last_nd; R.accepted += (int) em.size() - 1;
             bool go = true;
             for (size_t i = 0; i + 1 < em.size(); ++i) {
                 ++R.n;
+                report_decode();
                 pen.add(em[i]);
                 if (guard) guard->after(em[i]);
                 if (!on_token(em[i])) { go = false; break; }
@@ -1018,9 +1527,15 @@ GenResult generate(Service& S, std::vector<float>& logits, int max_tokens, const
             tok = em.back();
             continue;
         }
-        int32_t am = -1;
-        if (!S.step(tok, greedy ? nullptr : &logits, am, R.err)) break;
-        tok = greedy ? am : sample(logits.data(), S.vocab, sp, rng);
+        int tk_k = 0; float tk_temp = 0.f;
+        if (!greedy && S.use_topk_gpu(sp, tk_k, tk_temp)) {
+            if (!S.step_sample(tok, sp, rng, (uint64_t) R.n, tok, R.err)) break;
+        } else {
+            int32_t am = -1;
+            if (!S.step(tok, greedy ? nullptr : &logits, am, R.err)) break;
+            tok = greedy ? am : (S.gumbel_spec_on ? sample_gumbel_logits(logits.data(), S.vocab, sp, S.gumbel_key, (uint64_t) R.n)
+                                                  : sample(logits.data(), S.vocab, sp, rng));
+        }
     }
     R.ms = (now_s() - t0) * 1e3;
     return R;
@@ -1219,6 +1734,16 @@ struct PicScope {   // the request's pictures for the engine while S.mu is held
     PicScope(Service& s, const PicSet& p) : S(s) { S.pics = p.pics.empty() ? nullptr : &p; }
     ~PicScope() { S.pics = nullptr; }
 };
+struct ReqScope {   // tracks request activity and triggers periodic SSD auto-save after response is sent
+    Service& S;
+    ReqScope(Service& s, int fd = -1) : S(s) { S.req_fd = fd; S.req_busy.store(true); S.last_activity_s.store(now_s()); }
+    ~ReqScope() {
+        S.req_fd = -1;
+        S.last_activity_s.store(now_s());
+        if (!g_stopping) S.maybe_periodic_save();
+        S.req_busy.store(false);
+    }
+};
 
 JV effort_of(const JV& req) {
     JV effort = req["reasoning_effort"];
@@ -1272,9 +1797,10 @@ void handle_chat(int fd, const JV& req) {
         };
     }
     std::lock_guard<std::mutex> lock(S.mu);
+    ReqScope req_scope(S, fd);
     PicScope pic_scope(S, pics);
     ChatOut out;
-    if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
+    if (!run_chat(prompt, req["tools"], max_tokens, sp, stops, sink, out, err, "chat")) { if (client_alive(fd)) respond_error(fd, g_stopping ? 503 : 400, err); return; }
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     if (stream) {
         JV d = JV::obj();
@@ -1593,9 +2119,10 @@ void handle_responses(int fd, const JV& req) {
         return ok;
     };
     std::lock_guard<std::mutex> lock(S.mu);
+    ReqScope req_scope(S, fd);
     PicScope pic_scope(S, pics);
     ChatOut out;
-    if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { respond_error(fd, g_stopping ? 503 : 400, err); return; }
+    if (!run_chat(prompt, tools, max_tokens, sp, {}, sink, out, err, "responses")) { if (client_alive(fd)) respond_error(fd, g_stopping ? 503 : 400, err); return; }
     close_open();
     const PrepStats& ps = out.ps; const GenResult& R = out.R;
     JV usage = JV::obj();
@@ -1652,10 +2179,11 @@ void handle_completion(int fd, const JV& req) {
     const std::string id = rand_id("cmpl-");
     const long long created = unix_time();
     std::lock_guard<std::mutex> lock(S.mu);
+    ReqScope req_scope(S, fd);
     std::vector<float> logits;
     PrepStats ps;
     std::string err;
-    if (!S.prepare(prompt, logits, ps, err, sp.steer)) { respond_error(fd, 400, err); return; }
+    if (!S.prepare(prompt, logits, ps, err, sp.steer)) { if (client_alive(fd)) respond_error(fd, 400, err); return; }
     max_tokens = std::max(1, std::min(max_tokens, S.max_ctx - (int) prompt.size() - 1));
     Sse sse{fd};
     if (stream) sse.begin();
@@ -1720,6 +2248,44 @@ void handle_conn(int fd) {
     try {
         if (r.method == "OPTIONS") respond(fd, 204, "");
         else if (r.method == "GET" && (r.path == "/health" || r.path == "/v1/health")) respond(fd, 200, "{\"status\":\"ok\"}");
+        else if (r.method == "GET" && r.path == "/status") {
+            const auto& p = g_svc->prog;
+            const int ph = p.phase.load(std::memory_order_relaxed);
+            static const char* kPhase[] = {"idle", "restore", "prefill", "decode"};
+            JV o = JV::obj();
+            o.set("model", JV::str(g_svc->model_name));
+            o.set("phase", JV::str(ph >= 0 && ph <= 3 ? kPhase[ph] : "idle"));
+            o.set("live_ctx", JV::num(p.live_ctx.load(std::memory_order_relaxed)));
+            const double tph = p.t_phase.load(std::memory_order_relaxed);
+            const double el = ph > 0 && tph > 0 ? std::max(0.0, now_s() - tph) : 0.0;
+            if (ph == 1) {
+                o.set("prompt_tokens", JV::num(p.prompt_tokens.load(std::memory_order_relaxed)));
+                o.set("cached_tokens", JV::num(p.cached_tokens.load(std::memory_order_relaxed)));
+                o.set("elapsed_s", JV::real(std::round(el * 10.0) / 10.0));
+            } else if (ph == 2) {
+                const int done = p.prefill_done.load(std::memory_order_relaxed);
+                const int tot = p.prefill_total.load(std::memory_order_relaxed);
+                const double tps = el > 0.05 ? done / el : 0.0;
+                const double eta = tps > 0.0 && tot > done ? (tot - done) / tps : 0.0;
+                o.set("prompt_tokens", JV::num(p.prompt_tokens.load(std::memory_order_relaxed)));
+                o.set("cached_tokens", JV::num(p.cached_tokens.load(std::memory_order_relaxed)));
+                o.set("prefill_done", JV::num(done));
+                o.set("prefill_total", JV::num(tot));
+                o.set("pct", JV::real(tot > 0 ? std::round(1000.0 * done / tot) / 10.0 : 100.0));
+                o.set("tps", JV::real(std::round(tps * 10.0) / 10.0));
+                o.set("elapsed_s", JV::real(std::round(el * 10.0) / 10.0));
+                o.set("eta_s", JV::real(std::round(eta * 10.0) / 10.0));
+            } else if (ph == 3) {
+                const int done = p.decode_done.load(std::memory_order_relaxed);
+                const double tps = el > 0.05 ? done / el : 0.0;
+                o.set("prompt_tokens", JV::num(p.prompt_tokens.load(std::memory_order_relaxed)));
+                o.set("decode_done", JV::num(done));
+                o.set("decode_max", JV::num(p.decode_max.load(std::memory_order_relaxed)));
+                o.set("tps", JV::real(std::round(tps * 10.0) / 10.0));
+                o.set("elapsed_s", JV::real(std::round(el * 10.0) / 10.0));
+            }
+            respond(fd, 200, o.dump());
+        }
         else if (r.method == "POST" && r.path == "/admin/save") {
             std::lock_guard<std::mutex> lock(g_svc->mu);
             std::string e;
@@ -1780,6 +2346,7 @@ int main(int argc, char** argv) {
     int port = 8080, ctx = 0, batch = 0, ckpts = 4, park_mb = 4096;
     bool spec = true;
     std::string mtp_path;   // Qwen4: the MTP GGUF (default: the one mtp-*.gguf next to the model)
+    std::string dflash_path;// Muse Glimmer: the DFlash-2 GGUF (default: the one dflash-*.gguf next to the model)
     std::string steer_path; // Qwen4: steering file (requests set "steer"; --steer-scale the default)
     Service* svc = new Service();
     bool user_temp = false, user_topp = false, user_topk = false, user_minp = false;
@@ -1790,8 +2357,11 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer") tok_path = next();
         else if (a == "--cache-dir") cache_dir = next();
         else if (a == "--park-disk-gb") disk_gb = std::atof(next().c_str());
+        else if (a == "--auto-save-idle") svc->auto_save_idle = std::max(0.0, std::atof(next().c_str()));
+        else if (a == "--auto-save-max")  svc->auto_save_max  = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--vision") vision_path = next();
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--dflash") dflash_path = next();
         else if (a == "--steer") steer_path = next();
         else if (a == "--steer-scale") svc->defaults.steer = std::atof(next().c_str());
         else if (a == "--vision-max-tokens") vision_max = std::atoi(next().c_str());
@@ -1816,11 +2386,11 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     const bool is_strata = pack.size() > 7 && pack.compare(pack.size() - 7, 7, ".strata") == 0;
-    bool is_q4 = false;
+    bool is_q4 = false, is_gl = false;
     if (pack.empty() || (is_strata && tok_path.empty())) {
         std::fprintf(stderr, "usage: duet-server --model MODEL.strata --tokenizer MODEL.gguf   (Inkling-2)\n"
                              "       duet-server --model MODEL.gguf                              (Qwen3.5 / 3.8, arch qwen35)\n"
-                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--points-mb MB] [--cache-dir DIR] [--park-disk-gb N]\n"
+                             "                   [--host H] [--port P] [--ctx N] [--batch N] [--checkpoints N] [--park-mb MB] [--park-min TOKENS] [--points-mb MB] [--cache-dir DIR] [--park-disk-gb N] [--auto-save-idle SEC] [--auto-save-max SEC]\n"
                              "                   [--vision Inkling-2-Mini-Vision.strata | mmproj.gguf] [--vision-max-tokens N]\n"
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P]\n"
                              "                   [--presence-penalty X] [--frequency-penalty X] [--reasoning-budget N] [--no-loop-guard]\n"
@@ -1845,18 +2415,41 @@ int main(int argc, char** argv) {
         Gguf meta;
         if (!meta.open(pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         const std::string arch = meta.get_str("general.architecture");
-        if (arch != "qwen35" && arch != "qwen4exp") { std::fprintf(stderr, "unsupported GGUF architecture '%s'\n", arch.c_str()); return 1; }
+        if (arch != "qwen35" && arch != "qwen4exp" && arch != "muse-glimmer") { std::fprintf(stderr, "unsupported GGUF architecture '%s'\n", arch.c_str()); return 1; }
         is_q4 = arch == "qwen4exp";
+        is_gl = arch == "muse-glimmer";
         if (!svc->tk.load_gguf(tok_path.empty() ? pack : tok_path, err)) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
         if (ctx <= 0) ctx = 32768;
-        if (batch <= 0) batch = is_q4 ? 2048 : 1024;
-        if (name.empty()) name = is_q4 ? "qwen4-35b-a3b" : "qwen3.8-27b";
+        if (batch <= 0) batch = (is_q4 || is_gl) ? 2048 : 1024;
+        if (name.empty()) name = is_gl ? "muse-glimmer-1.5" : is_q4 ? "qwen4-35b-a3b" : "qwen3.8-27b";
         // the model card's sampling defaults (general.sampling.*) unless given on the command line
         if (!user_temp) svc->defaults.temperature = meta.get_float("general.sampling.temp", svc->defaults.temperature);
         if (!user_topp) svc->defaults.top_p = meta.get_float("general.sampling.top_p", svc->defaults.top_p);
         if (!user_topk) svc->defaults.top_k = (int) meta.get_int("general.sampling.top_k", svc->defaults.top_k);
         if (!user_minp) svc->defaults.min_p = meta.get_float("general.sampling.min_p", svc->defaults.min_p);
-        if (is_q4) {
+        if (is_gl) {
+            auto* gl = new GlLlm();
+            svc->engp.reset(gl);
+            GlOpts o;
+            o.max_ctx = ctx; o.max_batch = batch; o.max_checkpoints = ckpts; o.park_bytes = (size_t) std::max(0, park_mb) << 20;
+            if (spec && dflash_path.empty()) {
+                const size_t sl = pack.find_last_of('/');
+                const std::string dir = sl == std::string::npos ? "." : pack.substr(0, sl);
+                std::vector<std::string> found;
+                if (DIR* dd = opendir(dir.c_str())) {
+                    while (dirent* de = readdir(dd)) {
+                        const std::string f = de->d_name;
+                        if (f.size() > 12 && f.compare(0, 7, "dflash-") == 0 && f.compare(f.size() - 5, 5, ".gguf") == 0) found.push_back(dir + "/" + f);
+                    }
+                    closedir(dd);
+                }
+                if (found.size() == 1) dflash_path = found[0];
+                else if (found.size() > 1) std::fprintf(stderr, "[duet-server] several dflash-*.gguf next to the model: pass --dflash FILE\n");
+            }
+            if (spec) o.dflash_path = dflash_path;
+            if (!gl->e.load(pack, o, err)) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
+            svc->fmt = make_glimmer_format();
+        } else if (is_q4) {
             auto* q4 = new Q4Llm();
             svc->engp.reset(q4);
             Q4Opts o;
@@ -1895,6 +2488,13 @@ int main(int argc, char** argv) {
     svc->max_ctx = ctx; svc->vocab = svc->engp->vocab(); svc->model_name = name;
     svc->set_slots(ckpts);
     svc->spec_on = spec && svc->engp->has_drafter();
+    svc->dpol[0].max_nd = svc->dpol[1].max_nd = std::max(1, svc->engp->max_draft());
+    if (is_gl) {
+        // DFlash-2 always runs a 16-token block forward (~0.5 plain-token units) regardless of nd, so probing with nd=1
+        // always loses; probe at nd=7 so the policy measures true block-draft acceptance.
+        svc->dpol[0].draft_cost = svc->dpol[1].draft_cost = 0.45;
+        svc->dpol[0].probe_nd   = svc->dpol[1].probe_nd   = 7;
+    }
     g_svc = svc;
     // warm up (graph capture, first-launch costs)
     { std::vector<float> lg; PrepStats ps; std::vector<int32_t> w = svc->tk.encode("Hello"); svc->prepare(w, lg, ps, err); int32_t am; svc->step(w[0], nullptr, am, err);
@@ -1915,28 +2515,56 @@ int main(int argc, char** argv) {
         auto vt = std::make_unique<VisionTower>();
         if (!vt->load(vision_path, vision_max, err)) { std::fprintf(stderr, "[duet-server] vision: %s\n", err.c_str()); return 1; }
         const bool ink_tower = std::string(vt->kind()) == "inkling";
-        if (ink_tower != is_strata || vt->out_dim() != svc->engp->embed_width()) {
+        const bool gl_tower = std::string(vt->kind()) == "muse-glimmer";
+        if (ink_tower != is_strata || gl_tower != is_gl || vt->out_dim() != svc->engp->embed_width()) {
             std::fprintf(stderr, "[duet-server] vision: %s does not belong to this model (%s tower, %d wide; the model is %d wide)\n",
                          vision_path.c_str(), vt->kind(), vt->out_dim(), svc->engp->embed_width());
             return 1;
         }
-        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : "<|image_pad|>");
+        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : is_gl ? "<|patch|>" : "<|image_pad|>");
         if (svc->image_pad < 0) { std::fprintf(stderr, "[duet-server] vision: the tokenizer has no picture placeholder token\n"); return 1; }
         std::fprintf(stderr, "[duet-server] vision: %s tower from %s (up to %d tokens a picture, loaded in %.1f s)\n", vt->kind(),
                      vision_path.substr(vision_path.find_last_of('/') + 1).c_str(), vt->max_tokens(), now_s() - tv);
         svc->vision = std::move(vt);
     } else {
-        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : "<|image_pad|>");
+        svc->image_pad = svc->tk.special(is_strata ? "<|unused_200054|>" : is_gl ? "<|patch|>" : "<|image_pad|>");
     }
     // prompt cache persistence: restore now, save on SIGTERM / SIGINT / SIGHUP and on POST /admin/save
     {
         struct stat st{};
         if (::stat(pack.c_str(), &st) == 0)
-            svc->cache_id = std::string(is_strata ? "inkling " : is_q4 ? "qwen4 " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
+            svc->cache_id = std::string(is_strata ? "inkling " : is_gl ? "glimmer " : is_q4 ? "qwen4 " : "qwen ") + pack + " " + std::to_string((long long) st.st_size) + " " +
                             std::to_string((long long) st.st_mtime) + " ctx " + std::to_string(ctx);
         if (!cache_dir.empty()) { svc->set_cache_dir(cache_dir, (size_t) (disk_gb * 1073741824.0)); svc->load_cache(); }
         g_cache_on = !cache_dir.empty();
         g_ready = true;
+        if (svc->tty_err) {
+            std::thread([] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    if (g_stopping) { g_svc->clear_live_line(); return; }
+                    if (g_ready && g_svc->prog.phase.load(std::memory_order_relaxed) != 0) g_svc->draw_live_line();
+                }
+            }).detach();
+        }
+        if (g_cache_on && (svc->auto_save_idle > 0 || svc->auto_save_max > 0)) {
+            std::thread([] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    if (g_stopping) return;
+                    if (!g_ready || !g_cache_on || g_svc->req_busy.load()) continue;
+                    const double now = now_s();
+                    const double last_act = g_svc->last_activity_s.load();
+                    const double last_sv  = g_svc->last_save_atomic.load();
+                    const bool idle_due = g_svc->auto_save_idle > 0 && last_act > 0 && last_act > last_sv && (now - last_act) >= g_svc->auto_save_idle;
+                    const bool max_due  = g_svc->auto_save_max  > 0 && last_act > 0 && last_act > last_sv && (now - last_sv)  >= g_svc->auto_save_max;
+                    if (!idle_due && !max_due) continue;
+                    std::unique_lock<std::mutex> lock(g_svc->mu, std::try_to_lock);
+                    if (!lock.owns_lock() || g_stopping) continue;
+                    g_svc->auto_save_cache(idle_due ? "idle" : "periodic");
+                }
+            }).detach();
+        }
     }
     signal(SIGPIPE, SIG_IGN);
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1947,12 +2575,15 @@ int main(int argc, char** argv) {
     addr.sin_port = htons((uint16_t) port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad host %s\n", host.c_str()); return 1; }
     if (::bind(srv, (sockaddr*) &addr, sizeof addr) != 0 || ::listen(srv, 64) != 0) { std::perror("bind/listen"); return 1; }
-    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (pack %s, ctx %d, batch %d, %d checkpoints, %d MiB parking, speculative %s)\n",
-                 name.c_str(), host.c_str(), port, pack.substr(pack.find_last_of('/') + 1).c_str(), ctx, batch, ckpts, park_mb, svc->spec_on ? "on" : "off");
+    char as_info[96] = "";
+    if (g_cache_on && (svc->auto_save_idle > 0 || svc->auto_save_max > 0))
+        std::snprintf(as_info, sizeof as_info, ", auto-save idle %.0fs/max %.0fs", svc->auto_save_idle, svc->auto_save_max);
+    std::fprintf(stderr, "[duet-server] %s ready on http://%s:%d (pack %s, ctx %d, batch %d, %d checkpoints, %d MiB parking, speculative %s%s)\n",
+                 name.c_str(), host.c_str(), port, pack.substr(pack.find_last_of('/') + 1).c_str(), ctx, batch, ckpts, park_mb, svc->spec_on ? "on" : "off", as_info);
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        set_client_timeouts(fd, 15);
         std::thread(handle_conn, fd).detach();
     }
 }

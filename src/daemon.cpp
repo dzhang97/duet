@@ -91,6 +91,7 @@ void logf(const char* fmt, ...) {
 struct Model {
     std::string name, cwd, kind = "llm", exec, health = "/health";
     std::vector<std::string> aliases, args;
+    std::vector<std::string> co_resident;                    // other GPU models that can stay loaded alongside this one
     std::vector<std::string> formats = {"wav", "pcm"};       // tts: response formats the worker writes itself
     std::vector<std::pair<std::string, std::string>> env;
     bool resident = false;
@@ -166,10 +167,26 @@ bool worker_healthy(int port, const std::string& path = "/health") {
     return r.size() > 12 && r.compare(0, 7, "HTTP/1.") == 0 && r.compare(8, 4, " 200") == 0;
 }
 
-// start a model's worker process on `port` (llm: duet-server with its cache directory)
+bool worker_get_json(int port, const std::string& path, JV& out) {
+    const int fd = connect_local(port);
+    if (fd < 0) return false;
+    timeval tv{0, 500000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (!send_all(fd, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")) { ::close(fd); return false; }
+    std::string r; char b[4096];
+    for (;;) { const ssize_t n = ::recv(fd, b, sizeof b, 0); if (n <= 0) break; r.append(b, (size_t) n); }
+    ::close(fd);
+    if (r.size() <= 12 || r.compare(0, 7, "HTTP/1.") != 0 || r.compare(8, 4, " 200") != 0) return false;
+    const size_t sep = r.find("\r\n\r\n");
+    if (sep == std::string::npos) return false;
+    try { out = JV::parse(r.substr(sep + 4)); return true; } catch (...) { return false; }
+}
+
+// start a model's worker process on `port` (llm without custom exec: duet-server with its cache directory)
 pid_t spawn_worker(const Config& cfg, const Model& M, int port, const std::string& cache_dir, std::string& err) {
     std::vector<std::string> argv;
-    if (M.kind == "llm") {
+    if (M.kind == "llm" && M.exec.empty()) {
         argv = {cfg.server};
         argv.insert(argv.end(), M.args.begin(), M.args.end());
         for (const char* x : {"--host", "127.0.0.1"}) argv.push_back(x);
@@ -207,8 +224,10 @@ pid_t spawn_worker(const Config& cfg, const Model& M, int port, const std::strin
 // ---------------------------------------------------------------- scheduler
 struct Job {
     int model;
+    int port = 0;
+    int cfd = -1;            // client socket for disconnect detection while queued (-1 for background jobs)
     double t;
-    bool granted = false, failed = false, done = false;
+    bool granted = false, failed = false, aborted = false, done = false;
     std::string error;
 };
 
@@ -219,9 +238,29 @@ public:
     std::condition_variable cv;
     std::deque<std::shared_ptr<Job>> queue;
     std::shared_ptr<Job> active;
-    Worker w;
+    std::vector<Worker> workers;   // currently loaded GPU workers (usually 1, or >1 when co_resident)
     int loading = -1;
     std::atomic<bool> stopping{false};
+
+    bool can_coexist(int a, int b) const {
+        if (a == b) return true;
+        if (a < 0 || b < 0) return false;
+        const auto& ca = cfg.models[a].co_resident;
+        if (std::find(ca.begin(), ca.end(), cfg.models[b].name) != ca.end()) return true;
+        const auto& cb = cfg.models[b].co_resident;
+        return std::find(cb.begin(), cb.end(), cfg.models[a].name) != cb.end();
+    }
+    void prune_dead() {   // mu held
+        workers.erase(std::remove_if(workers.begin(), workers.end(), [](Worker& wk) { return !wk.alive(); }), workers.end());
+    }
+    Worker* find_worker(int m) {   // mu held (caller pruned or checks alive)
+        for (Worker& wk : workers) if (wk.model == m && wk.alive()) return &wk;
+        return nullptr;
+    }
+    bool can_coexist_with_all(int m) const {   // mu held (after prune_dead)
+        for (const Worker& wk : workers) if (!can_coexist(wk.model, m)) return false;
+        return true;
+    }
 
     int resolve(const std::string& name) const {   // a variant's name: its base model
         for (size_t i = 0; i < cfg.models.size(); ++i) {
@@ -238,8 +277,9 @@ public:
         }
         return nullptr;
     }
-    int default_model() const {   // for chat requests naming no known model: the loaded LLM, else the default one
-        if (w.model >= 0 && cfg.models[w.model].kind == "llm") return w.model;
+    int default_model() const {   // for chat requests naming no known model: a loaded LLM (most recent), else default
+        for (auto it = workers.rbegin(); it != workers.rend(); ++it)
+            if (it->model >= 0 && cfg.models[it->model].kind == "llm") return it->model;
         const int d = resolve(cfg.def);
         if (d >= 0 && cfg.models[d].kind == "llm") return d;
         for (size_t i = 0; i < cfg.models.size(); ++i) if (cfg.models[i].kind == "llm") return (int) i;
@@ -299,31 +339,48 @@ public:
     std::string cache_path(int m) const { return cfg.cache_dir + "/" + cfg.models[m].name; }
 
     // ------------------------------------------------ worker lifecycle (dispatcher thread, mu not held)
-    void stop_worker() {
-        if (!w.alive()) { w = Worker{}; return; }
-        logf("stopping %s%s", cfg.models[w.model].name.c_str(), cfg.models[w.model].kind == "llm" ? " (saving its prompt cache)" : "");
-        const double t0 = now_s();
-        ::kill(w.pid, SIGTERM);
-        int st = 0;
-        while (now_s() - t0 < 300) {
-            if (::waitpid(w.pid, &st, WNOHANG) == w.pid) { w = Worker{}; logf("stopped in %.1f s", now_s() - t0); return; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    void stop_workers(std::vector<Worker>& list) {
+        std::vector<Worker> live;
+        for (Worker& wk : list) {
+            if (!wk.alive()) continue;
+            const Model& M = cfg.models[wk.model];
+            logf("stopping %s%s", M.name.c_str(), (M.kind == "llm" && M.exec.empty()) ? " (saving its prompt cache)" : "");
+            ::kill(wk.pid, SIGTERM);
+            live.push_back(wk);
         }
-        logf("worker did not exit; killing it");
-        ::kill(w.pid, SIGKILL);
-        ::waitpid(w.pid, &st, 0);
-        w = Worker{};
+        list.clear();
+        if (live.empty()) return;
+        const double t0 = now_s();
+        while (!live.empty() && now_s() - t0 < 300) {
+            for (auto it = live.begin(); it != live.end();) {
+                int st = 0;
+                if (::waitpid(it->pid, &st, WNOHANG) == it->pid) {
+                    logf("stopped %s in %.1f s", cfg.models[it->model].name.c_str(), now_s() - t0);
+                    it = live.erase(it);
+                } else ++it;
+            }
+            if (!live.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        for (Worker& wk : live) {
+            logf("worker %s did not exit; killing it", cfg.models[wk.model].name.c_str());
+            ::kill(wk.pid, SIGKILL);
+            int st = 0;
+            ::waitpid(wk.pid, &st, 0);
+        }
     }
-    bool start_worker(int m, std::string& err) {
+    bool start_worker(int m, const std::vector<int>& own_ports, Worker& out, std::string& err) {
         const Model& M = cfg.models[m];
+        auto is_own = [&](int p) { return std::find(own_ports.begin(), own_ports.end(), p) != own_ports.end(); };
         // a worker left by an earlier daemon (killed: the worker saves its cache, then exits) still holds the GPUs
         const double tw = now_s();
         bool said = false;
         for (;;) {
             int busy = -1;
             for (int k = 0; k < kGpuPorts && busy < 0; ++k) {
-                const int fd = connect_local(cfg.worker_port + k);
-                if (fd >= 0) { ::close(fd); busy = cfg.worker_port + k; }
+                const int p = cfg.worker_port + k;
+                if (is_own(p)) continue;
+                const int fd = connect_local(p);
+                if (fd >= 0) { ::close(fd); busy = p; }
             }
             if (busy < 0) break;
             if (!said) { logf("waiting for the previous worker on port %d to exit (saving its cache)", busy); said = true; }
@@ -331,24 +388,29 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
         if (said) std::this_thread::sleep_for(std::chrono::seconds(1));   // its GPU memory is released as it exits
-        logf("starting %s", M.name.c_str());
+        logf("starting %s%s", M.name.c_str(), own_ports.empty() ? "" : " (co-resident)");
         const double t0 = now_s();
         int port = -1;
         for (int k = 1; k <= kGpuPorts && port < 0; ++k) {
             const int cand = cfg.worker_port + (last_port_k + k) % kGpuPorts;
-            if (port_bindable(cand)) { port = cand; last_port_k = cand - cfg.worker_port; }
+            if (!is_own(cand) && port_bindable(cand)) { port = cand; last_port_k = cand - cfg.worker_port; }
         }
         if (port < 0) { err = "no free worker port"; return false; }
         const pid_t pid = spawn_worker(cfg, M, port, cache_path(m), err);
         if (pid < 0) return false;
-        w.pid = pid; w.model = m; w.port = port;
+        Worker wk{m, pid, port};
         while (now_s() - t0 < cfg.load_timeout) {
-            if (!w.alive()) { err = M.name + ": worker exited during load"; w = Worker{}; return false; }
-            if (worker_healthy(port, M.health)) { logf("%s ready (%.1f s, port %d)", M.name.c_str(), now_s() - t0, port); return true; }
+            if (!wk.alive()) { err = M.name + ": worker exited during load"; return false; }
+            if (worker_healthy(port, M.health)) {
+                logf("%s ready (%.1f s, port %d)", M.name.c_str(), now_s() - t0, port);
+                out = wk;
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
         err = M.name + ": load timed out";
-        stop_worker();
+        std::vector<Worker> tmp = {wk};
+        stop_workers(tmp);
         return false;
     }
 
@@ -357,13 +419,31 @@ public:
     int force = -1;              // forced switch: model index, FORCE_UNLOAD, or -1
     static constexpr int FORCE_UNLOAD = -2;
     double last_active = 0;      // end of the loaded model's last request (or its load)
-    // switch to model m (mu held on entry and exit; released while the workers stop / start)
+    // ensure model m is loaded (or unload all if m < 0); incompatible workers are stopped, co-resident ones stay up.
+    // mu held on entry and exit; released while workers stop / start.
     bool switch_to(std::unique_lock<std::mutex>& lk, int m, std::string& err) {
+        prune_dead();
+        if (m >= 0 && find_worker(m)) return true;
+        std::vector<Worker> to_stop;
+        std::vector<int> kept_ports;
+        if (m < 0) {
+            to_stop = std::move(workers);
+            workers.clear();
+        } else {
+            std::vector<Worker> kept;
+            for (Worker& wk : workers) {
+                if (can_coexist(wk.model, m)) { kept.push_back(wk); kept_ports.push_back(wk.port); }
+                else to_stop.push_back(wk);
+            }
+            workers = std::move(kept);
+        }
         loading = m;
         lk.unlock();
-        stop_worker();
-        const bool ok = m < 0 || start_worker(m, err);
+        stop_workers(to_stop);
+        Worker started;
+        const bool ok = m < 0 || start_worker(m, kept_ports, started, err);
         lk.lock();
+        if (ok && m >= 0) workers.push_back(started);
         loading = -1;
         last_active = now_s();
         return ok;
@@ -375,36 +455,58 @@ public:
         }
         cv.notify_all();
     }
+    void prune_dead_jobs() {   // mu held: drop queued jobs whose client already disconnected (e.g. CLOSE-WAIT)
+        bool any = false;
+        for (auto it = queue.begin(); it != queue.end();) {
+            if ((*it)->aborted || ((*it)->cfd >= 0 && !client_alive((*it)->cfd))) {
+                logf("dropped disconnected queued request for %s (waited %.1f s)",
+                     cfg.models[(*it)->model].name.c_str(), now_s() - (*it)->t);
+                (*it)->aborted = true; (*it)->failed = true; (*it)->done = true;
+                it = queue.erase(it);
+                any = true;
+            } else ++it;
+        }
+        if (any) cv.notify_all();
+    }
     void dispatch_loop() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] { return stopping || (!active && (force != -1 || !queue.empty())); });
             if (stopping) return;
+            prune_dead();
             if (force != -1) {
                 const int m = force == FORCE_UNLOAD ? -1 : force;
                 force = -1;
-                if (m != w.model || (m >= 0 && !w.alive())) {
+                if (m < 0 ? !workers.empty() : !find_worker(m)) {
                     std::string err;
                     if (!switch_to(lk, m, err)) { logf("%s", err.c_str()); fail_queued(m, err); }
                 }
                 continue;
             }
-            const bool loaded = w.model >= 0 && w.alive();
-            auto it = queue.end();
-            if (loaded) it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j->model == w.model; });
+            prune_dead_jobs();
+            if (queue.empty()) continue;
+            // 1. Prefer a queued job whose model is already loaded (zero swap).
+            auto it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return find_worker(j->model) != nullptr; });
             if (it == queue.end()) {
-                // nothing for the loaded model: switch once it has been idle long enough
-                const double idle = now_s() - last_active;
-                if (loaded && idle < cfg.switch_idle) {
-                    cv.wait_for(lk, std::chrono::duration<double>(cfg.switch_idle - idle));
-                    continue;
+                // 2. Next, a job that can co-reside with all currently loaded workers (no eviction -> start immediately).
+                auto it_co = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return can_coexist_with_all(j->model); });
+                if (it_co != queue.end()) {
+                    it = it_co;
+                } else {
+                    // 3. Evicting a loaded worker: wait until idle for switch_idle seconds.
+                    const double idle = now_s() - last_active;
+                    if (!workers.empty() && idle < cfg.switch_idle) {
+                        cv.wait_for(lk, std::chrono::duration<double>(cfg.switch_idle - idle));
+                        continue;
+                    }
+                    it = queue.begin();
                 }
-                it = queue.begin();
             }
             auto j = *it;
             queue.erase(it);
             active = j;
-            if (j->model != w.model || !w.alive()) {
+            Worker* wk = find_worker(j->model);
+            if (!wk) {
                 std::string err;
                 if (!switch_to(lk, j->model, err)) {
                     logf("%s", err.c_str());
@@ -412,7 +514,27 @@ public:
                     fail_queued(j->model, err);
                     continue;
                 }
+                wk = find_worker(j->model);
             }
+            if (j->aborted || (j->cfd >= 0 && !client_alive(j->cfd))) {
+                logf("dropped disconnected request for %s before dispatch (waited %.1f s)",
+                     cfg.models[j->model].name.c_str(), now_s() - j->t);
+                j->aborted = true; j->failed = true; j->done = true; active.reset();
+                cv.notify_all();
+                continue;
+            }
+            if (!wk) {
+                j->failed = true; j->error = "worker exited unexpectedly"; j->done = true; active.reset();
+                cv.notify_all();
+                continue;
+            }
+            // keep the most recently used worker at the back (shown as `loaded` in status)
+            const Worker used = *wk;
+            if (workers.back().model != used.model) {
+                workers.erase(workers.begin() + (wk - workers.data()));
+                workers.push_back(used);
+            }
+            j->port = used.port;
             j->granted = true;
             cv.notify_all();
             cv.wait(lk, [&] { return stopping || !active; });
@@ -426,12 +548,28 @@ public:
         force = m;
         cv.notify_all();
     }
-    // client side: wait for the job's turn (true) or failure (false, error set)
+    // client side: wait for the job's turn (true) or failure / client disconnect (false, error/aborted set)
     bool acquire(const std::shared_ptr<Job>& j) {
         std::unique_lock<std::mutex> lk(mu);
+        if (j->cfd >= 0 && !client_alive(j->cfd)) { j->aborted = true; return false; }
         queue.push_back(j);
         cv.notify_all();
-        cv.wait(lk, [&] { return j->granted || j->failed || stopping; });
+        for (;;) {
+            if (j->granted || j->failed || stopping) break;
+            if (j->cfd >= 0 && !client_alive(j->cfd)) {
+                auto it = std::find(queue.begin(), queue.end(), j);
+                if (it != queue.end()) {
+                    queue.erase(it);
+                    logf("dropped disconnected queued request for %s (waited %.1f s)",
+                         cfg.models[j->model].name.c_str(), now_s() - j->t);
+                    j->aborted = true;
+                    return false;
+                }
+                // dispatch_loop already popped j into `active` (e.g. during switch_to): mark aborted and wait for it to release
+                j->aborted = true;
+            }
+            cv.wait_for(lk, std::chrono::milliseconds(250));
+        }
         return j->granted;
     }
     void release(const std::shared_ptr<Job>& j) {
@@ -441,26 +579,46 @@ public:
         cv.notify_all();
     }
     void shutdown() {
-        { std::lock_guard<std::mutex> lk(mu); stopping = true; cv.notify_all(); }
+        std::vector<Worker> to_stop;
+        { std::lock_guard<std::mutex> lk(mu); stopping = true; to_stop = std::move(workers); workers.clear(); cv.notify_all(); }
         { std::lock_guard<std::mutex> lk(res_mu); }
         residents_stop();
-        stop_worker();
+        stop_workers(to_stop);
     }
 
     JV status() {
-        std::lock_guard<std::mutex> lk(mu);
         JV o = JV::obj();
-        o.set("loaded", w.model >= 0 ? JV::str(cfg.models[w.model].name) : JV());
-        o.set("loading", loading >= 0 ? JV::str(cfg.models[loading].name) : JV());
-        o.set("busy", JV::boolean((bool) active));
-        o.set("queued", JV::num((long long) queue.size()));
-        JV q = JV::obj();
-        for (const auto& j : queue) {
-            const std::string& n = cfg.models[j->model].name;
-            const JV* c = q.get(n);
-            q.set(n, JV::num(c ? c->i + 1 : 1));
+        int status_port = -1;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            prune_dead();
+            o.set("loaded", workers.empty() ? JV() : JV::str(cfg.models[workers.back().model].name));
+            JV lm = JV::arr();
+            for (const Worker& wk : workers) lm.push(JV::str(cfg.models[wk.model].name));
+            o.set("loaded_models", lm);
+            o.set("loading", loading >= 0 ? JV::str(cfg.models[loading].name) : JV());
+            o.set("busy", JV::boolean((bool) active));
+            o.set("queued", JV::num((long long) queue.size()));
+            JV q = JV::obj();
+            for (const auto& j : queue) {
+                const std::string& n = cfg.models[j->model].name;
+                const JV* c = q.get(n);
+                q.set(n, JV::num(c ? c->i + 1 : 1));
+            }
+            o.set("queue", q);
+            // query live prefill/decode progress from the active (or loaded) duet-server worker
+            if (active && active->port > 0 && cfg.models[active->model].kind == "llm" && cfg.models[active->model].exec.empty()) {
+                status_port = active->port;
+            } else {
+                for (auto it = workers.rbegin(); it != workers.rend(); ++it) {
+                    if (cfg.models[it->model].kind == "llm" && cfg.models[it->model].exec.empty()) { status_port = it->port; break; }
+                }
+            }
         }
-        o.set("queue", q);
+        if (status_port > 0) {
+            JV prog;
+            if (worker_get_json(status_port, "/status", prog)) o.set("progress", prog);
+        }
         JV rs = JV::arr();
         {
             std::lock_guard<std::mutex> lk2(res_mu);
@@ -483,6 +641,11 @@ public:
             e.set("id", JV::str(m.name)); e.set("object", JV::str("model")); e.set("owned_by", JV::str("duet"));
             e.set("type", JV::str(m.kind));
             if (m.resident) e.set("resident", JV::boolean(true));
+            if (!m.co_resident.empty()) {
+                JV cr = JV::arr();
+                for (const auto& s : m.co_resident) cr.push(JV::str(s));
+                e.set("co_resident", cr);
+            }
             if (m.kind == "image") e.set("edits", JV::boolean(m.edits));   // takes /v1/images/edits
             if (m.ctx > 0) { e.set("context_length", JV::num(m.ctx)); e.set("max_model_len", JV::num(m.ctx)); }
             d.push(e);
@@ -534,24 +697,45 @@ void base64_decode_into(const std::string& s, std::vector<uint8_t>& out) {
 
 // forward one request to a worker and stream its response back
 void forward(int cfd, int port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body) {
+    if (!client_alive(cfd)) {
+        logf("client disconnected before forwarding %s %s", method.c_str(), path.c_str());
+        return;
+    }
     const int wfd = connect_local(port);
     if (wfd < 0) { respond_error(cfd, 503, "model worker unavailable", "server_error"); return; }
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     if (!send_all(wfd, req)) { ::close(wfd); respond_error(cfd, 503, "model worker unavailable", "server_error"); return; }
+    const double t0 = now_s();
+    short cev = POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    cev |= POLLRDHUP;
+#endif
     char buf[65536];
     for (;;) {
+        pollfd pf[2] = {{wfd, POLLIN, 0}, {cfd, cev, 0}};
+        const int pr = ::poll(pf, 2, 1000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (!client_alive(cfd)) {
+            logf("client disconnected during %s %s (%.1f s)", method.c_str(), path.c_str(), now_s() - t0);
+            break;
+        }
+        if (pr == 0) continue;
+        if (!(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         const ssize_t n = ::recv(wfd, buf, sizeof buf, 0);
-        if (n <= 0) break;
-        if (!send_all(cfd, std::string(buf, (size_t) n))) break;   // client gone: closing the worker socket stops generation
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+        if (!client_alive(cfd) || !send_all(cfd, std::string(buf, (size_t) n))) {
+            logf("client write failed/timed out during %s %s (%.1f s)", method.c_str(), path.c_str(), now_s() - t0);
+            break;   // client gone: closing the worker socket stops generation
+        }
     }
     ::close(wfd);
 }
-void proxy(int cfd, const HttpReq& r) { forward(cfd, g_d->w.port, r.method, r.path, "application/json", r.body); }
-bool call_worker(int port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body, HttpResp& out) {
+void proxy(int cfd, int port, const HttpReq& r) { forward(cfd, port, r.method, r.path, "application/json", r.body); }
+bool call_worker(int port, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body, HttpResp& out, int watch_fd = -1) {
     const int fd = connect_local(port);
     if (fd < 0) return false;
-    const bool ok = http_exchange(fd, method, path, ctype, body, out);
+    const bool ok = http_exchange(fd, method, path, ctype, body, out, watch_fd);
     ::close(fd);
     return ok;
 }
@@ -567,9 +751,9 @@ bool with_model(int fd, int m, F fn) {
         return true;
     }
     auto j = std::make_shared<Job>();
-    j->model = m; j->t = now_s();
-    if (!D.acquire(j)) { respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error"); return false; }
-    fn(D.w.port);
+    j->model = m; j->cfd = fd; j->t = now_s();
+    if (!D.acquire(j)) { if (!j->aborted) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error"); return false; }
+    fn(j->port);
     D.release(j);
     return true;
 }
@@ -1037,9 +1221,18 @@ void handle_embeddings(int fd, const HttpReq& r) {
     wreq.set("encoding_format", JV::str("float"));
     HttpResp resp;
     bool called = false;
-    if (!with_model(fd, m, [&](int port) { called = call_worker(port, "POST", "/v1/embeddings", "application/json", wreq.dump(), resp); })) return;
-    if (!called) { respond_error(fd, 503, "embedding worker unavailable", "server_error"); return; }
-    if (resp.status != 200) { respond(fd, resp.status, resp.body, "application/json"); return; }
+    const double t0 = now_s();
+    if (!with_model(fd, m, [&](int port) { called = call_worker(port, "POST", "/v1/embeddings", "application/json", wreq.dump(), resp, fd); })) return;
+    if (!called) {
+        logf("embed: %zu input%s aborted/unavailable after %.1f s", items.size(), items.size() == 1 ? "" : "s", now_s() - t0);
+        respond_error(fd, 503, "embedding worker unavailable", "server_error");
+        return;
+    }
+    if (resp.status != 200) {
+        logf("embed: %zu input%s -> HTTP %d in %.1f s: %s", items.size(), items.size() == 1 ? "" : "s", resp.status, now_s() - t0, resp.body.substr(0, 160).c_str());
+        respond(fd, resp.status, resp.body, "application/json");
+        return;
+    }
     JV wr;
     try { wr = JV::parse(resp.body); } catch (...) { respond_error(fd, 500, "embedding worker: bad response", "server_error"); return; }
     if (wr["data"].a.size() != items.size()) { respond_error(fd, 500, "embedding worker: wrong number of embeddings", "server_error"); return; }
@@ -1074,6 +1267,8 @@ void handle_embeddings(int fd, const HttpReq& r) {
     }
     const long long pt = wr["usage"]["prompt_tokens"].as_int(0);
     out += "],\"usage\":{\"prompt_tokens\":" + std::to_string(pt) + ",\"total_tokens\":" + std::to_string(pt) + "}}";
+    logf("embed: %zu input%s, %lld tok in %.2f s (%.1f t/s)", items.size(), items.size() == 1 ? "" : "s", pt, now_s() - t0,
+         pt / std::max(1e-6, now_s() - t0));
     respond(fd, 200, out);
 }
 
@@ -1118,7 +1313,7 @@ void video_run(std::shared_ptr<Video> v, int m) {
     j->model = m; j->t = now_s();
     if (!D.acquire(j)) { set("failed", j->error.empty() ? "daemon stopping" : j->error); return; }
     set("in_progress");
-    const int port = D.w.port;
+    const int port = j->port;
     HttpResp resp;
     std::string job;
     if (!call_worker(port, "POST", "/sdcpp/v1/vid_gen", "application/json", v->req.dump(), resp) || resp.status / 100 != 2) {
@@ -1292,9 +1487,9 @@ void handle_conn(int fd) {
                 rv = r; rv.body = b.dump();
             }
             auto j = std::make_shared<Job>();
-            j->model = m; j->t = now_s();
-            if (!D.acquire(j)) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error");
-            else { proxy(fd, v ? rv : r); D.release(j); }
+            j->model = m; j->cfd = fd; j->t = now_s();
+            if (!D.acquire(j)) { if (!j->aborted) respond_error(fd, 503, j->error.empty() ? "daemon stopping" : j->error, "server_error"); }
+            else { proxy(fd, j->port, v ? rv : r); D.release(j); }
         }
     } else if (r.method == "POST" && (r.path == "/v1/images/generations" || r.path == "/v1/images/edits")) {
         handle_images(fd, r);
@@ -1489,11 +1684,13 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         M.instruction = m["instruction"].str_or("");
         if (m["min_dimensions"].kind == JV::Int) M.min_dims = (int) std::max(1LL, m["min_dimensions"].i);
         for (const JV& a : m["aliases"].a) M.aliases.push_back(a.str_or(""));
+        for (const JV& a : m["co_resident"].a) M.co_resident.push_back(a.str_or(""));
         for (const JV& a : m["args"].a) M.args.push_back(a.kind == JV::Int ? std::to_string(a.i) : a.str_or(""));
         if (m["formats"].is_arr()) { M.formats.clear(); for (const JV& a : m["formats"].a) M.formats.push_back(a.str_or("")); }
         if (m["env"].is_obj()) for (const auto& kv : m["env"].o) M.env.push_back({kv.first, kv.second.str_or("")});
         M.defaults = m["defaults"];
-        for (size_t i = 0; i + 1 < M.args.size(); ++i) if (M.args[i] == "--ctx") M.ctx = std::atoi(M.args[i + 1].c_str());
+        for (size_t i = 0; i + 1 < M.args.size(); ++i)
+            if (M.args[i] == "--ctx" || M.args[i] == "-c" || M.args[i] == "--ctx-size") M.ctx = std::atoi(M.args[i + 1].c_str());
         if (M.name.empty() || M.args.empty()) { err = "model entries need \"name\" and \"args\""; return false; }
         if (M.kind != "llm" && M.exec.empty()) { err = M.name + ": a " + M.kind + " model needs \"exec\" (its worker program)"; return false; }
         if (M.kind != "llm" && M.kind != "image" && M.kind != "video" && M.kind != "stt" && M.kind != "tts" && M.kind != "embedding") { err = M.name + ": unknown kind " + M.kind; return false; }
@@ -1503,6 +1700,14 @@ bool load_config(const std::string& path, Config& c, std::string& err) {
         c.models.push_back(M);
     }
     if (c.models.empty()) { err = "no models configured"; return false; }
+    for (const Model& M : c.models) {
+        for (const std::string& cr : M.co_resident) {
+            const Model* peer = nullptr;
+            for (const Model& O : c.models) if (O.name == cr) peer = &O;
+            if (!peer) { err = M.name + ": co_resident references unknown model " + cr; return false; }
+            if (peer->resident) { err = M.name + ": co_resident model " + cr + " is already resident"; return false; }
+        }
+    }
     for (const Variant& V : c.variants) {   // of a chat model named by its name (not an alias or another variant)
         const Model* b = nullptr;
         for (const Model& M : c.models) if (M.name == V.base) b = &M;
@@ -1602,9 +1807,11 @@ int main(int argc, char** argv) {
                 logf("%s", D.status().dump().c_str());
             } else if (cmd == "models") {
                 for (const Model& M : D.cfg.models) {
-                    std::string al;
+                    std::string al, cr;
                     for (const auto& a : M.aliases) al += " " + a;
-                    logf("  %s [%s%s]%s%s", M.name.c_str(), M.kind.c_str(), M.resident ? ", resident" : "", al.empty() ? "" : " | aliases:", al.c_str());
+                    for (const auto& c : M.co_resident) cr += (cr.empty() ? "" : ", ") + c;
+                    logf("  %s [%s%s%s]%s%s", M.name.c_str(), M.kind.c_str(), M.resident ? ", resident" : "",
+                         cr.empty() ? "" : (", co-resident: " + cr).c_str(), al.empty() ? "" : " | aliases:", al.c_str());
                 }
                 for (const Variant& V : D.cfg.variants) {
                     std::string al;
@@ -1628,7 +1835,7 @@ int main(int argc, char** argv) {
     for (;;) {
         const int fd = ::accept(srv, nullptr, nullptr);
         if (fd < 0) continue;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        set_client_timeouts(fd, 15);
         std::thread(handle_conn, fd).detach();
     }
 }

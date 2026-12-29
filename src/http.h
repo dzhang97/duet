@@ -1,7 +1,12 @@
 // http.h - minimal HTTP/1.1 helpers (one request per connection, Connection: close) shared by duet-server and duet-daemon.
 #pragma once
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,16 +21,67 @@ namespace duet {
 // ---------------------------------------------------------------- HTTP
 struct HttpReq { std::string method, path; std::map<std::string, std::string> headers; std::string body; };
 
+// Returns false if the peer closed or reset the connection (including TCP FIN / CLOSE-WAIT).
+inline bool client_alive(int fd) {
+    if (fd < 0) return true;
+    short ev = POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    ev |= POLLRDHUP;
+#else
+    ev |= POLLIN;
+#endif
+    pollfd p{fd, ev, 0};
+    const int r = ::poll(&p, 1, 0);
+    if (r < 0) return errno == EINTR;
+    if (r == 0) return true;
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+#ifdef POLLRDHUP
+    if (p.revents & POLLRDHUP) return false;
+#endif
+    if (p.revents & POLLIN) {
+        char z;
+        const ssize_t n = ::recv(fd, &z, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return false;
+    }
+    return true;
+}
+
+// Configure accepted client sockets so a dead/blackholed peer fails fast instead of blocking send() for 15+ minutes.
+inline void set_client_timeouts(int fd, int send_timeout_s = 15) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+    int idle = 30, intvl = 10, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+    if (send_timeout_s > 0) {
+        timeval tv{send_timeout_s, 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#ifdef TCP_USER_TIMEOUT
+        unsigned int uto = (unsigned int) send_timeout_s * 1000u;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof uto);
+#endif
+    }
+}
+
 inline bool send_all(int fd, const std::string& s) {
     size_t off = 0;
     while (off < s.size()) {
         const ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
-        if (n <= 0) return false;
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
         off += (size_t) n;
     }
     return true;
 }
 inline bool read_request(int fd, HttpReq& r) {
+    struct RcvTimeoGuard {
+        int fd;
+        RcvTimeoGuard(int f) : fd(f) { timeval tv{60, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); }
+        ~RcvTimeoGuard() { timeval tv{0, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); }
+    } rcv_guard(fd);
     std::string buf;
     char tmp[8192];
     size_t hdr_end = std::string::npos;
@@ -56,6 +112,46 @@ inline bool read_request(int fd, HttpReq& r) {
             r.headers[k] = v;
         }
         p = e;
+    }
+    auto expect = r.headers.find("expect");
+    if (expect != r.headers.end()) {
+        std::string ev = expect->second;
+        for (auto& ch : ev) ch = (char) std::tolower((unsigned char) ch);
+        if (ev.find("100-continue") != std::string::npos) send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    auto te = r.headers.find("transfer-encoding");
+    if (te != r.headers.end() && te->second.find("chunked") != std::string::npos) {
+        std::string raw = buf.substr(hdr_end + 4), out;
+        size_t pos = 0;
+        for (;;) {
+            size_t le;
+            while ((le = raw.find("\r\n", pos)) == std::string::npos) {
+                const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+                if (n <= 0) return false;
+                raw.append(tmp, (size_t) n);
+                if (raw.size() > (256u << 20)) return false;
+            }
+            const size_t sz = std::strtoul(raw.substr(pos, le - pos).c_str(), nullptr, 16);
+            pos = le + 2;
+            if (sz == 0) {
+                while (raw.find("\r\n", pos) == std::string::npos && raw.size() - pos < 2) {
+                    const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+                    if (n <= 0) break;
+                    raw.append(tmp, (size_t) n);
+                }
+                break;
+            }
+            if (out.size() + sz > (256u << 20)) return false;
+            while (raw.size() < pos + sz + 2) {
+                const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+                if (n <= 0) return false;
+                raw.append(tmp, (size_t) n);
+            }
+            out.append(raw, pos, sz);
+            pos += sz + 2;
+        }
+        r.body.swap(out);
+        return true;
     }
     size_t clen = 0;
     if (r.headers.count("content-length")) clen = (size_t) std::strtoull(r.headers["content-length"].c_str(), nullptr, 10);
@@ -110,8 +206,9 @@ struct Sse {
 // ---------------------------------------------------------------- client side (the daemon talking to its workers)
 struct HttpResp { int status = 0; std::map<std::string, std::string> headers; std::string body; };
 // one request to 127.0.0.1:port; reads the whole response (chunked bodies are joined). fd: a connected socket.
+// If watch_fd >= 0 (the client's socket), aborts immediately if the client disconnects so the worker cancels the task.
 inline bool http_exchange(int fd, const std::string& method, const std::string& path, const std::string& ctype, const std::string& body,
-                          HttpResp& out) {
+                          HttpResp& out, int watch_fd = -1) {
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
     if (!ctype.empty()) req += "Content-Type: " + ctype + "\r\n";
     if (method != "GET" || !body.empty()) req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -119,7 +216,24 @@ inline bool http_exchange(int fd, const std::string& method, const std::string& 
     if (!send_all(fd, req)) return false;
     std::string buf;
     char tmp[65536];
-    for (;;) { const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) break; buf.append(tmp, (size_t) n); }
+    for (;;) {
+        if (watch_fd >= 0) {
+            short wev = POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+            wev |= POLLRDHUP;
+#else
+            wev |= POLLIN;
+#endif
+            pollfd pf[2] = {{fd, POLLIN, 0}, {watch_fd, wev, 0}};
+            const int pr = ::poll(pf, 2, -1);
+            if (pr < 0) { if (errno == EINTR) continue; return false; }
+            if (!client_alive(watch_fd)) return false;
+            if (!(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        }
+        const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+        buf.append(tmp, (size_t) n);
+    }
     const size_t he = buf.find("\r\n\r\n");
     if (he == std::string::npos || buf.compare(0, 5, "HTTP/") != 0) return false;
     out.status = std::atoi(buf.c_str() + buf.find(' ') + 1);
