@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "gl_engine.h"
+#include "kv15_codec.h"
 #include "spec.h"
 #include "tokenizer.h"
 
@@ -561,6 +562,95 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("\n[%.1f t/s]\n", (gen - 1) / (now_s() - t0));
+        return 0;
+    }
+
+    if (cmd == "kvcheck") {
+        // Cross-machine parity check: ingest dumped KV15 global slices for [0, P) + local P100 tail [P, N),
+        // and compare last-token logits against full local P100 prefill on [0, N).
+        if (argc < 5) {
+            std::fprintf(stderr, "usage: gl kvcheck MODEL.gguf IDS.txt KV_DUMP.bin [TAIL=2048] [CTX=32768]\n");
+            return 2;
+        }
+        const std::string model = argv[2], ids_path = argv[3], dump_path = argv[4];
+        const int tail = argc > 5 ? std::atoi(argv[5]) : 2048;
+        const int ctx  = argc > 6 ? std::atoi(argv[6]) : 32768;
+        std::vector<int32_t> ids;
+        {
+            std::ifstream f(ids_path);
+            int32_t x;
+            while (f >> x) ids.push_back(x);
+        }
+        if ((int) ids.size() <= tail) {
+            std::fprintf(stderr, "need > %d tokens in %s (got %zu)\n", tail, ids_path.c_str(), ids.size());
+            return 2;
+        }
+        const int N = (int) ids.size();
+        const int P = N - tail;
+        GlEngine eng;
+        GlOpts o; o.max_ctx = std::max(ctx, N + 64); o.max_batch = 2048; o.graphs = false;
+        std::string err;
+        if (!eng.load(model, o, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+        const int V = eng.config().vocab;
+
+        // 1. Reference full local prefill on [0, N)
+        std::vector<float> ref_lg(V), ing_lg(V);
+        const double t0 = now_s();
+        if (!eng.prefill(ids.data(), N, 0, ref_lg.data(), err)) { std::fprintf(stderr, "local prefill: %s\n", err.c_str()); return 1; }
+        const double local_ms = (now_s() - t0) * 1e3;
+
+        // 2. Reset, ingest KV15 frames from KV_DUMP.bin covering [0, P), then local tail [P, N)
+        eng.reset();
+        FILE* f = std::fopen(dump_path.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", dump_path.c_str()); return 1; }
+        int slices = 0;
+        std::vector<uint8_t> pl;
+        const double t1 = now_s();
+        for (;;) {
+            kv15::Header h{};
+            const size_t nr = std::fread(&h, 1, sizeof(h), f);
+            if (nr == 0) break;
+            if (nr != sizeof(h) || h.magic != kv15::MAGIC) { std::fprintf(stderr, "bad KV15 frame in %s\n", dump_path.c_str()); std::fclose(f); return 1; }
+            pl.resize(h.payload_len);
+            if (h.payload_len && std::fread(pl.data(), 1, h.payload_len, f) != h.payload_len) {
+                std::fprintf(stderr, "truncated KV15 payload in %s\n", dump_path.c_str()); std::fclose(f); return 1;
+            }
+            if (!kv15::verify_frame_crc32c(h, pl.data(), pl.size())) {
+                std::fprintf(stderr, "CRC32C mismatch in %s seq=%u\n", dump_path.c_str(), h.seq_no); std::fclose(f); return 1;
+            }
+            if (h.msg_type == kv15::MSG_KV_SLICE) {
+                const int cnt = (int) (h.token_end - h.token_start);
+                if (!eng.ingest_global_kv(h.layer_idx, (int) h.token_start, cnt, h.dtype, h.kv_layout, pl.data(), pl.size(), err)) {
+                    std::fprintf(stderr, "ingest: %s\n", err.c_str()); std::fclose(f); return 1;
+                }
+                ++slices;
+            }
+        }
+        std::fclose(f);
+        if (!eng.sync_kv_ingest(err)) { std::fprintf(stderr, "sync: %s\n", err.c_str()); return 1; }
+        const double ingest_ms = (now_s() - t1) * 1e3;
+        const double t2 = now_s();
+        if (!eng.prefill(ids.data() + P, tail, P, ing_lg.data(), err)) { std::fprintf(stderr, "tail prefill: %s\n", err.c_str()); return 1; }
+        const double tail_ms = (now_s() - t2) * 1e3;
+
+        // Compute KLD(ref || ing) and top-1 match
+        float rmax = ref_lg[0], imax = ing_lg[0];
+        int rtop = 0, itop = 0;
+        for (int i = 1; i < V; ++i) {
+            if (ref_lg[i] > rmax) { rmax = ref_lg[i]; rtop = i; }
+            if (ing_lg[i] > imax) { imax = ing_lg[i]; itop = i; }
+        }
+        double rsum = 0, isum = 0;
+        for (int i = 0; i < V; ++i) { rsum += std::exp((double) ref_lg[i] - rmax); isum += std::exp((double) ing_lg[i] - imax); }
+        double kld = 0, max_abs = 0;
+        for (int i = 0; i < V; ++i) {
+            const double p = std::exp((double) ref_lg[i] - rmax) / rsum;
+            const double q = std::exp((double) ing_lg[i] - imax) / isum;
+            if (p > 1e-12) kld += p * std::log(p / std::max(q, 1e-30));
+            max_abs = std::max(max_abs, (double) std::fabs(ref_lg[i] - ing_lg[i]));
+        }
+        std::printf("kvcheck N=%d (remote=%d, tail=%d, slices=%d): local=%.0f ms | ingest=%.1f ms + tail=%.0f ms | KLD=%.6f max_abs=%.4f top1=%s (%d vs %d)\n",
+                    N, P, tail, slices, local_ms, ingest_ms, tail_ms, kld, max_abs, rtop == itop ? "MATCH" : "MISMATCH", itop, rtop);
         return 0;
     }
 

@@ -90,6 +90,15 @@ public:
         err = "no gpu topk"; return false;
     }
     virtual bool read_logits_row(int, float*, std::string& err) { err = "no gpu topk"; return false; }
+    // Disaggregated prefill KV ingest (supported by Muse Glimmer 1.5)
+    virtual bool can_ingest_global_kv() const { return false; }
+    virtual uint64_t global_layer_mask() const { return 0; }
+    virtual int num_layers() const { return 0; }
+    virtual int swa_window() const { return 0; }
+    virtual bool ingest_global_kv(int, int, int, uint8_t, uint8_t, const void*, size_t, std::string& err) {
+        err = "no remote kv ingest"; return false;
+    }
+    virtual bool sync_kv_ingest(std::string& err) { err = "no remote kv ingest"; return false; }
     // steering (Q4 with a steering file): the scale for the following calls; steer_key identifies the setting the
     // engine state is computed with (0: unsteered), for the prompt cache
     virtual bool has_steer() const { return false; }
@@ -304,6 +313,15 @@ public:
         return e.verify_topk(t, m, pos, k, temp, out, sums_all, err);
     }
     bool read_logits_row(int row, float* dst, std::string& err) override { return e.read_logits_row(row, dst, err); }
+    bool can_ingest_global_kv() const override { return true; }
+    uint64_t global_layer_mask() const override { return e.global_layer_mask(); }
+    int num_layers() const override { return e.config().n_layer; }
+    int swa_window() const override { return e.config().swa_window; }
+    bool ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                          const void* payload, size_t payload_len, std::string& err) override {
+        return e.ingest_global_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+    }
+    bool sync_kv_ingest(std::string& err) override { return e.sync_kv_ingest(err); }
 };
 
 }  // namespace duet

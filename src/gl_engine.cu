@@ -2798,6 +2798,130 @@ struct GlEngine::Impl {
             return true;
         } catch (const std::exception& e) { pio.close(); err = e.what(); return false; }
     }
+
+    uint64_t global_layer_mask() const {
+        uint64_t m = 0;
+        for (int l = 0; l < cfg.n_layer && l < 64; ++l)
+            if (!cfg.is_swa[l]) m |= (1ULL << l);
+        return m;
+    }
+
+    bool ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                          const void* payload, size_t payload_len, std::string& err) {
+        if (layer_idx < 0 || layer_idx >= cfg.n_layer || glob_idx[layer_idx] < 0) {
+            err = "layer " + std::to_string(layer_idx) + " is not a global layer";
+            return false;
+        }
+        if (count < 0 || token_start < 0 || token_start + count > opts.max_ctx) {
+            err = "kv slice token range out of bounds";
+            return false;
+        }
+        if (count == 0) return true;
+        if (!payload) { err = "null kv payload"; return false; }
+        const int gi = glob_idx[layer_idx];
+        const size_t hd = (size_t) cfg.hd;
+        const size_t ng = hd / 32;
+        const size_t glob_q_layer = (size_t) opts.max_ctx * hd;
+        const size_t glob_s_layer = (size_t) opts.max_ctx * ng;
+        try {
+            if (dtype == 4) {  // GL_Q8_PLANAR
+                if (kv_layout != 0) { err = "GL_Q8_PLANAR requires kv_layout=0 (HEAD_SPLIT_K_THEN_V)"; return false; }
+                const size_t q_bytes = (size_t) count * hd;
+                const size_t s_bytes = (size_t) count * ng * 2;
+                const size_t head_bytes = 2 * (q_bytes + s_bytes);
+                if (payload_len != 2 * head_bytes) { err = "bad GL_Q8_PLANAR payload_len"; return false; }
+                const uint8_t* base = static_cast<const uint8_t*>(payload);
+                for (int d = 0; d < 2; ++d) {
+                    auto& G = g[d];
+                    CK(cudaSetDevice(d));
+                    const uint8_t* hp = base + (size_t) d * head_bytes;
+                    const uint8_t* kq = hp;
+                    const uint8_t* ks = kq + q_bytes;
+                    const uint8_t* vq = ks + s_bytes;
+                    const uint8_t* vs = vq + q_bytes;
+                    CK(cudaMemcpyAsync(G.glob_kq + (size_t) gi * glob_q_layer + (size_t) token_start * hd,
+                                       kq, q_bytes, cudaMemcpyHostToDevice, G.st));
+                    CK(cudaMemcpyAsync(G.glob_ks + (size_t) gi * glob_s_layer + (size_t) token_start * ng,
+                                       ks, s_bytes, cudaMemcpyHostToDevice, G.st));
+                    CK(cudaMemcpyAsync(G.glob_vq + (size_t) gi * glob_q_layer + (size_t) token_start * hd,
+                                       vq, q_bytes, cudaMemcpyHostToDevice, G.st));
+                    CK(cudaMemcpyAsync(G.glob_vs + (size_t) gi * glob_s_layer + (size_t) token_start * ng,
+                                       vs, s_bytes, cudaMemcpyHostToDevice, G.st));
+                }
+                return true;
+            }
+            if (dtype == 0 || dtype == 1) {  // FP16 or BF16
+                const size_t vec_bytes = (size_t) count * hd * 2;
+                const size_t head_bytes = 2 * vec_bytes;
+                if (payload_len != 2 * head_bytes) { err = "bad FP16/BF16 kv payload_len"; return false; }
+                std::vector<uint8_t> repacked;
+                const uint8_t* base = static_cast<const uint8_t*>(payload);
+                if (kv_layout == 1) {
+                    // TOKEN_MAJOR_K_THEN_V: [count, 2, hd] K then [count, 2, hd] V -> HEAD_SPLIT_K_THEN_V
+                    repacked.resize(2 * head_bytes);
+                    const size_t row_b = hd * 2;
+                    const uint8_t* src_k = base;
+                    const uint8_t* src_v = base + 2 * vec_bytes;
+                    for (int t = 0; t < count; ++t) {
+                        for (int d = 0; d < 2; ++d) {
+                            uint8_t* dst_h = repacked.data() + (size_t) d * head_bytes;
+                            std::memcpy(dst_h + (size_t) t * row_b, src_k + ((size_t) t * 2 + d) * row_b, row_b);
+                            std::memcpy(dst_h + vec_bytes + (size_t) t * row_b, src_v + ((size_t) t * 2 + d) * row_b, row_b);
+                        }
+                    }
+                    base = repacked.data();
+                } else if (kv_layout != 0) {
+                    err = "unsupported kv_layout " + std::to_string(kv_layout);
+                    return false;
+                }
+                const bool is_bf16 = (dtype == 1);
+                // Reuse existing ar_send_f16 buffer ([max_batch * D] halfs) with zero extra VRAM allocation.
+                const int max_chunk = std::max(1, (int) (((size_t) opts.max_batch * (size_t) cfg.D) / (2 * hd)));
+                for (int off = 0; off < count; off += max_chunk) {
+                    const int ch = std::min(count - off, max_chunk);
+                    const size_t ch_b = (size_t) ch * hd * 2;
+                    for (int d = 0; d < 2; ++d) {
+                        auto& G = g[d];
+                        CK(cudaSetDevice(d));
+                        const uint8_t* hp = base + (size_t) d * head_bytes;
+                        uint16_t* d_k = reinterpret_cast<uint16_t*>(G.ar_send_f16);
+                        uint16_t* d_v = d_k + (size_t) ch * hd;
+                        CK(cudaMemcpyAsync(d_k, hp + (size_t) off * hd * 2, ch_b, cudaMemcpyHostToDevice, G.st));
+                        CK(cudaMemcpyAsync(d_v, hp + vec_bytes + (size_t) off * hd * 2, ch_b, cudaMemcpyHostToDevice, G.st));
+                        glk::k_gl_quant_kv16_to_glob<<<dim3(ch, 2), (int) hd, 0, G.st>>>(
+                            d_k, d_v, ch, (int) hd, token_start + off, is_bf16,
+                            G.glob_kq + (size_t) gi * glob_q_layer, G.glob_ks + (size_t) gi * glob_s_layer,
+                            G.glob_vq + (size_t) gi * glob_q_layer, G.glob_vs + (size_t) gi * glob_s_layer);
+                    }
+                    if (off + ch < count) {
+                        for (int d = 0; d < 2; ++d) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g[d].st)); }
+                    }
+                }
+                if (!repacked.empty()) {
+                    for (int d = 0; d < 2; ++d) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g[d].st)); }
+                }
+                return true;
+            }
+            err = "unsupported kv dtype " + std::to_string(dtype);
+            return false;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    bool sync_kv_ingest(std::string& err) {
+        try {
+            for (int d = 0; d < 2; ++d) {
+                CK(cudaSetDevice(d));
+                CK(cudaStreamSynchronize(g[d].st));
+            }
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
 };
 
 // ---------------------------------------------------------------- GlEngine public wrapper
@@ -2914,5 +3038,11 @@ bool GlEngine::verify_topk(const int32_t* tokens, int m, int pos, int k, float t
 bool GlEngine::read_logits_row(int row, float* dst, std::string& err) {
     return p_->read_logits_row(row, dst, err);
 }
+uint64_t GlEngine::global_layer_mask() const { return p_->global_layer_mask(); }
+bool GlEngine::ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                                const void* payload, size_t payload_len, std::string& err) {
+    return p_->ingest_global_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+}
+bool GlEngine::sync_kv_ingest(std::string& err) { return p_->sync_kv_ingest(err); }
 
 }  // namespace duet

@@ -210,7 +210,7 @@ Offset  Size  Type      Field           Notes
 1. **`PREFILL_REQ` (`0x08`, Decode → Prefill, `payload_len = 24 + 4 * prefill_tokens`):**
    ```text
    Offset  Size  Type       Field
-   0       8     uint64     model_fingerprint  FNV-1a / SHA256-64 of GGUF file size + mtime/header (must match worker)
+   0       8     uint64     model_fingerprint  Deterministic FNV-1a 64-bit of little-endian uint64(file_size) + first min(file_size, 65536) GGUF bytes (mtime-independent; must match worker)
    8       4     uint32     total_tokens       Full prompt length N
    12      4     uint32     prefill_tokens     Tokens worker must prefill (N - 2048 in v1; N in v2)
    16      4     uint32     preferred_dtype    0=FP16 or 4=GL_Q8_PLANAR
@@ -265,7 +265,18 @@ Offset  Size  Type      Field           Notes
 2. **Phase 2 — Shared `kv15_codec.h` + Loopback / LAN Replay Harness:**
    * Header-only C++20 `KV15` encoder/decoder + hardware `CRC32C` (`_mm_crc32_u64`), shared between `duet` and the 3070 Ti worker.
    * Synthetic Python/C++ replay test exercising `ACK_CREDITS` backpressure, out-of-order `KV_SLICE` ingestion, `ABORT` cleanup, and CRC failure rejection.
-3. **Phase 3 — `duet-server` & `GlEngine` Integration (`--prefill-worker HOST:PORT`):**
-   * Add `GlEngine::ingest_global_kv_slice(layer, pos0, count, head0_ptr, head1_ptr, dtype)` in [gl_engine.cu](../src/gl_engine.cu).
-   * Wire cutover routing (`Δ > 0.33 * N + 1600 && Δ >= 4096 && !has_images`) and graceful local fallback in [server.cpp](../src/server.cpp) `prepare_inner()`, followed by local `2048`-token P100 tail prefill.
-   * Verify end-to-end prompt caching (`rec-N.bin` save/restore), DFlash-2 acceptance parity, and live `duet-daemon` progress reporting (`phase: remote_prefill`).
+3. **Phase 3 — `duet-server` & `GlEngine` Integration (`--prefill-worker HOST:PORT`, implemented on decode side):**
+   * Shared codec: [src/kv15_codec.h](../src/kv15_codec.h) + [src/remote_prefill.h](../src/remote_prefill.h) + loopback test suite [tools/kv15_test.cpp](../tools/kv15_test.cpp) (`12/12` passing).
+   * `GlEngine::ingest_global_kv(...)` / `sync_kv_ingest()` / `global_layer_mask()` in [gl_engine.cu](../src/gl_engine.cu) + `k_gl_quant_kv16_to_glob` in [gl_kernels.cuh](../src/gl_kernels.cuh) (zero extra VRAM; supports `FP16`, `BF16`, `GL_Q8_PLANAR`, and both `kv_layout` modes).
+   * `duet-server` flags in [server.cpp](../src/server.cpp):
+     ```sh
+     --prefill-worker HOST:PORT    # enable remote KV15 prefill delegation
+     --prefill-min-tokens 6144     # cold NVMe cutover (default 6144)
+     --prefill-min-delta 4096      # minimum uncached tokens (default 4096)
+     --prefill-tail 2048           # local P100 tail tokens (>= swa_window)
+     --prefill-dtype fp16|bf16|q8  # preferred wire KV dtype (default fp16)
+     --prefill-cooldown-s 30       # backoff after unreachable / gaming / VRAM reject
+     --prefill-no-crc              # disable CRC32C once link is validated
+     ```
+   * Terminal logs print delegation start/fallback events plus the wall-time effective prefill rate on every request (`prefilled N in X ms, Y t/s [delegated: remote P in R ms + local tail T in L ms]` or `[local; remote fallback: REASON]`), and `GET /status` exposes `phase: "remote_prefill" | "remote_prefill_tail"` and `prefill_delegated`.
+   * Cross-machine parity tool: `./build/gl kvcheck MODEL.gguf IDS.txt KV_DUMP.bin [TAIL=2048]`.

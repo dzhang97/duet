@@ -1575,6 +1575,36 @@ __global__ void k_gl_qk_rope_append(float* __restrict__ Q, const float* __restri
     }
 }
 
+// Quantize ingested 16-bit (FP16 or BF16) K and V global-layer slices [T, hd] into GlEngine's exact
+// planar int8[hd] + half[hd/32] global KV cache at [pos0, pos0 + T). Grid: dim3(T, 2), Block: 128.
+__global__ void k_gl_quant_kv16_to_glob(const uint16_t* __restrict__ K_in, const uint16_t* __restrict__ V_in,
+                                        int T, int hd, int pos0, bool is_bf16,
+                                        int8_t* __restrict__ glob_kq, __half* __restrict__ glob_ks,
+                                        int8_t* __restrict__ glob_vq, __half* __restrict__ glob_vs) {
+    const int m = blockIdx.x;
+    const int is_v = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (m >= T || tid >= hd) return;
+    const uint16_t raw = (is_v ? V_in : K_in)[(size_t) m * hd + tid];
+    float val;
+    if (is_bf16) {
+        val = __uint_as_float((uint32_t) raw << 16);
+    } else {
+        __half h;
+        *reinterpret_cast<uint16_t*>(&h) = raw;
+        val = __half2float(h);
+    }
+    const float amax = warp_max(fabsf(val));
+    const float sc = amax > 0.f ? amax / 127.f : 0.f;
+    const float isc = sc > 0.f ? 1.f / sc : 0.f;
+    const int q = max(-127, min(127, __float2int_rn(val * isc)));
+    const int kv_pos = pos0 + m;
+    int8_t* dst_q = is_v ? glob_vq : glob_kq;
+    __half* dst_s = is_v ? glob_vs : glob_ks;
+    dst_q[(size_t) kv_pos * hd + tid] = (int8_t) q;
+    if ((tid & 31) == 0) dst_s[(size_t) kv_pos * (hd >> 5) + (tid >> 5)] = __float2half_rn(sc);
+}
+
 // ---------------------------------------------------------------- Fast 16-Head Shared-KV Tiled Flash-Decoding (M = 1..16)
 // BK = 32 keys, PRMT zero-I2F int8->half2 unpack, transposed sk[64][33] for zero-shuffle Q@K^T (LDS.128 on sQ),
 // tile-level 1-instruction ex2.approx.ftz.f32 softmax (32x fewer rescales & exp calls!), and HFMA2 P@V!

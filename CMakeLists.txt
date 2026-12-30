@@ -81,3 +81,7 @@ target_link_libraries(vision_test PRIVATE duet_core)
 
 add_executable(chat_test tools/chat_test.cpp)
 target_link_libraries(chat_test PRIVATE duet_core)
+
+add_executable(kv15_test tools/kv15_test.cpp)
+target_link_libraries(kv15_test PRIVATE Threads::Threads)
+target_include_directories(kv15_test PRIVATE src)

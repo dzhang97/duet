@@ -53,6 +53,7 @@
 #include "llm.h"
 #include "http.h"
 #include "jsonv.h"
+#include "remote_prefill.h"
 #include "spec.h"
 #include "tokenizer.h"
 #include "vision.h"
@@ -88,6 +89,10 @@ struct Parked {
 struct PrepStats {
     int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false, point = false;
     int pics = 0, pic_tokens = 0, encoded = 0; double enc_ms = 0;
+    bool remote_delegated = false;
+    int remote_tokens = 0, local_tail_tokens = 0;
+    double remote_ms = 0.0, tail_ms = 0.0;
+    std::string remote_fallback, remote_skip;
 };
 // a picture of the request: its image tokens are the prompt's [start, start + nx * ny), with keys derived from the
 // picture's hash (so the prompt cache matches the same picture in any conversation)
@@ -120,11 +125,15 @@ public:
     std::unique_ptr<VisionTower> vision;
     int32_t image_pad = -1;                // the template's one-per-picture placeholder token
     const PicSet* pics = nullptr;          // the running request's pictures (set under mu)
+    // disaggregated prefill client (optional: --prefill-worker HOST:PORT)
+    RemotePrefillClient remote_prefill;
 
     // live progress for long prefill / decode (lock-free reads from GET /status + live TTY bar / stderr heartbeats)
     struct LiveProgress {
         // 0 = idle, 1 = restore, 2 = prefill, 3 = decode
         std::atomic<int> phase{0};
+        // 0 = local, 1 = remote, 2 = remote+tail
+        std::atomic<int> prefill_mode{0};
         std::atomic<int> prompt_tokens{0};
         std::atomic<int> cached_tokens{0};
         std::atomic<int> prefill_done{0};
@@ -169,19 +178,21 @@ public:
         } else if (ph == 2) {
             const int done = prog.prefill_done.load(std::memory_order_relaxed);
             const int tot  = prog.prefill_total.load(std::memory_order_relaxed);
-            if (tot <= 0 || (tot <= batch_ && el < 1.0)) return;
+            const int pm   = prog.prefill_mode.load(std::memory_order_relaxed);
+            const char* ptag = pm == 1 ? "prefill (remote)" : (pm == 2 ? "prefill (remote+tail)" : "prefill");
+            if (tot <= 0 || (pm == 0 && tot <= batch_ && el < 1.0)) return;
             const double frac = std::max(0.0, std::min(1.0, (double) done / tot));
             const int fill = (int) std::lround(frac * 20.0);
             char bar[21];
             for (int i = 0; i < 20; ++i) bar[i] = i < fill ? '=' : (i == fill && done < tot ? '>' : ' ');
             bar[20] = '\0';
             if (done <= 0 || el < 0.05) {
-                std::snprintf(line, sizeof line, "[duet-server] prefill [%s] 0/%d (0.0%%) | %s", bar, tot, eb);
+                std::snprintf(line, sizeof line, "[duet-server] %s [%s] 0/%d (0.0%%) | %s", ptag, bar, tot, eb);
             } else {
                 const double tps = done / el;
                 fmt_dur((tot - done) / std::max(1e-6, tps), etab, sizeof etab);
-                std::snprintf(line, sizeof line, "[duet-server] prefill [%s] %d/%d (%.1f%%) | %.1f t/s | %s | ETA %s",
-                              bar, done, tot, 100.0 * frac, tps, eb, etab);
+                std::snprintf(line, sizeof line, "[duet-server] %s [%s] %d/%d (%.1f%%) | %.1f t/s | %s | ETA %s",
+                              ptag, bar, done, tot, 100.0 * frac, tps, eb, etab);
             }
         } else if (ph == 3) {
             if (el < 0.8) return;
@@ -256,6 +267,130 @@ public:
                 if (parked_longer) break;
             }
         }
+        // Disaggregated prefill check: estimate best local cached prefix (without disk I/O) before deciding
+        // whether offloading prompt[0 .. N - tail) to the remote prefill worker beats local incremental prefill.
+        if (remote_prefill.cfg.enabled()) {
+            size_t best_local_cached = 0;
+            if (!live_.empty() && l_live == live_.size() && live_.size() < prompt.size()) {
+                best_local_cached = live_.size();
+            }
+            for (const Ckpt& c : ck_) {
+                if (c.toks.empty() || c.sk != cur_sk_ || c.sk != live_sk_ || c.toks.size() > prompt.size() || c.toks.size() > live_.size()) continue;
+                if (c.toks.size() == prompt.size() && c.logits.empty()) continue;
+                if (lcp(c.toks, prompt) == c.toks.size() && lcp(c.toks, live_) == c.toks.size())
+                    best_local_cached = std::max(best_local_cached, c.toks.size());
+            }
+            for (const Parked& q : pk_) {
+                if (q.sk != cur_sk_ || !alive(q)) continue;
+                const size_t l = lcp(q.toks, prompt);
+                if (l == q.toks.size() && !(l == prompt.size() && q.logits.empty())) {
+                    best_local_cached = std::max(best_local_cached, l);
+                    continue;
+                }
+                for (const Point& p : q.pts)
+                    if ((size_t) p.pos <= l && (size_t) p.pos < prompt.size())
+                        best_local_cached = std::max(best_local_cached, (size_t) p.pos);
+            }
+            const bool has_images = pics && !pics->pics.empty();
+            std::string skip_why;
+            if (remote_prefill.should_delegate((int) prompt.size(), (int) best_local_cached, has_images,
+                                               engp->can_ingest_global_kv(), engp->swa_window(), &skip_why)) {
+                // Save current live sequence before overwriting GPU KV
+                park_live(prompt, st);
+                const int N = (int) prompt.size();
+                const int tail = std::max(remote_prefill.cfg.tail_tokens, engp->swa_window());
+                const int P = N - tail;
+                prog.prompt_tokens.store(N, std::memory_order_relaxed);
+                prog.cached_tokens.store(0, std::memory_order_relaxed);
+                prog.prefill_base = 0;
+                prog.prefill_done.store(0, std::memory_order_relaxed);
+                prog.prefill_total.store(N, std::memory_order_relaxed);
+                prog.live_ctx.store(0, std::memory_order_relaxed);
+                prog.prefill_mode.store(1, std::memory_order_relaxed);
+                const double tpf = now_s();
+                prog.t_phase.store(tpf, std::memory_order_relaxed);
+                prog.last_log_s = tpf;
+                prog.phase.store(2, std::memory_order_relaxed);
+                clear_live_line();
+                std::fprintf(stderr, "[duet-server] prefill: delegating to %s (remote %d + local tail %d = %d tokens; local cached %zu)\n",
+                             remote_prefill.cfg.endpoint().c_str(), P, tail, N, best_local_cached);
+                std::fflush(stderr);
+                if (tty_err) draw_live_line();
+
+                auto progress_cb = [&](int done_est, int layers_done, int n_global, uint64_t) {
+                    prog.prefill_done.store(done_est, std::memory_order_relaxed);
+                    prog.live_ctx.store(done_est, std::memory_order_relaxed);
+                    const double now = now_s();
+                    if (tty_err) {
+                        draw_live_line();
+                    } else if (now - prog.last_log_s >= 10.0) {
+                        const double el = std::max(1e-6, now - tpf);
+                        const double tps = done_est / el;
+                        std::fprintf(stderr, "[duet-server] prefill (remote): %d/%d tokens (layers %d/%d, %.1f t/s, elapsed %.0fs)\n",
+                                     done_est, N, layers_done, n_global, tps, el);
+                        std::fflush(stderr);
+                        prog.last_log_s = now;
+                    }
+                };
+                auto cancel_cb = [&]() -> int {
+                    if (g_stopping) return kv15::ABORT_SHUTTING_DOWN;
+                    if (req_fd >= 0 && !client_alive(req_fd)) return kv15::ABORT_CLIENT_DISCONNECTED;
+                    return 0;
+                };
+
+                const RemotePrefillResult rr = remote_prefill.run(*engp, prompt, progress_cb, cancel_cb);
+                if (rr.ok) {
+                    st.remote_delegated = true;
+                    st.remote_tokens = rr.prefill_tokens;
+                    st.local_tail_tokens = N - rr.prefill_tokens;
+                    st.remote_ms = rr.ms;
+                    st.cached = 0;
+                    st.prefilled = N;
+                    logits.assign((size_t) vocab, 0.f);
+                    prog.prefill_mode.store(2, std::memory_order_relaxed);
+                    prog.prefill_done.store(rr.prefill_tokens, std::memory_order_relaxed);
+                    prog.live_ctx.store(rr.prefill_tokens, std::memory_order_relaxed);
+                    if (tty_err) draw_live_line();
+                    const double t_tail0 = now_s();
+                    const size_t ts = fmt ? fmt->turn_start(tk, prompt) : 0;
+                    int tslot = -1;
+                    if (ts > (size_t) rr.prefill_tokens && ts + 1 < prompt.size()) tslot = alloc_slot();
+                    int reached = rr.prefill_tokens;
+                    if (!prefill_span(prompt, rr.prefill_tokens, N, logits.data(), tslot >= 0 ? (int) ts : -1, tslot, reached, err)) {
+                        park_partial(prompt, reached); live_.clear(); return false;
+                    }
+                    st.tail_ms = (now_s() - t_tail0) * 1e3;
+                    if (tslot >= 0) register_ckpt(tslot, std::vector<int32_t>(prompt.begin(), prompt.begin() + ts), {});
+                    live_ = prompt;
+                    live_sk_ = cur_sk_;
+                    save_ckpt(prompt, logits);
+                    st.ms = (now_s() - t0) * 1e3;
+                    return true;
+                }
+                if (!rr.fallback) {
+                    engp->reset();
+                    live_.clear();
+                    err = rr.reason;
+                    return false;
+                }
+                // Fast fail-open fallback to local 2x P100 prefill
+                st.remote_fallback = rr.reason;
+                clear_live_line();
+                std::fprintf(stderr, "[duet-server] prefill: remote %s rejected/unavailable (%s) — falling back to local P100\n",
+                             remote_prefill.cfg.endpoint().c_str(), rr.reason.c_str());
+                std::fflush(stderr);
+                prog.prefill_mode.store(0, std::memory_order_relaxed);
+                if (rr.gpu_dirty) {
+                    engp->reset();
+                    live_.clear();
+                    live_sk_ = cur_sk_;
+                }
+            } else if (!skip_why.empty()) {
+                st.remote_skip = skip_why;
+            }
+        }
+        prog.prefill_mode.store(0, std::memory_order_relaxed);
+
         int start = -1;
         if (!live_.empty() && !parked_longer && l_live == live_.size() && live_.size() < prompt.size()) {
             start = (int) live_.size();   // pure extension of the live sequence
@@ -359,7 +494,10 @@ public:
         prog.last_log_s = tpf;
         prog.phase.store(2, std::memory_order_relaxed);
         if (!tty_err && st.prefilled > 2 * batch_) {
-            std::fprintf(stderr, "[duet-server] prefill: starting %d tokens (cached %d / %zu)\n", st.prefilled, start, prompt.size());
+            std::fprintf(stderr, "[duet-server] prefill: local %d tokens (cached %d / %zu)%s\n",
+                         st.prefilled, start, prompt.size(),
+                         !st.remote_fallback.empty() ? (" [after remote fallback: " + st.remote_fallback + "]").c_str() :
+                         (!st.remote_skip.empty() ? (" [remote skipped: " + st.remote_skip + "]").c_str() : ""));
             std::fflush(stderr);
         }
         if (tty_err && st.prefilled > batch_) draw_live_line();
@@ -1345,6 +1483,15 @@ JV timings_json(const PrepStats& ps, int completion, double gen_ms, int drafted,
     t.set("prompt_n", JV::num(ps.prefilled));
     t.set("prompt_ms", JV::real(ps.ms));
     t.set("prompt_per_second", JV::real(ps.prefilled > 0 && ps.ms > 0 ? ps.prefilled / (ps.ms / 1e3) : 0.0));
+    t.set("prefill_delegated", JV::boolean(ps.remote_delegated));
+    if (ps.remote_delegated) {
+        t.set("prefill_remote_n", JV::num(ps.remote_tokens));
+        t.set("prefill_remote_ms", JV::real(ps.remote_ms));
+        t.set("prefill_tail_n", JV::num(ps.local_tail_tokens));
+        t.set("prefill_tail_ms", JV::real(ps.tail_ms));
+    } else if (!ps.remote_fallback.empty()) {
+        t.set("prefill_fallback", JV::str(ps.remote_fallback));
+    }
     t.set("predicted_n", JV::num(completion));
     t.set("predicted_ms", JV::real(gen_ms));
     t.set("predicted_per_second", JV::real(completion > 0 && gen_ms > 0 ? completion / (gen_ms / 1e3) : 0.0));
@@ -1633,8 +1780,26 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
             smp = b;
         }
     }
-    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms)%s%s | gen %d in %.0f ms (%.1f t/s)%s | %s\n",
-                 label, ps.prompt, ps.cached, ps.unparked ? (ps.point ? (ps.from_disk ? " from disk, restore point" : " from host, restore point") : ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, ps.parked ? " [previous sequence parked]" : "",
+    std::string pf_desc;
+    if (ps.prefilled > 0) {
+        const double eff_tps = ps.ms > 0.0 ? ps.prefilled / (ps.ms / 1e3) : 0.0;
+        char pfb[256];
+        if (ps.remote_delegated) {
+            std::snprintf(pfb, sizeof pfb, ", %.1f t/s [delegated: remote %d in %.0f ms + local tail %d in %.0f ms]",
+                          eff_tps, ps.remote_tokens, ps.remote_ms, ps.local_tail_tokens, ps.tail_ms);
+        } else if (!ps.remote_fallback.empty()) {
+            std::snprintf(pfb, sizeof pfb, ", %.1f t/s [local; remote fallback: %s]",
+                          eff_tps, ps.remote_fallback.c_str());
+        } else if (!ps.remote_skip.empty() && S.remote_prefill.cfg.enabled()) {
+            std::snprintf(pfb, sizeof pfb, ", %.1f t/s [local; remote skipped: %s]",
+                          eff_tps, ps.remote_skip.c_str());
+        } else {
+            std::snprintf(pfb, sizeof pfb, ", %.1f t/s [local]", eff_tps);
+        }
+        pf_desc = pfb;
+    }
+    std::fprintf(stderr, "[duet-server] %s: prompt %d (cached %d%s, prefilled %d in %.0f ms%s)%s%s | gen %d in %.0f ms (%.1f t/s)%s | %s\n",
+                 label, ps.prompt, ps.cached, ps.unparked ? (ps.point ? (ps.from_disk ? " from disk, restore point" : " from host, restore point") : ps.from_disk ? " from disk" : " from host") : "", ps.prefilled, ps.ms, pf_desc.c_str(), ps.parked ? " [previous sequence parked]" : "",
                  pic, R.n, R.ms, R.n / std::max(1e-9, R.ms / 1e3), smp.c_str(), out.finish.c_str());
     return true;
 }
@@ -2265,8 +2430,12 @@ void handle_conn(int fd) {
             } else if (ph == 2) {
                 const int done = p.prefill_done.load(std::memory_order_relaxed);
                 const int tot = p.prefill_total.load(std::memory_order_relaxed);
+                const int pm = p.prefill_mode.load(std::memory_order_relaxed);
                 const double tps = el > 0.05 ? done / el : 0.0;
                 const double eta = tps > 0.0 && tot > done ? (tot - done) / tps : 0.0;
+                if (pm == 1) o.set("phase", JV::str("remote_prefill"));
+                else if (pm == 2) o.set("phase", JV::str("remote_prefill_tail"));
+                o.set("prefill_delegated", JV::boolean(pm != 0));
                 o.set("prompt_tokens", JV::num(p.prompt_tokens.load(std::memory_order_relaxed)));
                 o.set("cached_tokens", JV::num(p.cached_tokens.load(std::memory_order_relaxed)));
                 o.set("prefill_done", JV::num(done));
@@ -2383,6 +2552,24 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning-budget") svc->reasoning_budget = std::atoi(next().c_str());
         else if (a == "--frequency-penalty") svc->defaults.frequency = std::atof(next().c_str());
         else if (a == "--no-spec") spec = false;
+        else if (a == "--prefill-worker") {
+            const std::string ep = next();
+            if (!kv15::parse_host_port(ep, svc->remote_prefill.cfg.host, svc->remote_prefill.cfg.port)) {
+                std::fprintf(stderr, "bad --prefill-worker %s (expected HOST:PORT)\n", ep.c_str()); return 2;
+            }
+        }
+        else if (a == "--prefill-min-tokens") svc->remote_prefill.cfg.min_tokens = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--prefill-min-delta")  svc->remote_prefill.cfg.min_delta  = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--prefill-tail")       svc->remote_prefill.cfg.tail_tokens = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--prefill-cooldown-s") svc->remote_prefill.cfg.cooldown_s = std::max(0.0, std::atof(next().c_str()));
+        else if (a == "--prefill-no-crc")     svc->remote_prefill.cfg.enable_crc = false;
+        else if (a == "--prefill-dtype") {
+            const std::string dt = next();
+            if (dt == "fp16") svc->remote_prefill.cfg.preferred_dtype = kv15::DTYPE_FP16;
+            else if (dt == "bf16") svc->remote_prefill.cfg.preferred_dtype = kv15::DTYPE_BF16;
+            else if (dt == "q8" || dt == "gl_q8") svc->remote_prefill.cfg.preferred_dtype = kv15::DTYPE_GL_Q8_PLANAR;
+            else { std::fprintf(stderr, "bad --prefill-dtype %s (expected fp16|bf16|q8)\n", dt.c_str()); return 2; }
+        }
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     const bool is_strata = pack.size() > 7 && pack.compare(pack.size() - 7, 7, ".strata") == 0;
@@ -2395,6 +2582,7 @@ int main(int argc, char** argv) {
                              "                   [--name NAME] [--temp T] [--top-p P] [--top-k K] [--min-p P]\n"
                              "                   [--presence-penalty X] [--frequency-penalty X] [--reasoning-budget N] [--no-loop-guard]\n"
                              "                   [--no-spec]\n"
+                             "                   [--prefill-worker HOST:PORT [--prefill-min-tokens N] [--prefill-min-delta N] [--prefill-tail N] [--prefill-dtype fp16|bf16|q8] [--prefill-cooldown-s SEC] [--prefill-no-crc]]\n"
                              "                   [--steer EDIT.safetensors [--steer-scale S]]   (Qwen4: per-request \"steer\")\n");
         return 2;
     }
@@ -2494,6 +2682,23 @@ int main(int argc, char** argv) {
         // always loses; probe at nd=7 so the policy measures true block-draft acceptance.
         svc->dpol[0].draft_cost = svc->dpol[1].draft_cost = 0.45;
         svc->dpol[0].probe_nd   = svc->dpol[1].probe_nd   = 7;
+    }
+    if (svc->remote_prefill.cfg.enabled()) {
+        if (!svc->engp->can_ingest_global_kv()) {
+            std::fprintf(stderr, "[duet-server] warning: --prefill-worker ignored (model does not support KV15 global KV ingest)\n");
+            svc->remote_prefill.cfg.host.clear();
+            svc->remote_prefill.cfg.port = 0;
+        } else {
+            std::string fperr;
+            svc->remote_prefill.model_fingerprint = kv15::compute_model_fingerprint(pack, &fperr);
+            const char* dts = svc->remote_prefill.cfg.preferred_dtype == kv15::DTYPE_GL_Q8_PLANAR ? "gl_q8" :
+                              (svc->remote_prefill.cfg.preferred_dtype == kv15::DTYPE_BF16 ? "bf16" : "fp16");
+            std::fprintf(stderr, "[duet-server] remote prefill: %s (min_tokens=%d, min_delta=%d, tail=%d, dtype=%s, cooldown=%.0fs, crc=%s, fp=0x%016llx)\n",
+                         svc->remote_prefill.cfg.endpoint().c_str(), svc->remote_prefill.cfg.min_tokens,
+                         svc->remote_prefill.cfg.min_delta, svc->remote_prefill.cfg.tail_tokens, dts,
+                         svc->remote_prefill.cfg.cooldown_s, svc->remote_prefill.cfg.enable_crc ? "on" : "off",
+                         (unsigned long long) svc->remote_prefill.model_fingerprint);
+        }
     }
     g_svc = svc;
     // warm up (graph capture, first-launch costs)
