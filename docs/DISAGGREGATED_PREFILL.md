@@ -30,11 +30,11 @@ To keep **both idle VRAM (`0 MiB`) and idle RAM (`~0 MiB`)** free on the desktop
   * Hold **2 layers (`~520 MiB`)** in a pinned host staging buffer and **2 layers (`~520 MiB`)** in VRAM: while the 3070 Ti computes all `P = N - 2048` prompt tokens through layer `l` (in `M = 2048` micro-batches), an async I/O thread reads layer `l + 1` (`272 MB`) from disk directly into the alternate pinned buffer and DMAs it to VRAM.
   * Keep the hidden-state buffer `[P, 6656]` FP16 in transient host RAM (`13.3 KB/tok`: `~400 MiB` @ 32k, `~800 MiB` @ 64k, `~1.3 GiB` @ 100k), freed immediately after `DRAIN_DONE`. Total active host RAM: **`~1–2 GiB`** (and **`~0 MiB` when idle**).
   * **Why depth-first is critical for SATA SSD:** It reads the `14.15 GB` weights from disk **only ONCE per prompt**, whereas token-chunked execution would re-read `14.15 GB` for every `2048`-token chunk (`28 s` per 2k tokens = `72 t/s`, 5× slower than P100!).
-* **Disk-read overlap math (SATA III SSD `~500 MB/s` vs NVMe `~3.5 GB/s` vs RAM):**
-  * **SATA III SSD (`~500 MB/s` sequential):** `272 MB / 500 MB/s =` **`0.544 s/layer`** (`28.3 s` total for all 52 layers).
+* **Disk-read overlap math (NVMe SSD `~3.5 GB/s` target; PCIe 4.0 NVMe `~5–7 GB/s`):**
+  * **NVMe SSD (`~3.5 GB/s` sequential):** `272 MB / 3,500 MB/s =` **`0.078 s/layer`** (`4.0 s` total for all 52 layers; `~2.8 s` on PCIe 4.0 NVMe at `5 GB/s`).
   * **3070 Ti compute per layer (`1,000 t/s` across 52 layers):** `P / 52,000` seconds/layer.
-  * Because disk read overlaps GPU compute: $T_{\text{layer}} = \max(0.544\text{ s},\; P / 52{,}000)$.
-  * **Result:** Once **`P ≥ ~28,300` tokens (`N ≥ ~30k`)**, **SATA SSD streaming is 100% hidden behind GPU compute (`0%` performance penalty vs RAM!)**. Below `~30k`, prefill hits the `28.3 s` SATA read floor (shifting the practical cold cutover from `4k` up to **`~16k` tokens**; on an NVMe SSD at `3.5 GB/s`, the read floor is only `~4.0 s`, so cutover stays at **`~6k` tokens**).
+  * Because disk read overlaps GPU compute: $T_{\text{layer}} = \max(0.078\text{ s},\; P / 52{,}000)$.
+  * **Result:** Once **`P ≥ ~4,050` tokens (`N ≥ ~6,100`)**, **cold NVMe SSD streaming is 100% hidden behind 3070 Ti compute (`0%` performance penalty vs keeping the 14 GB model in RAM!)**. *(On a slower SATA III SSD at `500 MB/s`, the read floor is `28.3 s` / `0.544 s/layer`, hidden only for `N ≥ ~30k`.)*
 
 ### RTX 3070 Ti VRAM Footprint (Only `~1.5–1.9 GiB` Active, `0 MiB` Idle)
 
@@ -98,28 +98,23 @@ Assuming `~1,000 t/s` on unlocked 3070 Ti vs `~330 t/s` on 2× P100:
 
 ### Cold Prefill (`cached = 0`)
 
-| Prompt Length (`N`) | Local 2× P100 | 3070 Ti (RAM) + `2k` P100 Tail | 3070 Ti (Cold SATA SSD `500 MB/s`, `0` idle RAM) + `2k` Tail | Speedup (SATA SSD) |
+| Prompt Length (`N`) | Local 2× P100 | 3070 Ti (Cold NVMe `3.5 GB/s`, `0` idle RAM) + `2k` P100 Tail | 3070 Ti Full *(v2)* | Speedup (`v1` NVMe) |
 | --- | --- | --- | --- | --- |
-| **4k** | `12.4 s` | `~8.7 s` | `~35 s` *(28.3 s SATA floor + 6.1 s)* | `0.35×` *(keep local!)* |
-| **8k** | `25 s` | `~12.7 s` | `~35 s` *(SATA-bound)* | `0.71×` *(keep local!)* |
-| **12k** | `37 s` | `~16.6 s` | `~35 s` *(break-even)* | `1.06×` |
-| **16k** | `52 s` | `~21 s` | **`~35 s`** | **1.5×** |
-| **32k** | `104 s` | `~37 s` | **`~37 s`** *(compute hides SATA 100%!)* | **2.8×** |
-| **64k** | `3.6 min` (`215 s`) | `1.2 min` (`71 s`) | **`1.2 min` (`71 s`)** *(0% SSD penalty!)* | **3.0×** |
-| **128k** | `7.7 min` (`460 s`) | `2.4 min` (`142 s`) | **`2.4 min` (`142 s`)** *(0% SSD penalty!)* | **3.2×** |
+| **4k** | `12.4 s` | `~10.6 s` *(4.0 s NVMe floor + 6.1 s tail)* | `~6.0 s` | `1.2×` *(marginal)* |
+| **6k** | `18.5 s` | **`~10.6 s`** *(compute hides NVMe 100%!)* | `~6.0 s` | **1.7×** |
+| **8k** | `25 s` | **`~12.7 s`** *(0% NVMe penalty)* | `~9.5 s` | **2.0×** |
+| **16k** | `52 s` | **`~21 s`** *(0% NVMe penalty)* | `~18 s` | **2.5×** |
+| **32k** | `104 s` | **`~37 s`** *(0% NVMe penalty)* | `~33 s` | **2.8×** |
+| **64k** | `3.6 min` (`215 s`) | **`1.2 min` (`71 s`)** *(0% NVMe penalty)* | `1.1 min` (`66 s`) | **3.0×** |
+| **128k** | `7.7 min` (`460 s`) | **`2.4 min` (`142 s`)** *(0% NVMe penalty)* | `2.3 min` (`137 s`) | **3.2×** |
 
-* **Practical cold cutover (v1 `2k`-tail):**
-  * **Cold SATA SSD (`500 MB/s`, zero persistent RAM):** **`N ≥ 16,384` tokens** (`1.5×` at 16k, `2.8×` at 32k, `3.0×+` at 64k+; below `12k` P100 is faster).
-  * **NVMe SSD (`~3.5 GB/s`, zero persistent RAM):** **`N ≥ 6,144` tokens** (`4.0 s` read floor; hidden completely by `N ≥ ~6k`).
-  * **RAM-cached weights:** **`N ≥ 4,096` tokens** (mathematical break-even `~3,000` on PCIe 4.0).
+* **Practical cold cutover (v1 `2k`-tail, zero-RAM NVMe target):** **`N ≥ 6,144` tokens** (`~1.7×` at 6k, `2.0×` at 8k, `2.5×` at 16k, `3.0×+` at 64k+; can lower to `4,096` on PCIe 4.0 NVMe `≥ 5 GB/s`).
 
 ### Partially Cached Prompt (`C` tokens cached on P100, `Δ = N - C` new tokens)
 Because the 3070 Ti starts cold from token `0` (no copy of P100's 100 GiB SSD prefix cache), offload to 3070 Ti **only** when cold remote prefill beats incremental local P100 prefill:
 
-$$\frac{\Delta}{330} > 6.8 + \max\!\left(T_{\text{disk\_pass}},\; \frac{N - 2048}{1000}\right)$$
-where $T_{\text{disk\_pass}} \approx 28.3\text{ s}$ for cold SATA SSD (`500 MB/s`), `~4.0 s` for NVMe (`3.5 GB/s`), or `~0.7 s` if RAM-cached:
-* **With cold SATA SSD:** Offload only when **`Δ ≥ 12,000`** (and `Δ > 0.33 * N + 1,600` for `N ≥ 30k`).
-* **With RAM-cached / NVMe:** Offload when **`Δ > 0.33 * N + 1,600`** and `Δ ≥ 4,096` (RAM) / `6,144` (NVMe).
+$$\frac{\Delta}{330} > 6.8 + \max\!\left(4.0,\; \frac{N - 2048}{1000}\right)$$
+* **Default NVMe routing rule:** Offload when **`Δ ≥ 4,096`** and **`Δ > 0.33 * N + 1,600`** (and `N ≥ 6,144`).
 * **High cache hit (`> 60%` cached):** Always keep local on P100 (normal multi-turn chat).
 * **Vision turns (`<|patch|>` tokens present):** Keep local on P100 in v1 (avoids transferring `mmproj` or `[n_patches, 6656]` embeddings).
 * **Fast fail-open fallback on the Decode side (`duet-server`):**
