@@ -275,7 +275,59 @@ void run_mock_worker(int lfd, MockMode mode, uint64_t worker_fp, std::atomic<uin
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Optional live worker integration mode using the real decode-side RemotePrefillClient!
+    if (argc >= 3 && std::string(argv[1]) == "--connect") {
+        std::string host; int port = 0;
+        if (!kv15::parse_host_port(argv[2], host, port)) {
+            std::fprintf(stderr, "invalid HOST:PORT: %s\n", argv[2]);
+            return 2;
+        }
+        RemotePrefillClient cli;
+        cli.cfg.host = host;
+        cli.cfg.port = port;
+        cli.cfg.preferred_dtype = kv15::DTYPE_FP16;
+        cli.cfg.staging_credits = 64ULL << 20;
+        int total_tokens = 6144;
+        int expect_abort = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--tokens" && i + 1 < argc) total_tokens = std::atoi(argv[++i]);
+            else if (a == "--dtype" && i + 1 < argc) {
+                std::string d = argv[++i];
+                cli.cfg.preferred_dtype = (d == "q8" || d == "4") ? kv15::DTYPE_GL_Q8_PLANAR : kv15::DTYPE_FP16;
+            } else if (a == "--model" && i + 1 < argc) {
+                std::string ferr;
+                cli.model_fingerprint = kv15::compute_model_fingerprint(argv[++i], &ferr);
+                assert(cli.model_fingerprint != 0);
+            } else if (a == "--credits-mb" && i + 1 < argc) {
+                cli.cfg.staging_credits = static_cast<uint64_t>(std::stoull(argv[++i])) << 20;
+            } else if (a == "--expect-abort" && i + 1 < argc) {
+                expect_abort = std::atoi(argv[++i]);
+            }
+        }
+        std::vector<int32_t> prompt(total_tokens);
+        for (int i = 0; i < total_tokens; ++i) prompt[i] = 100 + (i * 37) % 10000;
+        MockGlEngine eng;
+        auto r = cli.run(eng, prompt, [](int, int, int, uint64_t) {}, []() { return 0; });
+        if (expect_abort > 0) {
+            std::printf("[LIVE] abort_reason=%u (%s) fallback=%d ms=%.3f reason='%s'\n",
+                        r.abort_reason, kv15::abort_reason_str(r.abort_reason), (int)r.fallback, r.ms, r.reason.c_str());
+            assert(!r.ok && r.fallback && !r.gpu_dirty);
+            assert(r.abort_reason == static_cast<uint16_t>(expect_abort));
+            assert(r.ms < 10.0);
+            std::printf("[PASS] LIVE expected ABORT(%d=%s) in %.3f ms < 10 ms!\n",
+                        expect_abort, kv15::abort_reason_str((uint16_t)expect_abort), r.ms);
+            return 0;
+        }
+        std::printf("[LIVE] ok=%d prefill=%d slices=%d layers=%d rx=%.2f MiB time=%.2f s (%.1f t/s) reason='%s'\n",
+                    (int)r.ok, r.prefill_tokens, r.slices_rx, r.layers_done,
+                    r.bytes_rx / 1048576.0, r.ms / 1e3, r.prefill_tokens / (r.ms / 1e3), r.reason.c_str());
+        assert(r.ok && !r.fallback && r.layers_done == 13);
+        std::printf("[PASS] LIVE RemotePrefillClient <-> gl-prefill-worker end-to-end verified!\n");
+        return 0;
+    }
+
     // 1. CRC32C known test vector ("123456789" -> 0xE3069283)
     const char* tv = "123456789";
     const uint32_t c = kv15::crc32c_update(0, tv, 9);

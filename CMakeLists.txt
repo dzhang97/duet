@@ -2,10 +2,15 @@ cmake_minimum_required(VERSION 3.24)
 project(duet LANGUAGES C CXX CUDA)
 
 # duet: a bespoke inference engine for 2x Tesla P100 (sm_60), tensor-parallel across both cards.
+option(DUET_WORKER_ONLY "Build only RTX 3070 Ti (sm_86) disaggregated prefill worker and KV15 tests" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_ARCHITECTURES 60)
+if(DUET_WORKER_ONLY)
+  set(CMAKE_CUDA_ARCHITECTURES 86)
+else()
+  set(CMAKE_CUDA_ARCHITECTURES 60)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -14,7 +19,23 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --expt-relaxed-constexpr -Xp
 set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
+# Standalone RTX 3070 Ti (sm_86) disaggregated prefill worker
+add_executable(gl-prefill-worker src/gl_prefill_worker.cu src/gguf.cpp)
+target_include_directories(gl-prefill-worker PRIVATE src)
+target_link_libraries(gl-prefill-worker PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(gl-prefill-worker PROPERTIES
+  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+  CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
+  CUDA_ARCHITECTURES 86
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+set_source_files_properties(src/gl_prefill_worker.cu PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gl_worker_kernels.cuh;${CMAKE_CURRENT_SOURCE_DIR}/src/kv15_codec.h;${CMAKE_CURRENT_SOURCE_DIR}/src/gguf.h"
+)
+
+if(NOT DUET_WORKER_ONLY)
 add_library(duet_core STATIC
   src/pack.cpp
   src/tokenizer.cpp
@@ -81,7 +102,9 @@ target_link_libraries(vision_test PRIVATE duet_core)
 
 add_executable(chat_test tools/chat_test.cpp)
 target_link_libraries(chat_test PRIVATE duet_core)
+endif()
 
 add_executable(kv15_test tools/kv15_test.cpp)
 target_link_libraries(kv15_test PRIVATE Threads::Threads)
 target_include_directories(kv15_test PRIVATE src)
+target_compile_options(kv15_test PRIVATE -fno-devirtualize-speculatively)
