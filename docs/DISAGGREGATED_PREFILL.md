@@ -34,6 +34,33 @@ To hit `~1,000–1,200 t/s` on 8 GB VRAM, the 3070 Ti worker **must stream layer
 * **Token-chunked execution (fallback for `N > 200k` or lower host RAM):**
   * Process `M = 2048–4096` tokens through all 52 layers per chunk. Compute (`~2.0–4.0 s/chunk`) still completely hides PCIe 4.0 weight streaming (`0.7 s/chunk`) while keeping activation memory tiny (`~27–54 MB`).
 
+### RTX 3070 Ti VRAM Footprint (Only `~1.5–1.9 GiB` Active, `0 MiB` Idle)
+
+Because only **2 layers of weights** (`~260 MiB/layer` in `NVFP4`: `483.9M params × 4.5 bpw`) and **1 layer of KV** are resident at a time — while `token_embd` (`1.34 GiB`) stays in host RAM (CPU gather of `[M, 6656]` takes ~1 ms) and `lm_head` is never loaded in v1 — total VRAM usage on the 8 GB 3070 Ti is very small:
+
+| Component (`M = 2048`, Depth-First) | VRAM Usage | Notes |
+| --- | --- | --- |
+| CUDA context + cuBLAS handle & workspace | `~350 MiB` | Released when idle (`0 MiB` idle) |
+| 2× `NVFP4` layers (active + async prefetch) | `~520 MiB` | `2 × 260 MiB` (`483.9M params/layer`) |
+| FP16 dequant weight scratch (cuBLAS path) | `~255–510 MiB` | `1–2 × (19968 × 6656 × 2 B)`; `~0 MiB` with fused dequant GEMM |
+| `M = 2048` activations & FFN scratch | `~300 MiB` | `resid`, `norm_x`, `Q/K/V/gate`, `ffn_gate/up` (`+300 MiB` at `M = 4096`) |
+| 1 active layer KV buffer | `~4–256 MiB` | `4.2 MiB` for SWA layer; `100 MiB` @ 100k / `256 MiB` @ 256k for Global layer |
+| **Total Active Prefill Footprint** | **`~1.5–1.9 GiB`** | **`~1.3–1.6 GiB`** with fused NVFP4→FP16 GEMM |
+
+---
+
+### Desktop / Gaming Coexistence & Admission Control
+
+Since the RTX 3070 Ti lives in an interactive desktop PC that is also used for gaming:
+1. **Zero-VRAM idle policy:** The worker keeps the GGUF memory-mapped in host RAM (page-cache friendly) and **holds `0 MiB` of GPU VRAM while idle** (destroying its CUDA allocations / primary context after a short idle grace period, e.g. `15–30 s`), so games always have all 8 GB available.
+2. **Pre-admission VRAM & gaming guard (runs before any GPU allocation on `PREFILL_REQ`):**
+   * Query NVML (`nvmlDeviceGetMemoryInfo`, without even creating a CUDA context if currently idle!).
+   * Reject immediately (`< 10 ms`) with `ABORT` (`reason = 7: VRAM_INSUFFICIENT`) unless:
+     $$\text{free\_vram} \ge \text{required\_vram}(M, N) + \text{safety\_margin}$$
+     (default threshold: **`≥ 2.5 GiB` free** for `M = 2048` up to `128k` ctx, **`≥ 3.0 GiB` free** for `> 128k` ctx; configurable via `--min-free-mb`).
+   * **Yield to active games (`--yield-to-graphics`, on by default):** Also check `nvmlDeviceGetGraphicsRunningProcesses` (or non-desktop graphics PIDs / GPU utilization > `30%`). Even if a lighter game uses only 3 GB VRAM (`5 GB` free), the worker rejects with `ABORT` (`reason = 8: WORKER_BUSY_GAMING`) so background LLM prefills never cause frame-time spikes or stutters during gaming.
+3. **Mid-prefill OOM safety:** If any CUDA allocation fails mid-job (e.g., a game launches right after admission), immediately release all GPU allocations and emit `ABORT` (`reason = 7: VRAM_INSUFFICIENT`).
+
 ### Network Bandwidth Check (1 Gbps Ethernet Is Plenty)
 Muse Glimmer 1.5's 3:1 SWA/Global architecture (only **13 global layers**, **2 KV heads**, **`head_dim = 128`**) makes wire KV tiny:
 * **13 Global layers in `FP16` (`dtype = 0`):** `13 × 2 (K,V) × 2 heads × 128 × 2 B =` **`13,312 B/tok`** → **`~8,600 t/s`** over 1 Gbps (`~115 MB/s` usable TCP).
@@ -88,7 +115,12 @@ $$\frac{\Delta}{330} > 6.8 + \frac{N - 2048}{1000} \quad\Longleftrightarrow\quad
 * **High cache hit (`> 60%` cached):** Keep local on P100 (normal multi-turn chat).
 * **Cold / low cache hit (`< 60%` cached and `Δ ≥ 4,096`):** Offload `[0, N - 2048)` to 3070 Ti, finish `[N - 2048, N)` on P100.
 * **Vision turns (`<|patch|>` tokens present):** Keep local on P100 in v1 (avoids transferring `mmproj` or `[n_patches, 6656]` embeddings).
-* **Graceful fallback:** If the 3070 Ti worker is offline, busy, aborts, or times out on `SESSION_INIT`, `duet-server` immediately falls back to local 2× P100 prefill with zero request failure.
+* **Fast fail-open fallback on the Decode side (`duet-server`):**
+  * **TCP connect timeout:** **`200 ms`** (if the desktop is asleep, powered off, or the worker daemon isn't running, P100 starts local prefill in `≤ 0.2 s`).
+  * **`SESSION_INIT` admission timeout:** **`500 ms`** (worker responds with `SESSION_INIT` or `ABORT` in `< 10 ms` via NVML without blocking on CUDA init).
+  * **Mid-stream stall watchdog:** **`5 s`** (if no `KV_SLICE` / `LAYER_DONE` / `PING` arrives, abort remote session and switch to local P100 prefill).
+  * **Cooldown backoff:** After a connect failure, `VRAM_INSUFFICIENT`, or `WORKER_BUSY_GAMING` rejection, skip remote prefill attempts for **`30 s`** (avoiding repeated probe latency on consecutive turns while the user is gaming), then re-probe cleanly on the next qualifying prompt.
+  * **Clean state recovery:** On *any* rejection, disconnect, CRC mismatch, or mid-stream `ABORT`, `duet-server` discards any partially ingested slices, resets the KV position to the local cached prefix `C`, and completes the prefill seamlessly on the 2× P100s with zero client-visible error.
 
 ---
 
@@ -212,7 +244,7 @@ Offset  Size  Type      Field           Notes
    * `credit_delta` = staging bytes freed after H2D copy completes (returning credit to the worker's window).
 
 5. **`ABORT` (`0x06`, Either):**
-   * `flags` reason codes: `1 = CLIENT_DISCONNECTED`, `2 = MODEL_MISMATCH`, `3 = CRC_ERROR`, `4 = WORKER_OOM_OR_ERROR`, `5 = TIMEOUT`, `6 = SHUTTING_DOWN`.
+   * `flags` reason codes: `1 = CLIENT_DISCONNECTED`, `2 = MODEL_MISMATCH`, `3 = CRC_ERROR`, `4 = WORKER_OOM_OR_ERROR`, `5 = TIMEOUT`, `6 = SHUTTING_DOWN`, `7 = VRAM_INSUFFICIENT`, `8 = WORKER_BUSY_GAMING`.
 
 ### Pipelining, Flow Control & Socket Hygiene
 * **Windowed send:** Prefill tracks `inflight_bytes`. Before sending a `KV_SLICE` of `payload_len` bytes, it requires `inflight_bytes + payload_len <= peer_credits`. Recommended Decode staging ring: **`64 MiB` pinned host memory** (`32 MiB` per GPU — tiny on 16 GB host RAM, enough to keep a 1 Gbps link 100% saturated even during brief P100 stalls).
