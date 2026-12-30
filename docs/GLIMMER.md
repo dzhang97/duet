@@ -101,6 +101,10 @@ Empirical findings from evaluating ideas from `b-line` / `Muse-Glimmer-1.5` Arc 
 
 4. **Zero-reload reasoning effort:** A separate `muse-glimmer-1.5-fast` model entry is unnecessary because `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`) is already a per-request parameter with zero model reload.
 
+## Related Design Docs
+
+* [DISAGGREGATED_PREFILL.md](DISAGGREGATED_PREFILL.md) — Architecture, hardware math, cutover policy, and revised `KV15` wire contract for offloading cold long prefills to a remote RTX 3070 Ti (`sm_86`) worker.
+
 ## Run
 
 Standalone server (`--dflash` is auto-discovered next to the model if omitted):

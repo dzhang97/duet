@@ -1,0 +1,237 @@
+# Disaggregated Prefill for Muse Glimmer 1.5 (RTX 3070 Ti → 2× Tesla P100)
+
+Engineering design and revised binary wire contract (`KV15`) for offloading cold, long-context **Muse Glimmer 1.5 (30B, `NVFP4`)** prefills to a remote **RTX 3070 Ti (8 GB, `sm_86`)** worker while keeping **2× Tesla P100-PCIE-16GB (`sm_60`, 32 GiB HBM2)** dedicated to 1M-context decode, DFlash-2 speculative decoding, and the 100 GiB SSD prefix cache.
+
+---
+
+## 1. Hardware Physics & Performance Expectations
+
+### Why Disaggregated Prefill Fits This Setup
+Decode and prefill are bounded by opposite hardware limits:
+* **2× Tesla P100 (`sm_60`, 2016):** `1,464 GB/s` combined HBM2 bandwidth (competitive with modern GPUs on decode: `47 t/s` plain, `55–83 t/s` DFlash-2, `171 t/s` wide lookup), **no Tensor Cores**, `~34–37 TFLOPS` combined FP16 `HFMA2` peak (`~20 TFLOPS` sustained under 150 W cap → **`315–345 t/s`** prefill at `~58 GFLOPs/tok`).
+* **1× RTX 3070 Ti (`GA104`, `sm_86`, 48 SMs, 192 Tensor Cores, ~1.77 GHz, 8 GB GDDR6X):**
+
+| RTX 3070 Ti Mode (`W4A16`: NVFP4 weights dequantized to FP16 on the fly) | Peak Tensor Compute | Theoretical Ceiling (`58 GFLOPs/tok`) | Realistic Sustained Prefill |
+| --- | --- | --- | --- |
+| Stock GeForce — FP16/BF16 w/ **FP32 accum** *(NVIDIA 1/2-rate limiter)* | `43.5 TFLOPS` | `750 t/s` | `~550–650 t/s` (~1.8× P100) |
+| Stock GeForce — FP16 w/ **FP16 accum** *(requires scaling/periodic FP32 flush)* | `87.0 TFLOPS` | `1,500 t/s` | **`~1,000–1,200 t/s`** (~3× P100) |
+| **Unlocked** (`gpu-unlock` / `nvdriver`) — FP16/BF16 w/ **FP32 accum** *(recommended)* | **`87.0 TFLOPS`** | `1,500 t/s` | **`~1,000–1,200 t/s`** (~3× P100) |
+
+* **Why not faster than `~1,000–1,200 t/s`?**
+  * `174 TFLOPS` on GA104 requires 2:4 structured sparsity (dense Glimmer 1.5 does not have it).
+  * Ampere (`sm_86`) has **no native FP4 or FP8 Tensor Cores** (FP4 TC arrived on Blackwell `sm_120`). `NVFP4` (`E2M1` + per-16-element `UE4M3` micro-scales) cuts VRAM/PCIe weight size ~3.5× (`15.74 GiB` vs `~58 GiB`), but prefill compute runs as **`W4A16`** on the `87 TFLOPS` FP16 Tensor Cores.
+  * Unlocking the consumer FP32-accumulate limiter (`gpu-unlock` / `nvdriver`) restores the full `87 TFLOPS` workstation rate **with exact FP32 accumulation** — avoiding FP16 overflow on Glimmer's `K = 19,968` SwiGLU `ffn_down` projections while preserving exact numerical parity with `duet`.
+
+### 8 GB VRAM Constraint: Layer-Streaming Worker Required
+`Muse-Glimmer-1.5-30B-NVFP4.gguf` is **`15.74 GiB`** (~`303 MB/layer` × 52 layers) — roughly **2× larger than the 3070 Ti's 8 GB VRAM**. Standard partial CPU/GPU offload (e.g. `llama.cpp` putting ~22 layers on GPU + ~30 on CPU) will be **slower** than 2× P100 (`~80–150 t/s`).
+
+To hit `~1,000–1,200 t/s` on 8 GB VRAM, the 3070 Ti worker **must stream layers from host RAM (≥24–32 GB) over PCIe with double-buffered async H2D overlap**:
+* **PCIe streaming floor per `15.74 GiB` pass:** `~0.70 s` on PCIe 4.0 x16 (`~24 GB/s`), `~1.41 s` on PCIe 3.0 x16 (`~12 GB/s`).
+* **Depth-first (layer-by-layer) execution (recommended for `N ≤ ~200k`):**
+  * Hold 2 layers (`~600 MB`) in VRAM (compute layer `l` while prefetching layer `l + 1` on a copy stream).
+  * Keep the hidden-state buffer `[N, 6656]` FP16 in pinned/paged host RAM (`13.3 KB/tok` → `1.33 GB` at `100k` tokens), processing chunks of `M = 2048` tokens through layer `l` before advancing to `l + 1`.
+  * Streams the `15.74 GiB` weights over PCIe **only once for the entire prompt** (`0.7 s` total!), naturally completes each global layer in full and immediately emits its `KV_SLICE` frames + `LAYER_DONE`.
+* **Token-chunked execution (fallback for `N > 200k` or lower host RAM):**
+  * Process `M = 2048–4096` tokens through all 52 layers per chunk. Compute (`~2.0–4.0 s/chunk`) still completely hides PCIe 4.0 weight streaming (`0.7 s/chunk`) while keeping activation memory tiny (`~27–54 MB`).
+
+### Network Bandwidth Check (1 Gbps Ethernet Is Plenty)
+Muse Glimmer 1.5's 3:1 SWA/Global architecture (only **13 global layers**, **2 KV heads**, **`head_dim = 128`**) makes wire KV tiny:
+* **13 Global layers in `FP16` (`dtype = 0`):** `13 × 2 (K,V) × 2 heads × 128 × 2 B =` **`13,312 B/tok`** → **`~8,600 t/s`** over 1 Gbps (`~115 MB/s` usable TCP).
+* **13 Global layers in `GL_Q8_PLANAR` (`dtype = 4`):** `13 × 2 heads × 272 B =` **`7,072 B/tok`** → **`~16,200 t/s`** over 1 Gbps.
+* Even over 1 Gbps Ethernet, pipelined KV egress has **8×–16× bandwidth headroom** over a `1,000 t/s` 3070 Ti worker.
+
+---
+
+## 2. Recommended v1 Split: The `2048`-Token P100 Tail Trick
+
+### Why DFlash-2 & SWA Matter During Prefill
+Muse Glimmer 1.5 has:
+1. **39 target SWA layers** (`window = 2048`, `2` KV heads, FP16 → `81.8 MB` for 2048 tokens) — **cannot be omitted**, or 39/52 layers have zero context on decode token 0.
+2. **5 DFlash-2 speculative drafter SWA layers** (`window = 2048`, `8` KV heads, FP16 → `41.9 MB` for 2048 tokens), conditioned on **5 intermediate target hidden states** (`dflash.target_layers`: `5 × 6656 → fc.weight → 6656`) captured during the target forward pass (which cannot be reconstructed from target KV afterward).
+3. **Final-token logits** (token `N - 1`, `202,048` vocab or `6656`-dim final hidden state) needed to sample the first output token.
+
+### How the `2048`-Token P100 Tail Eliminates All Three From the Wire
+Because **all 39 target SWA layers and all 5 DFlash-2 layers have a strict `2048`-token sliding window** (zero global layers):
+1. **RTX 3070 Ti prefills `prompt[0 .. N - 2048)`** and streams **only the 13 global layers' KV** over TCP.
+2. **2× Tesla P100s prefill the final `2048` tokens `prompt[N - 2048 .. N)` locally** (`~6.1 s`, one single prefill chunk), attending over the ingested `[0, N - 2048)` global KV.
+
+This single split means:
+* **Zero SWA layers transferred** (`81.8 MB` saved; P100 populates all 39 SWA rings natively).
+* **Zero DFlash-2 weights or taps on the 3070 Ti** (`41.9 MB` saved; P100 runs `df_inject` natively on the trailing 2048 tokens).
+* **Zero `lm_head` / final-hidden transfer** (P100 produces exact token `N - 1` logits locally).
+* The wire protocol stays **global-layers-only** for v1 (optional v2 flags below allow full-remote `N` transfer later to save ~4.5 s on `2k–16k` prompts).
+
+---
+
+## 3. Cutover & Routing Policy (When to Offload vs Run Locally)
+
+Assuming `~1,000 t/s` on unlocked 3070 Ti vs `~330 t/s` on 2× P100:
+
+### Cold Prefill (`cached = 0`)
+
+| Prompt Length (`N`) | Local 2× P100 | 3070 Ti + P100 `2k` Tail *(v1)* | 3070 Ti Full *(v2)* | Speedup (`v1`) |
+| --- | --- | --- | --- | --- |
+| **2k** | `6.1 s` | *(stays local)* | `~3.5 s` | 1.0× |
+| **4k** | `12.4 s` | **`~8.7 s`** (`2.1 s` + `0.5 s` + `6.1 s`) | `~5.5 s` | **1.4×** |
+| **8k** | `25 s` | **`~12.7 s`** | `~9.5 s` | **2.0×** |
+| **16k** | `52 s` | **`~21 s`** | `~18 s` | **2.5×** |
+| **64k** | `3.6 min` (`215 s`) | **`1.2 min`** (`71 s`) | `1.1 min` (`66 s`) | **3.0×** |
+| **128k** | `7.7 min` (`460 s`) | **`2.4 min`** (`142 s`) | `2.3 min` (`137 s`) | **3.2×** |
+
+* **v1 practical cold cutover:** **`N ≥ 4,096` tokens** (mathematical break-even `~3,000` on PCIe 4.0, `~3,500` on PCIe 3.0; raise to `N ≥ 6,000–8,000` if 3070 Ti is running locked FP32-accum at `~600 t/s`).
+
+### Partially Cached Prompt (`C` tokens cached on P100, `Δ = N - C` new tokens)
+Because the 3070 Ti starts cold from token `0` (no copy of P100's 100 GiB SSD prefix cache), offload to 3070 Ti **only** when cold remote prefill beats incremental local P100 prefill:
+
+$$\frac{\Delta}{330} > 6.8 + \frac{N - 2048}{1000} \quad\Longleftrightarrow\quad \Delta > 0.33\,N + 1{,}600$$
+
+* **High cache hit (`> 60%` cached):** Keep local on P100 (normal multi-turn chat).
+* **Cold / low cache hit (`< 60%` cached and `Δ ≥ 4,096`):** Offload `[0, N - 2048)` to 3070 Ti, finish `[N - 2048, N)` on P100.
+* **Vision turns (`<|patch|>` tokens present):** Keep local on P100 in v1 (avoids transferring `mmproj` or `[n_patches, 6656]` embeddings).
+* **Graceful fallback:** If the 3070 Ti worker is offline, busy, aborts, or times out on `SESSION_INIT`, `duet-server` immediately falls back to local 2× P100 prefill with zero request failure.
+
+---
+
+## 4. Exact Model & KV Parity Specification (3070 Ti Worker Must Match `duet`)
+
+Both nodes **must load the exact same `Muse-Glimmer-1.5-30B-NVFP4.gguf`** weights (mixing `Q4_K_M` with `NVFP4` shifts KV distributions and degrades both KLD and DFlash-2 acceptance).
+
+Key architectural details from [gl_engine.cu](../src/gl_engine.cu) and [gl_kernels.cuh](../src/gl_kernels.cuh) that the 3070 Ti worker must replicate identically:
+* **Dimensions:** `n_layer = 52`, `D = 6656`, `F = 19968`, `nqh = 32`, `nkv = 2`, `hd = 128`, `vocab = 202048`.
+* **Layer pattern (`is_swa`):** 39 SWA layers interleaved 3:1 with 13 Global NoPE layers:
+  * Global layers (`is_swa == 0`): **`l ∈ {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51}`**
+  * `global_layer_mask` (`uint64_t`): **`0x0008888888888888ULL`** (bits `3, 7, ..., 51` set; always cross-check against `muse-glimmer.attention.sliding_window_pattern` from GGUF metadata).
+* **Norms & activations:**
+  * Embedding RMSNorm (`embd_norm`) with `eps = 1e-5` (`muse-glimmer.attention.layer_norm_rms_epsilon`).
+  * Pre-norm (`attn_norm`, `ffn_norm`, `eps = 1e-5`) + **post-norm** (`attn_post_norm`, `ffn_post_norm`, `post_norm_eps = 1e-8`).
+  * **QK-norm (`q_norm`, `k_norm`, `eps = 1e-5`):** **Global K stored in KV is *post-`k_norm`*** (and **NoPE** — no RoPE on global layers!).
+  * **SWA layers (`window = 2048`):** Apply `q_norm` / `k_norm` (`eps = 1e-5`), then **NORM (interleaved pairs `2i, 2i+1`) RoPE** with `rope_base = 500000.0` (`muse-glimmer.rope.freq_base`).
+  * **Attention output gate:** `O = (attn_out * sigmoid(gate)) @ W_o`.
+  * **FFN:** SwiGLU (`SiLU(gate) * up @ W_down`).
+* **P100 Tensor-Parallel Head Split:**
+  * **KV Head `0`** lives on **P100 GPU 0** (`g[0].glob_kq/ks/vq/vs`).
+  * **KV Head `1`** lives on **P100 GPU 1** (`g[1].glob_kq/ks/vq/vs`).
+* **Exact `duet` Global KV Quantization (`GL_Q8_PLANAR`, per 32-dim group, `4` groups per `hd = 128`):**
+  ```cpp
+  // For each token pos, head h in {0, 1}, group g in {0..3} (dims 32*g .. 32*g+31):
+  float amax = max_{i in group} fabsf(val[i]);
+  float sc   = amax > 0.f ? amax / 127.f : 0.f;
+  float isc  = sc > 0.f ? 1.f / sc : 0.f;
+  int8_t q[i] = clamp(lrintf(val[i] * isc), -127, 127);
+  __half scale[g] = __float2half_rn(sc);
+  // Per-token, per-head, per-layer bytes = 128 (K_q) + 8 (K_s) + 128 (V_q) + 8 (V_s) = 272 bytes.
+  ```
+
+---
+
+## 5. KV Wire Contract (`KV15` v1 — Revised for `duet`)
+
+Minimal binary framing protocol over a persistent TCP connection between the **Decode/Router node (2× P100, `duet-server`)** and the **Prefill worker (RTX 3070 Ti)**.
+
+### Design Goals
+* **Pipelined egress:** Emit each completed global-layer KV slice immediately without waiting for full prompt completion.
+* **Zero-copy-friendly headers:** Fixed **48-byte** little-endian header (`<`), 8-byte aligned, followed immediately by `payload_len` bytes.
+* **Bounded-RAM backpressure:** Explicit `ACK_CREDITS` flow control so the 3070 Ti never overruns the P100 host's 16 GB RAM staging ring; explicit `DRAIN_DONE` barrier before P100 starts its `2048`-token tail prefill and decode.
+
+### Message Types (`msg_type : uint8`)
+
+| Value | Name | Direction | Purpose |
+| :--- | :--- | :--- | :--- |
+| `0x01` | `SESSION_INIT` | Prefill → Decode | Worker accepts job, confirms `model_fingerprint`, topology (`52` layers, `0x0008888888888888`), `prefill_tokens` |
+| `0x02` | `KV_SLICE` | Prefill → Decode | One contiguous KV slice for a single `layer_idx` and `[token_start, token_end)` |
+| `0x03` | `LAYER_DONE` | Prefill → Decode | Marks all slices for `layer_idx` emitted (telemetry / ordering hint; `payload_len = 0`) |
+| `0x04` | `DRAIN_DONE` | Prefill → Decode | Final prefill barrier (`flags \|= 0x04`); `payload_len = 0` in v1 (`2k`-tail mode), or `6656 × FP16` final hidden state in v2 |
+| `0x05` | `ACK_CREDITS` | Decode → Prefill | Flow-control ACK (`seq_no = acked_seq`, `credit_delta = newly freed staging bytes`; `payload_len = 0`) |
+| `0x06` | `ABORT` | Either | Cancel session (`flags` carries reason code; `payload_len = 0` or UTF-8 error message) |
+| `0x07` | `PING` / `PONG` | Either | Keepalive / RTT check (`flags` bit0: `0 = PING`, `1 = PONG`; `payload_len = 0`) |
+| `0x08` | `PREFILL_REQ` | Decode → Prefill | Job trigger carrying `model_fingerprint`, `prefill_tokens` (`N - 2048` in v1), `initial_credits`, and `int32_t token_ids[prefill_tokens]` |
+
+### Wire Frame Header (48 bytes, Little-Endian)
+
+```text
+Offset  Size  Type      Field           Notes
+0       4     uint32    magic           0x4B563135 ("KV15")
+4       1     uint8     version         0x01
+5       1     uint8     msg_type        See table above (0x01..0x08)
+6       2     uint16    flags           bit0: is_global_attn (1=global, 0=SWA)
+                                        bit1: compressed (0=none; reserved)
+                                        bit2: final_slice_in_session (set on DRAIN_DONE)
+                                        bit3: is_dflash (0=target, 1=DFlash-2; v2 only)
+                                        bit4: has_final_hidden (v2 DRAIN_DONE payload)
+8       8     uint64    session_id      Unique prefill job ID (chosen by Decode in PREFILL_REQ)
+16      4     uint32    seq_no          Monotonic per-session frame counter (for ACK_CREDITS: acked_seq)
+20      2     uint16    layer_idx       0..51 for target (0..4 when flags bit3=1)
+22      1     uint8     dtype           0=FP16 (recommended v1), 1=BF16, 4=GL_Q8_PLANAR
+23      1     uint8     kv_layout       0=HEAD_SPLIT_K_THEN_V (GPU0 head0, then GPU1 head1)
+                                        1=TOKEN_MAJOR_K_THEN_V ([T, nkv, hd] K then [T, nkv, hd] V)
+24      4     uint32    token_start     Inclusive start token index in prompt
+28      4     uint32    token_end       Exclusive end token index in prompt
+32      4     uint32    payload_len     Byte length immediately following header
+36      4     uint32    crc32c          Castagnoli CRC32C over header (crc32c=0) + payload, or 0 if disabled
+40      8     uint64    credit_delta    For ACK_CREDITS & PREFILL_REQ: staging bytes granted; else 0
+```
+
+### Fixed Payload Layouts (All 8-Byte Aligned)
+
+1. **`PREFILL_REQ` (`0x08`, Decode → Prefill, `payload_len = 24 + 4 * prefill_tokens`):**
+   ```text
+   Offset  Size  Type       Field
+   0       8     uint64     model_fingerprint  FNV-1a / SHA256-64 of GGUF file size + mtime/header (must match worker)
+   8       4     uint32     total_tokens       Full prompt length N
+   12      4     uint32     prefill_tokens     Tokens worker must prefill (N - 2048 in v1; N in v2)
+   16      4     uint32     preferred_dtype    0=FP16 or 4=GL_Q8_PLANAR
+   20      4     uint32     req_flags          bit0: global_only (1 in v1), bit1: include_dflash (v2)
+   24      4*P   int32[]    token_ids          Exact tokenized prompt[0 .. prefill_tokens)
+   ```
+   *(Header `credit_delta` carries Decode's initial staging ring budget, e.g., `64 MiB`.)*
+
+2. **`SESSION_INIT` (`0x01`, Prefill → Decode, `payload_len = 32` — fixes 18B misalignment):**
+   ```text
+   Offset  Size  Type       Field
+   0       8     uint64     global_layer_mask  0x0008888888888888ULL for Muse Glimmer 1.5
+   8       8     uint64     model_fingerprint  Worker's loaded GGUF fingerprint (Decode aborts on mismatch)
+   16      4     uint32     total_tokens       Echoed full prompt length N
+   20      4     uint32     prefill_tokens     Echoed tokens to be streamed
+   24      4     uint32     max_inflight_bytes Worker's cap (min of worker limit and Decode's initial credit_delta)
+   28      2     uint16     num_layers         52
+   30      2     uint16     swa_window         2048
+   ```
+
+3. **`KV_SLICE` (`0x02`, Prefill → Decode):**
+   Let `T = token_end - token_start` (e.g., `T = 2048` or `4096` tokens per slice).
+   * **Recommended v1: `dtype = 0 (FP16)`, `kv_layout = 0 (HEAD_SPLIT_K_THEN_V)`:**
+     * Layout: `[K_head0 (T × 128 × 2 B)] [V_head0 (T × 128 × 2 B)] [K_head1 (T × 128 × 2 B)] [V_head1 (T × 128 × 2 B)]`
+     * Total bytes: `T × 1024` bytes (`2.0 MiB` per `T = 2048` slice).
+     * **Why `HEAD_SPLIT_K_THEN_V` + `FP16`:** Decode directly DMAs the first half (`head 0`) to P100 GPU 0 and the second half (`head 1`) to P100 GPU 1 in parallel, and runs `gl_engine`'s existing `int8 + half[4]` quantize kernel on-GPU — guaranteeing bit-identical KV quantization with zero host transpose.
+   * **Optional compact mode: `dtype = 4 (GL_Q8_PLANAR)`, `kv_layout = 0`:**
+     * Layout per head `h ∈ {0, 1}`: `[K_q: int8[T × 128]] [K_s: half[T × 4]] [V_q: int8[T × 128]] [V_s: half[T × 4]]` (`T × 272 B/head`, `T × 544 B` total → `1.06 MiB` per `T = 2048` slice).
+     * Allows **zero-kernel direct H2D `cudaMemcpyAsync`** straight into `g[0].glob_kq/ks/vq/vs` and `g[1].glob_kq/ks/vq/vs`!
+
+4. **`ACK_CREDITS` (`0x05`, Decode → Prefill, `payload_len = 0`):**
+   * `seq_no` = last ingested `KV_SLICE` sequence number (or `DRAIN_DONE` seq for the final commit ACK).
+   * `credit_delta` = staging bytes freed after H2D copy completes (returning credit to the worker's window).
+
+5. **`ABORT` (`0x06`, Either):**
+   * `flags` reason codes: `1 = CLIENT_DISCONNECTED`, `2 = MODEL_MISMATCH`, `3 = CRC_ERROR`, `4 = WORKER_OOM_OR_ERROR`, `5 = TIMEOUT`, `6 = SHUTTING_DOWN`.
+
+### Pipelining, Flow Control & Socket Hygiene
+* **Windowed send:** Prefill tracks `inflight_bytes`. Before sending a `KV_SLICE` of `payload_len` bytes, it requires `inflight_bytes + payload_len <= peer_credits`. Recommended Decode staging ring: **`64 MiB` pinned host memory** (`32 MiB` per GPU — tiny on 16 GB host RAM, enough to keep a 1 Gbps link 100% saturated even during brief P100 stalls).
+* **Out-of-order / multi-stream safe:** Decode writes each slice directly to GPU VRAM offsets derived from `(layer_idx, token_start, token_end)`, never relying on arrival order.
+* **Tail drain:** After flushing the last `KV_SLICE` of layer 51, Prefill sends `DRAIN_DONE` (`flags |= 0x04`). Decode synchronizes both P100 ingest streams, replies with final `ACK_CREDITS`, and immediately runs local P100 prefill on `prompt[prefill_tokens .. N)`.
+* **TCP hygiene:** Set `TCP_NODELAY` on the socket, `SO_RCVBUF`/`SO_SNDBUF` ≥ `4 MiB`, `TCP_KEEPALIVE` + `TCP_USER_TIMEOUT = 15s`, and coalesce each 48-byte header + payload with `writev()` to avoid Nagle/fragmentation stalls.
+
+---
+
+## 6. Recommended Implementation Order
+
+1. **Phase 1 — Standalone RTX 3070 Ti Layer-Streaming NVFP4 Prefill Engine (`gl_prefill_worker`):**
+   * Implement double-buffered layer-by-layer NVFP4 → FP16 `W4A16` prefill on `sm_86` (cuBLAS/CUTLASS `FP32`-accum for unlocked GA104, optional `FP16`-accum tile-flush fallback).
+   * **Gate 1 (Accuracy):** Dump global KV for a 2,600-token prompt, load into `gl` on P100, verify **`mean_KLD < 0.001`** vs local P100 prefill (`gl acc`).
+   * **Gate 2 (Speed):** Benchmark 16k and 64k cold prefills on the 3070 Ti and confirm sustained **`≥ 850–1,000 t/s`**.
+2. **Phase 2 — Shared `kv15_codec.h` + Loopback / LAN Replay Harness:**
+   * Header-only C++20 `KV15` encoder/decoder + hardware `CRC32C` (`_mm_crc32_u64`), shared between `duet` and the 3070 Ti worker.
+   * Synthetic Python/C++ replay test exercising `ACK_CREDITS` backpressure, out-of-order `KV_SLICE` ingestion, `ABORT` cleanup, and CRC failure rejection.
+3. **Phase 3 — `duet-server` & `GlEngine` Integration (`--prefill-worker HOST:PORT`):**
+   * Add `GlEngine::ingest_global_kv_slice(layer, pos0, count, head0_ptr, head1_ptr, dtype)` in [gl_engine.cu](../src/gl_engine.cu).
+   * Wire cutover routing (`Δ > 0.33 * N + 1600 && Δ >= 4096 && !has_images`) and graceful local fallback in [server.cpp](../src/server.cpp) `prepare_inner()`, followed by local `2048`-token P100 tail prefill.
+   * Verify end-to-end prompt caching (`rec-N.bin` save/restore), DFlash-2 acceptance parity, and live `duet-daemon` progress reporting (`phase: remote_prefill`).
