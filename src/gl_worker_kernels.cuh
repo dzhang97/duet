@@ -297,6 +297,52 @@ __global__ void __launch_bounds__(256) k_post_resid_update_2tile_f16(
     }
 }
 
+// Vectorized SwiGLU for FP32-accum -> FP16-out stacked [M, 2*F] gate+up GEMM:
+// Each row m holds [g[0..F), u[0..F)] FP16; writes y[m, 0..F) = half(silu(g) * u) using 128-bit uint4 loads/stores!
+__global__ void __launch_bounds__(256) k_silu_mul_interleaved_f16(
+        const __half* __restrict__ gu, __half* __restrict__ y, int M, int F) {
+    if ((F & 7) == 0) {
+        const int F8 = F >> 3;
+        const size_t total8 = static_cast<size_t>(M) * F8;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total8) return;
+        const int m = static_cast<int>(idx / F8);
+        const int c8 = static_cast<int>(idx - static_cast<size_t>(m) * F8);
+        const uint4 g4 = *reinterpret_cast<const uint4*>(gu + (static_cast<size_t>(m) * 2 * F) + c8 * 8);
+        const uint4 u4 = *reinterpret_cast<const uint4*>(gu + (static_cast<size_t>(m) * 2 * F + F) + c8 * 8);
+        const __half2* gh = reinterpret_cast<const __half2*>(&g4);
+        const __half2* uh = reinterpret_cast<const __half2*>(&u4);
+        __half2 out[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 gv = __half22float2(gh[k]);
+            const float2 uv = __half22float2(uh[k]);
+            const float y0 = (gv.x / (1.f + expf(-gv.x))) * uv.x;
+            const float y1 = (gv.y / (1.f + expf(-gv.y))) * uv.y;
+            out[k] = __floats2half2_rn(y0, y1);
+        }
+        *reinterpret_cast<uint4*>(y + static_cast<size_t>(m) * F + c8 * 8) = *reinterpret_cast<const uint4*>(out);
+    } else {
+        const size_t total = static_cast<size_t>(M) * F;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        const int m = static_cast<int>(idx / F);
+        const int c = static_cast<int>(idx - static_cast<size_t>(m) * F);
+        const float gv = __half2float(gu[static_cast<size_t>(m) * 2 * F + c]);
+        const float uv = __half2float(gu[static_cast<size_t>(m) * 2 * F + F + c]);
+        y[idx] = __float2half_rn((gv / (1.f + expf(-gv))) * uv);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_silu_mul_f16_to_f16(
+        const __half* __restrict__ g, const __half* __restrict__ u, __half* __restrict__ y, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float gv = __half2float(g[i]);
+        y[i] = __float2half_rn((gv / (1.f + expf(-gv))) * __half2float(u[i]));
+    }
+}
+
 // Elementwise SwiGLU for FP32 path: out_f16[i] = half(silu(gate_f32[i]) * up_f32[i])
 __global__ void __launch_bounds__(256) k_silu_mul_f32_to_f16(
         const float* __restrict__ g, const float* __restrict__ u, __half* __restrict__ y, size_t n) {

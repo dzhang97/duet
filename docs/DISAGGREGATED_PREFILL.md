@@ -303,53 +303,50 @@ Offset  Size  Type      Field           Notes
   ./build/kv15_test --connect HOST:19000 --model Muse-Glimmer-1.5-30B-NVFP4.gguf --tokens 6144 --dtype fp16 --credits-mb 8
   ```
 
-### Verified Results on Stock RTX 3070 Ti (8 GB, `sm_86`, PCIe 3.0 x16, `1.73 GB/s` Cold `O_DIRECT` NVMe)
+### Verified Results on RTX 3070 Ti (8 GB, `sm_86`, PCIe 3.0 x16, `1.7 GB/s` Cold `O_DIRECT` NVMe)
 * **Hardware Baseline (`--bench-hw`):**
-  * NVMe `O_DIRECT` sequential read: **`1.73 GB/s`** (`~8.2 s` floor for 16 GiB model; 100% hidden behind compute at `≥16k`).
-  * PCIe pinned bandwidth: **`13.05 GB/s` H2D / `13.17 GB/s` D2H**.
-  * cuBLAS FP16 GEMM (`M=2048, K=6656, N=19968`): `CUBLAS_COMPUTE_32F` = **`46.12 TFLOPS`** (stock 1/2-rate limiter), `CUBLAS_COMPUTE_16F` pure = **`80.49 TFLOPS`**, fused `FP16-tiled` (`auto` default on stock GA104) = **`79.3–79.4 TFLOPS`**.
+  * NVMe `O_DIRECT` sequential read: **`1.69–1.73 GB/s`** (`~8.2 s` floor for 16 GiB model; 100% hidden behind compute at `≥16k`).
+  * PCIe pinned bandwidth: **`13.06 GB/s` H2D / `13.18 GB/s` D2H**.
+  * cuBLAS FP16 GEMM (`M=2048, K=6656, N=19968`):
+    * **Stock GA104:** `CUBLAS_COMPUTE_32F` = **`46.12 TFLOPS`** (1/2-rate limiter), `CUBLAS_COMPUTE_16F` pure = **`80.49 TFLOPS`** (`auto` selects fused `fp16-tiled`).
+    * **Unlocked GA104 (`gpu-unlock` `ss0=0x88888888, ss1=0x8`):** `CUBLAS_COMPUTE_32F` = **`87.57 TFLOPS`** (`1.90×`, faster than FP16-accum; `auto` selects pure `fp32` with 3-slot 1× weight dequant and stacked `[W_fg; W_fu]` `N=39936` `CUBLAS_COMPUTE_32F → CUDA_R_16F` + `uint4` SwiGLU).
 * **Numerical Parity (`--parity-test`, `P=2600` past SWA-2048 wrap):**
   * Raw NVFP4 GPU dequant vs CPU FP32 reference: `max_rel_err ≤ 1.15e-7`.
   * `k_fa_sm86_tc` (`cp.async` Tensor Core FA2) vs FP32 reference: `cos = 1.000000`, `rel_L2 = 3.97e-4`.
   * Layer-3 Global K/V (all `[0..2600)` & post-wrap `[2048..2600)`):
-    * `fp32`: `cos = 1.000000`, `rel_L2 = 4.20e-4` (K) / `5.60e-4` (V), `0` NaNs.
-    * `fp16-tiled`: `cos = 0.999997`, `rel_L2 = 2.47e-3` (K) / `3.45e-3` (V), `0` NaNs; 52-layer cross-check at Layer 51 vs `fp32`: `cos = 0.999897`, `0` NaNs.
-* **Cold `O_DIRECT` NVMe Prefill Benchmarks (`--gemm-mode auto` → `fp16-tiled`):**
+    * `fp32` (3-slot stacked FFN): `cos = 1.000000`, `rel_L2 = 4.34e-4` (K) / `5.85e-4` (V), `0` NaNs.
+    * `fp16-tiled` (stock fallback): `cos = 0.999997`, `rel_L2 = 2.47e-3` (K) / `3.45e-3` (V), `0` NaNs; 52-layer cross-check at Layer 51 vs `fp32`: `cos = 0.999897`, `0` NaNs.
+* **Cold `O_DIRECT` NVMe Prefill Benchmarks (`--gemm-mode auto`):**
 
-  | Tokens (`P`) | Wall Time | Sustained `t/s` | `embed` | `io_wait` | Peak VRAM (`< 2.0 GiB`) | Peak RSS | Post-Job RSS |
-  |---:|---:|---:|---:|---:|---:|---:|---:|
-  | **6,144 (`6k`)** | 8.87 s | 692.5 t/s *(NVMe floor)* | 80 ms | 7,369 ms | 1,782 MiB (`1.74 GiB`) | 1,273 MiB | 1,122 MiB |
-  | **16,384 (`16k`)** | 14.94 s | **1,096.5 t/s** | 87 ms | 841 ms | 1,790 MiB (`1.75 GiB`) | 1,457 MiB | 1,122 MiB |
-  | **32,768 (`32k`)** | 30.36 s | **1,079.3 t/s** | 102 ms | 495 ms | 1,806 MiB (`1.76 GiB`) | 1,665 MiB | 1,122 MiB |
-  | **65,536 (`64k`)** | 66.86 s | **980.2 t/s** | 150 ms | 306 ms | 1,838 MiB (`1.79 GiB`) | 2,081 MiB | 1,130 MiB |
-  | **131,072 (`128k`)** | 159.46 s | **822.0 t/s** | 200 ms | 167 ms | 1,902 MiB (`1.86 GiB`) | 2,950 MiB | 1,164 MiB |
+  | Tokens (`P`) | Stock `fp16-tiled` | **Unlocked `fp32` (`cos=1.000000`)** | Unlocked Wall | `embed` | Peak VRAM (`< 2.0 GiB`) | Peak RSS |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | **6,144 (`6k`)** | 692.5 t/s | **682.9 t/s** *(NVMe floor)* | 9.00 s | 74 ms | 1,836 MiB (`1.79 GiB`) | 1,386 MiB |
+  | **16,384 (`16k`)** | 1,096.5 t/s | **1,191.7 t/s** *(+89% vs stock fp32)* | 13.75 s | 86 ms | 1,844 MiB (`1.80 GiB`) | 1,643 MiB |
+  | **32,768 (`32k`)** | 1,079.3 t/s | **1,179.6 t/s** | 27.78 s | 102 ms | 1,860 MiB (`1.82 GiB`) | 1,855 MiB |
+  | **65,536 (`64k`)** | 980.2 t/s | **1,079.6 t/s** | 60.71 s | 128 ms | 1,892 MiB (`1.85 GiB`) | 2,272 MiB |
+  | **131,072 (`128k`)** | 822.0 t/s | **899.8 t/s** | 145.67 s | 174 ms | 1,956 MiB (`1.91 GiB`) | 3,107 MiB |
 
-  * Reference `16k` in `--gemm-mode fp32` (stock 46 TFLOPS): `25.99 s` (`630.4 t/s`), peak VRAM `1,514 MiB`.
-  * Post-idle CUDA release (`cudaDeviceReset()`): **`self_VRAM = 0.0 MiB`**, RSS `~440–479 MiB` (CUDA/cuBLAS shared libs only; zero resident model weights).
+  * Reference `16k` on stock GA104 in `--gemm-mode fp32`: `25.99 s` (`630.4 t/s`), peak VRAM `1,514 MiB`.
+  * Post-idle CUDA release (`cudaDeviceReset()`): **`self_VRAM = 0.0 MiB`**, zero resident model weights.
   * Desktop safety & loopback TCP: `ABORT(7=VRAM_INSUFFICIENT)` in `6.58 ms`, `ABORT(8=WORKER_BUSY_GAMING)` in `0.23 ms` (both checked via NVML before creating any CUDA context), live `RemotePrefillClient` `FP16` (`52.00 MiB`) & `GL_Q8_PLANAR` (`27.62 MiB`) back-to-back verified with `8 MiB` `ACK_CREDITS` window.
 
 ### Further Improvement Opportunities
 
-The current `16k` GEMM-only roofline at `79.4 TFLOPS` is `~10.2 s` (`~1,600 t/s`) vs `14.94 s` (`1,096.5 t/s`) measured, and at `128k` quadratic global attention accounts for `~40 s` (~25% of wall time). Remaining precision-maintaining and hardware-level opportunities:
+With `gpu-unlock` active, the `16k` GEMM-only roofline at `87.57 TFLOPS` is `~9.25 s` (`~1,770 t/s`) vs `13.75 s` (`1,191.7 t/s`) measured, and at `128k` quadratic global attention accounts for `~35 s` (~24% of wall time). Remaining precision-maintaining opportunities:
 
 1. **FlashAttention-2 `ldmatrix` + `BQ=8` in `k_fa_sm86_tc` (highest impact at `64k–128k`, 100% precision-maintaining):**
    * Currently `k_fa_sm86_tc` uses scalar 16-bit shared-memory loads (`pack_h2`) for `P @ V` (64 loads/step) and `BQ=4` query tokens/CTA (reloading global K/V every 4 query tokens).
    * Switching to PTX `ldmatrix.sync.aligned.x4{.trans}.m8n8.b16` with XOR-swizzled shared memory and `BQ=8` halves global K/V traffic and cuts shared load instructions by `4–8×` (est. `+60–100 t/s` at `64k` and `+100–150 t/s` at `128k`).
-2. **Stacked projection GEMM fusion (`+50–75 t/s`, bit-exact):**
-   * Dequant `[W_q; W_gate; W_k; W_v]` contiguously (`N=8704`) and `[W_fg; W_fu]` contiguously (`N=39936`) to collapse 6 cuBLAS GEMMs per micro-batch into 2 wider GEMMs (eliminating tiny `N=256` K/V GEMMs and reading `d_norm_x_` once instead of 4×/2×).
-3. **128-bit `uint4` vectorization in norms & SwiGLU (`+30–45 t/s`, bit-exact):**
-   * Vectorize `k_rmsnorm_f16_to_f16`, `k_silu_mul_f16_to_scaled_f16`, `k_post_resid_update_2tile_f16`, and `k_scale_rows_f16` from scalar `__half` to 8-element `uint4` loads/stores.
+2. **Stacked Attention projection GEMM fusion (`+25–40 t/s`, bit-exact):**
+   * FFN `[W_fg; W_fu]` (`N=39936`) is already fused into a single GEMM in `fp32` mode; applying the same stacking to `[W_q; W_gate; W_k; W_v]` (`N=8704`) eliminates tiny `N=256` K/V GEMMs and reads `d_norm_x_` once instead of 4×.
+3. **128-bit `uint4` vectorization in norms (`+20–35 t/s`, bit-exact):**
+   * Vectorize `k_rmsnorm_f16_to_f16` and `k_post_resid_update_f16` from scalar `__half` to 8-element `uint4` loads/stores (SwiGLU `k_silu_mul_interleaved_f16` is already `uint4`-vectorized).
 4. **3-slot pinned NVMe ring buffer (`+20–40 t/s` at `16k`, `0 MiB` extra VRAM):**
-   * Adding a 3rd pinned host layer buffer (`+260 MiB` RAM) decouples NVMe latency jitter from `h2d_done_` synchronization (`io_wait = 841 ms` at `16k`).
+   * Adding a 3rd pinned host layer buffer (`+260 MiB` RAM) decouples NVMe latency jitter from `h2d_done_` synchronization (`io_wait = 940 ms` at `16k`).
 5. **Fused W4A16 NVFP4 Tensor Core GEMM (Marlin-style):**
    * Dequant NVFP4→FP16 directly in registers inside `mma.sync`, freeing `761 MiB` of `d_w_f16_` VRAM (dropping peak VRAM to `~1.1 GiB` even at `128k`) and saving `~3–5%` GEMM bandwidth overhead.
-6. **Optional driver unlock (`nvdriver` / `gpu-unlock` on GA104):**
-   * Unlocks full-rate FP32-accum `mma.sync.m16n8k16.f32.f16.f16.f32` (`46.1 → ~87 TFLOPS`), simultaneously delivering:
-     * **6× lower numerical error** (auto-switches from `fp16-tiled` to pure `CUBLAS_COMPUTE_32F`, `L3 rel_L2: 2.47e-3 → 4.20e-4`, eliminating row-scaling and 2-tile `ffn_down` splits), and
-     * **2× faster FlashAttention-2 Tensor Cores** (since `k_fa_sm86_tc` uses FP32-accum MMA).
-   * Combined with items 1–4, projects **`~1,300–1,400 t/s` at `16k–32k`** and **`~1,200+ t/s` at `64k`** with pure FP32 accumulation (vs **`~1,200–1,250 t/s` at `16k–32k`** on the stock driver).
-7. **Short-prompt (`6k`) I/O floor:**
-   * At `6k` (`692.5 t/s`, `8.87 s`), cold `1.73 GB/s` NVMe imposes an `~8.2 s` physical floor (`~750 t/s` ceiling). Moving the GGUF to a faster PCIe 4.0 NVMe (`5–7 GB/s`) or disabling `O_DIRECT` (`--no-o-direct`) when host RAM can warm-cache the 16 GiB file lifts `6k` past `1,000 t/s`.
+6. **Short-prompt (`6k`) I/O floor:**
+   * At `6k` (`682.9 t/s`, `9.00 s`), cold `1.7 GB/s` NVMe imposes an `~8.2 s` physical floor (`~750 t/s` ceiling). Moving the GGUF to a faster PCIe 4.0 NVMe (`5–7 GB/s`) or disabling `O_DIRECT` (`--no-o-direct`) when host RAM can warm-cache the 16 GiB file lifts `6k` past `1,000 t/s`.
 
 ---
 
