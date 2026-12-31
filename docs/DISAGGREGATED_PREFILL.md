@@ -350,3 +350,25 @@ The current `16k` GEMM-only roofline at `79.4 TFLOPS` is `~10.2 s` (`~1,600 t/s`
    * Combined with items 1–4, projects **`~1,300–1,400 t/s` at `16k–32k`** and **`~1,200+ t/s` at `64k`** with pure FP32 accumulation (vs **`~1,200–1,250 t/s` at `16k–32k`** on the stock driver).
 7. **Short-prompt (`6k`) I/O floor:**
    * At `6k` (`692.5 t/s`, `8.87 s`), cold `1.73 GB/s` NVMe imposes an `~8.2 s` physical floor (`~750 t/s` ceiling). Moving the GGUF to a faster PCIe 4.0 NVMe (`5–7 GB/s`) or disabling `O_DIRECT` (`--no-o-direct`) when host RAM can warm-cache the 16 GiB file lifts `6k` past `1,000 t/s`.
+
+---
+
+## 8. Verified Cross-Machine End-to-End Results (RTX 3070 Ti `192.168.0.69:19000` → 2× Tesla P100)
+
+Measured live with `duet-server --ctx 1048576 --dflash ... --prefill-worker 192.168.0.69:19000` (configured as default for `muse-glimmer-1.5` in [models.json](../models.json)):
+
+* **Cross-machine parity (`15,345`-token needle at token ~1,200, strictly inside remote global KV):**
+  * **FP16 wire vs local 2× P100:** exact bit-for-bit output match (`verification_token=DISAGG-3070TI-OK shard_0065 checksum=941827`).
+  * **`GL_Q8_PLANAR` wire vs local 2× P100:** exact bit-for-bit output match.
+  * **Follow-up cache hit after delegated prefill:** `cached 15364 / 15380`, `prefilled 16 in 120 ms` (local), exact recall (`941827`).
+  * **Long-context needle retrieval:** `4/4` exact across `11.3k`, `29.4k`, `58.7k`, and `117.0k` tokens.
+
+| Prompt Length | Local 2× P100 | Delegated 3070 Ti (`fp16`) + `2k` P100 Tail | Speedup | Time Saved |
+| ---: | ---: | ---: | ---: | ---: |
+| **11,307 tok** | `34.5 s` (`324.0 t/s`) | **`15.3 s`** (**`740.4 t/s`**: `8.67 s` rem + `6.35 s` tail) | **2.26×** | **−19.2 s** |
+| **15,345 tok** | `47.6 s` (`322.3 t/s`) | **`19.0 s`** (**`807.4 t/s`**: `12.50 s` rem + `6.51 s` tail) | **2.50×** | **−28.6 s** |
+| **29,444 tok** | `97.0 s` (`302.3 t/s`) | **`32.5 s`** (**`905.1 t/s`**: `25.34 s` rem + `7.11 s` tail) | **2.98×** | **−64.5 s** |
+| **58,702 tok** | `225.4 s` (`259.9 t/s`) | **`65.1 s`** (**`901.5 t/s`**: `56.65 s` rem + `8.32 s` tail) | **3.46×** | **−160.3 s** |
+| **117,042 tok** | *(~`500+ s`)* | **`147.3 s`** (**`794.5 t/s`**: `136.37 s` rem + `10.71 s` tail) | **~3.5×** | **~−6 min** |
+
+* **`fp16` vs `q8` (`GL_Q8_PLANAR`) wire dtype:** Identical wall time over LAN (`29.4k`: `32.53 s` `fp16` vs `32.73 s` `q8`; `15.3k`: `19.01 s` `fp16` vs `19.12 s` `q8`). Default stays `fp16` for zero cross-node quantization drift with zero latency penalty.
