@@ -892,19 +892,28 @@ public:
             CK_CUDA(cudaMalloc(&d_layer_[s], lbytes));
             CK_CUDA(cudaMalloc(&d_resid_h_[s], static_cast<size_t>(M) * D * 2));
         }
-        CK_CUDA(cudaMalloc(&d_norm_x_, static_cast<size_t>(M) * D * 2));
         CK_CUDA(cudaMalloc(&d_x_scale_, static_cast<size_t>(M) * 4));
 
+        // Hold ALL 8 layer weights (3 FFN = 760.5 MiB + 5 Attn = 162.5 MiB -> 923.0 MiB) simultaneously so every
+        // layer executes Attn + FFN in ONE single h_resid PCIe pass (-50% residual PCIe traffic, zero mid-layer drain!).
+        const auto& l0 = meta_.layers[0];
+        const size_t attn_w_elems =
+            static_cast<size_t>(l0.mats[MAT_WQ].N)    * l0.mats[MAT_WQ].K +
+            static_cast<size_t>(l0.mats[MAT_WGATE].N) * l0.mats[MAT_WGATE].K +
+            static_cast<size_t>(l0.mats[MAT_WK].N)    * l0.mats[MAT_WK].K +
+            static_cast<size_t>(l0.mats[MAT_WV].N)    * l0.mats[MAT_WV].K +
+            static_cast<size_t>(l0.mats[MAT_WO].N)    * l0.mats[MAT_WO].K;
         const size_t one_ffn_w_elems = static_cast<size_t>(F) * D;
-        // Both FP32_ACCUM and FP16_ACCUM_TILED hold ALL 3 FFN weights (760.5 MiB) -> 100% of weights dequanted ONCE/layer!
-        // Both use 234 MiB FP16 FFN scratch (d_ffn_g_h + d_ffn_u_h + d_ffn_act, also >= 108 MiB Attn scratch) -> < 2.0 GiB even at 128k!
         w_f16_slots_ = 3;
-        CK_CUDA(cudaMalloc(&d_w_f16_, 3 * one_ffn_w_elems * 2));
-        shared_scratch_bytes_ = 3 * align_up(static_cast<size_t>(M) * F * 2, 256);
+        CK_CUDA(cudaMalloc(&d_w_f16_, (3 * one_ffn_w_elems + attn_w_elems) * 2));
+
+        // Shared 234 MiB FP16 scratch (3 * M * F * 2); d_norm_x_ (26 MiB) aliases slot 2 (100% disjoint from
+        // Attn scratch [0..108 MiB] and [W_fg; W_fu] output [0..156 MiB]), and d_sub_out_ (52 MiB) is eliminated
+        // by FP32-accum -> FP16 GEMM epilogues -> peak VRAM stays < 2.0 GiB even at 128k!
+        const size_t ffn_h_stride = align_up(static_cast<size_t>(M) * F * 2, 256);
+        shared_scratch_bytes_ = 3 * ffn_h_stride;
         CK_CUDA(cudaMalloc(&d_shared_scratch_, shared_scratch_bytes_));
-        if (active_mode_ == GemmMode::FP32_ACCUM) {
-            CK_CUDA(cudaMalloc(&d_sub_out_, static_cast<size_t>(M) * D * 4));
-        }
+        d_norm_x_ = reinterpret_cast<__half*>(d_shared_scratch_ + 2 * ffn_h_stride);
 
         swa_cap_ = 4096;
         while (swa_cap_ < meta_.swa_window + M) swa_cap_ <<= 1;
@@ -941,7 +950,8 @@ public:
         if (kv_ready_ev_) { cudaEventDestroy(kv_ready_ev_); kv_ready_ev_ = nullptr; }
         if (kv_d2h_done_ev_) { cudaEventDestroy(kv_d2h_done_ev_); kv_d2h_done_ev_ = nullptr; }
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        cf(d_w_f16_); cf(d_norm_x_); cf(d_sub_out_);
+        cf(d_w_f16_);
+        d_norm_x_ = nullptr;  // aliased inside d_shared_scratch_
         cf(d_shared_scratch_); cf(d_x_scale_); cf(d_swa_k_); cf(d_swa_v_);
         if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
         if (comp_st_) { cudaStreamDestroy(comp_st_); comp_st_ = nullptr; }
@@ -980,21 +990,6 @@ public:
         } else {
             throw std::runtime_error("unsupported GPU dequant type: " + std::string(ggml_type_name(s.type)));
         }
-    }
-
-    void run_gemm_f32_out(const __half* X_f16, const __half* W_f16, float* Y_f32,
-                          int M, int N, int K, float alpha_scale) {
-        const float alpha = alpha_scale;
-        const float beta = 0.f;
-        CK_CUBLAS(cublasGemmEx(
-            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
-            N, M, K,
-            &alpha,
-            W_f16, CUDA_R_16F, K,
-            X_f16, CUDA_R_16F, K,
-            &beta,
-            Y_f32, CUDA_R_32F, N,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
     void run_gemm_f32acc_to_f16(const __half* X_f16, const __half* W_f16, __half* Y_f16,
@@ -1095,17 +1090,18 @@ public:
         const int swa_beg = (P > meta_.swa_window) ? (P - meta_.swa_window) : 0;
         const bool is_f16_tiled = (active_mode_ == GemmMode::FP16_ACCUM_TILED);
 
-        // Scratch layout for FP32_ACCUM mode (supports both stacked [Q,Gate,K,V] 8704-wide and separate fallback)
+        // Scratch layout for FP32_ACCUM mode (FP32 Tensor Core accum -> FP16 epilogue; 0..66 MiB, disjoint from d_norm_x_ @ 156 MiB!)
         uint8_t* sb32 = d_shared_scratch_;
-        float*  d_qgkv_f32 = reinterpret_cast<float*>(sb32);  sb32 += align_up(static_cast<size_t>(Mmax) * 8704 * 4, 256);
+        __half* d_qgkv_h   = reinterpret_cast<__half*>(sb32); sb32 += align_up(static_cast<size_t>(Mmax) * 8704 * 2, 256);
         __half* d_q_f16_32 = reinterpret_cast<__half*>(sb32); sb32 += align_up(static_cast<size_t>(Mmax) * 4096 * 2, 256);
         __half* d_ao_32    = reinterpret_cast<__half*>(sb32);
+        __half* d_sub_h32  = reinterpret_cast<__half*>(d_shared_scratch_);  // 0..26 MiB (disjoint from d_ao_32 @ 50..66 & d_ffn_a16 @ 156..234)
 
-        // Non-stacked FP32_ACCUM aliases inside d_qgkv_f32 (68 MiB = Mmax*8704*4 exact!)
-        float*  d_q_f32    = d_qgkv_f32;
-        float*  d_gate_f32 = d_qgkv_f32 + static_cast<size_t>(Mmax) * 4096;
-        float*  d_k_f32    = d_gate_f32 + static_cast<size_t>(Mmax) * 4096;
-        float*  d_v_f32    = d_k_f32    + static_cast<size_t>(Mmax) * 256;
+        // Non-stacked FP32_ACCUM aliases inside d_qgkv_h (34 MiB = Mmax*8704*2 exact!)
+        __half* d_q_h32    = d_qgkv_h;
+        __half* d_gate_h32 = d_q_h32    + static_cast<size_t>(Mmax) * 4096;
+        __half* d_k_h32    = d_gate_h32 + static_cast<size_t>(Mmax) * 4096;
+        __half* d_v_h32    = d_k_h32    + static_cast<size_t>(Mmax) * 256;
 
         // Scratch layout for fused FP16_ACCUM_TILED mode (and shared FP16 FFN scratch for FP32_ACCUM!)
         uint8_t* sb16 = d_shared_scratch_;
@@ -1172,7 +1168,8 @@ public:
         const float kq_scale = 1.f / std::sqrt(static_cast<float>(meta_.hd));
         const float nv4_deq_mul = is_f16_tiled ? 1.f : (1.f / 32.f);
         const float nv4_alpha_mul = is_f16_tiled ? 1.f : 32.f;
-        bool kv_d2h_pending = false;
+        bool kv_swa_d2h_pending = false;
+        bool kv_glob_d2h_pending = false;
 
         auto wait_and_start_h2d = [&](int l) {
             const int hsl = l % kHostLayerSlots;
@@ -1272,7 +1269,7 @@ public:
                             CK_CUDA(cudaEventRecord(resid_h2d_done_[ns], resid_st_));
                         }
 
-                        body_fn(pos0, M, d_resid_h_[s]);
+                        body_fn(b, pos0, M, d_resid_h_[s]);
                         CK_CUDA(cudaEventRecord(resid_comp_done_[s], comp_st_));
 
                         if (write_back) {
@@ -1285,15 +1282,22 @@ public:
                     }
                 };
 
-                // Don't overwrite d_swa_k/v or d_glob_k/v before previous async KV D2H finishes
-                if (kv_d2h_pending) {
+                // Don't overwrite the target KV cache (SWA or Global) before its previous async KV D2H finishes
+                if (lp.is_swa && kv_swa_d2h_pending) {
                     CK_CUDA(cudaStreamWaitEvent(comp_st_, kv_d2h_done_ev_, 0));
-                    kv_d2h_pending = false;
+                    kv_swa_d2h_pending = false;
+                } else if (!lp.is_swa && kv_glob_d2h_pending) {
+                    CK_CUDA(cudaStreamWaitEvent(comp_st_, kv_d2h_done_ev_, 0));
+                    kv_glob_d2h_pending = false;
                 }
 
-                // ---------------- Pass 1: Attention (dequant all 5 Attn weights ONCE per layer!)
-                // Layout [W_q (4096), W_gate (4096), W_k (256), W_v (256)] contiguous -> 8704-wide stacked GEMM in fp32 mode!
-                size_t aoff = 0;
+                // ---------------- Dequant ALL 8 layer weights ONCE upfront (3 FFN + 5 Attn = 923 MiB)!
+                // Enables SINGLE-PASS Attn + FFN per layer -> halves h_resid PCIe traffic & kills 51 pipeline drains!
+                const size_t w_stride = static_cast<size_t>(meta_.F) * meta_.D;
+                __half* w_fg = d_w_f16_;
+                __half* w_fu = d_w_f16_ + w_stride;
+                __half* w_fd = d_w_f16_ + 2 * w_stride;
+                size_t aoff = 3 * w_stride;
                 __half* w_q    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WQ].N) * lp.mats[MAT_WQ].K;
                 __half* w_gate = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WGATE].N) * lp.mats[MAT_WGATE].K;
                 __half* w_k    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WK].N) * lp.mats[MAT_WK].K;
@@ -1303,7 +1307,11 @@ public:
                 const bool stack_qgkv = (!is_f16_tiled && !is_last_global_only &&
                                          lp.mats[MAT_WQ].type == GT_NVFP4 && lp.mats[MAT_WGATE].type == GT_NVFP4 &&
                                          lp.mats[MAT_WK].type == GT_NVFP4 && lp.mats[MAT_WV].type == GT_NVFP4);
+                const bool stack_gu   = (!is_f16_tiled && !is_last_global_only &&
+                                         lp.mats[MAT_FFN_GATE].type == GT_NVFP4 && lp.mats[MAT_FFN_UP].type == GT_NVFP4);
+
                 float sc_k = 1.f, sc_v = 1.f, sc_q = 1.f, sc_gate = 1.f, sc_o = 1.f;
+                float sc_fg = 1.f, sc_fu = 1.f, sc_fd = 1.f;
                 if (stack_qgkv) {
                     dequant_mat_to_f16(dl, lp.mats[MAT_WQ],    w_q,    lp.mats[MAT_WQ].w_scale * 16.f);
                     dequant_mat_to_f16(dl, lp.mats[MAT_WGATE], w_gate, lp.mats[MAT_WGATE].w_scale * 16.f);
@@ -1319,13 +1327,28 @@ public:
                         sc_o    = deq_mat(MAT_WO, w_o);
                     }
                 }
+                if (!is_last_global_only) {
+                    if (stack_gu) {
+                        dequant_mat_to_f16(dl, lp.mats[MAT_FFN_GATE], w_fg, lp.mats[MAT_FFN_GATE].w_scale * 16.f);
+                        dequant_mat_to_f16(dl, lp.mats[MAT_FFN_UP],   w_fu, lp.mats[MAT_FFN_UP].w_scale * 16.f);
+                    } else {
+                        sc_fg = deq_mat(MAT_FFN_GATE, w_fg);
+                        sc_fu = deq_mat(MAT_FFN_UP,   w_fu);
+                    }
+                    sc_fd = deq_mat(MAT_FFN_DOWN, w_fd);
+                }
 
+                const int kt0 = ((meta_.F / 2) + 15) & ~15;
                 __half* kv_k = lp.is_swa ? d_swa_k_ : d_glob_k_;
                 __half* kv_v = lp.is_swa ? d_swa_v_ : d_glob_v_;
                 const int kv_stride = lp.is_swa ? swa_cap_ : P;
+                const bool need_glob_cb = (!lp.is_swa && on_global_layer && !stream_last_slices);
+                const bool need_swa_cb  = (lp.is_swa && v2_cb && static_cast<bool>(v2_cb->on_swa_layer));
 
-                run_resid_pass(!is_last_global_only, [&](int pos0, int M, __half* d_res_h) {
+                // ---------------- Single-Pass Layer Execution: Attn -> FFN directly on d_res_h in VRAM!
+                run_resid_pass(!is_last_global_only, [&](int b, int pos0, int M, __half* d_res_h) {
                     if (is_f16_tiled) {
+                        // --- Attention ---
                         k_rmsnorm_f16_to_f16<true><<<M, 256, 0, comp_st_>>>(
                             d_res_h, d_attn_norm, d_norm_x_, d_x_scale_, M, meta_.D, meta_.eps);
 
@@ -1355,6 +1378,10 @@ public:
                             d_q_norm, d_k_norm, d_q_f16_16, kv_k, kv_v,
                             M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps);
 
+                        if (b == nB - 1 && (need_glob_cb || need_swa_cb)) {
+                            CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                        }
+
                         dim3 gfa((M + 7) / 8, 2);
                         if (lp.is_swa) {
                             k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
@@ -1371,16 +1398,41 @@ public:
                         k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
                             d_o_h, d_x_scale_, sc_o, d_attn_post_norm, meta_.post_norm_eps,
                             d_res_h, M, meta_.D);
+
+                        // --- FFN (immediately on d_res_h in VRAM!) ---
+                        k_rmsnorm_f16_to_f16<true><<<M, 256, 0, comp_st_>>>(
+                            d_res_h, d_ffn_norm, d_norm_x_, d_x_scale_, M, meta_.D, meta_.eps);
+
+                        run_gemm_f16_out(d_norm_x_, w_fg, d_ffn_g_h, M, meta_.F, meta_.D);
+                        run_gemm_f16_out(d_norm_x_, w_fu, d_ffn_u_h, M, meta_.F, meta_.D);
+
+                        k_silu_mul_f16_to_scaled_f16<<<M, 1024, 0, comp_st_>>>(
+                            d_ffn_g_h, d_ffn_u_h, d_x_scale_, sc_fg, sc_fu,
+                            d_ffn_a16, d_x_scale_, M, meta_.F);
+
+                        if (meta_.F <= 10240) {
+                            run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_g_h, M, meta_.D, meta_.F);
+                            k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
+                                d_ffn_g_h, d_x_scale_, sc_fd, d_ffn_post_norm, meta_.post_norm_eps,
+                                d_res_h, M, meta_.D);
+                        } else {
+                            run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_g_h, M, meta_.D, meta_.F, 0, kt0);
+                            run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_u_h, M, meta_.D, meta_.F, kt0, meta_.F - kt0);
+                            k_post_resid_update_2tile_f16<<<M, 256, 0, comp_st_>>>(
+                                d_ffn_g_h, d_ffn_u_h, d_x_scale_, sc_fd, d_ffn_post_norm, meta_.post_norm_eps,
+                                d_res_h, M, meta_.D);
+                        }
                     } else {
+                        // --- Attention (FP32 Tensor Core accum -> FP16 epilogues!) ---
                         k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
                             d_res_h, d_attn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
 
                         if (is_last_global_only) {
-                            run_gemm_f32_out(d_norm_x_, w_k, d_k_f32, M, 256, meta_.D, sc_k);
-                            run_gemm_f32_out(d_norm_x_, w_v, d_v_f32, M, 256, meta_.D, sc_v);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_k, d_k_h32, M, 256, meta_.D, sc_k);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_v, d_v_h32, M, 256, meta_.D, sc_v);
                             dim3 gqk(M, 36);
-                            k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
-                                nullptr, d_k_f32, d_v_f32, nullptr, 1.f, 1.f, 1.f,
+                            k_qk_rope_kv_store<__half><<<gqk, 128, 0, comp_st_>>>(
+                                nullptr, d_k_h32, d_v_h32, nullptr, 1.f, 1.f, 1.f,
                                 d_q_norm, d_k_norm, d_q_f16_32, d_glob_k_, d_glob_v_,
                                 M, pos0, P, false, 0, meta_.rope_base, meta_.eps);
                             if (stream_last_slices) {
@@ -1392,157 +1444,101 @@ public:
                         }
 
                         if (stack_qgkv) {
-                            // Single 8704-wide CUBLAS_COMPUTE_32F GEMM for [Q(4096), Gate(4096), K(256), V(256)]!
-                            run_gemm_f32_out(d_norm_x_, w_q, d_qgkv_f32, M, 8704, meta_.D, 1.f / 16.f);
+                            // Single 8704-wide CUBLAS_COMPUTE_32F -> FP16 GEMM for [Q(4096), Gate(4096), K(256), V(256)]!
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_q, d_qgkv_h, M, 8704, meta_.D, 1.f / 16.f);
 
                             dim3 gqk(M, 36);
-                            k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
-                                d_qgkv_f32, d_qgkv_f32 + 8192, d_qgkv_f32 + 8448,
+                            k_qk_rope_kv_store<__half><<<gqk, 128, 0, comp_st_>>>(
+                                d_qgkv_h, d_qgkv_h + 8192, d_qgkv_h + 8448,
                                 nullptr, 1.f, 1.f, 1.f,
                                 d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
                                 M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps,
                                 8704, 8704);
 
+                            if (b == nB - 1 && (need_glob_cb || need_swa_cb)) {
+                                CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                            }
+
                             dim3 gfa((M + 7) / 8, 2);
                             if (lp.is_swa) {
-                                k_fa_sm86_tc<true, float><<<gfa, 256, 0, comp_st_>>>(
-                                    d_q_f16_32, d_qgkv_f32 + 4096, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
+                                k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
                                     M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, 8704);
                             } else {
-                                k_fa_sm86_tc<false, float><<<gfa, 256, 0, comp_st_>>>(
-                                    d_q_f16_32, d_qgkv_f32 + 4096, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
+                                k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
                                     M, pos0, P, 0, 0, kq_scale, 8704);
                             }
                         } else {
-                            run_gemm_f32_out(d_norm_x_, w_k,    d_k_f32,    M, 256,  meta_.D, sc_k);
-                            run_gemm_f32_out(d_norm_x_, w_v,    d_v_f32,    M, 256,  meta_.D, sc_v);
-                            run_gemm_f32_out(d_norm_x_, w_q,    d_q_f32,    M, 4096, meta_.D, sc_q);
-                            run_gemm_f32_out(d_norm_x_, w_gate, d_gate_f32, M, 4096, meta_.D, sc_gate);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_k,    d_k_h32,    M, 256,  meta_.D, sc_k);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_v,    d_v_h32,    M, 256,  meta_.D, sc_v);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_q,    d_q_h32,    M, 4096, meta_.D, sc_q);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_gate, d_gate_h32, M, 4096, meta_.D, sc_gate);
 
                             dim3 gqk(M, 36);
-                            k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
-                                d_q_f32, d_k_f32, d_v_f32, nullptr, 1.f, 1.f, 1.f,
+                            k_qk_rope_kv_store<__half><<<gqk, 128, 0, comp_st_>>>(
+                                d_q_h32, d_k_h32, d_v_h32, nullptr, 1.f, 1.f, 1.f,
                                 d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
                                 M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps);
 
+                            if (b == nB - 1 && (need_glob_cb || need_swa_cb)) {
+                                CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                            }
+
                             dim3 gfa((M + 7) / 8, 2);
                             if (lp.is_swa) {
-                                k_fa_sm86_tc<true, float><<<gfa, 256, 0, comp_st_>>>(
-                                    d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
+                                k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_gate_h32, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
                                     M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
                             } else {
-                                k_fa_sm86_tc<false, float><<<gfa, 256, 0, comp_st_>>>(
-                                    d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
+                                k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_gate_h32, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
                                     M, pos0, P, 0, 0, kq_scale);
                             }
                         }
 
-                        run_gemm_f32_out(d_ao_32, w_o, d_sub_out_, M, meta_.D, 4096, sc_o);
-                        k_post_resid_update_f16<false><<<M, 256, 0, comp_st_>>>(
-                            d_sub_out_, nullptr, 1.f, d_attn_post_norm, meta_.post_norm_eps,
+                        run_gemm_f32acc_to_f16(d_ao_32, w_o, d_sub_h32, M, meta_.D, 4096, sc_o);
+                        k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
+                            d_sub_h32, nullptr, 1.f, d_attn_post_norm, meta_.post_norm_eps,
+                            d_res_h, M, meta_.D);
+
+                        // --- FFN (immediately on d_res_h in VRAM — ZERO PCIe round-trip!) ---
+                        k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
+                            d_res_h, d_ffn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
+
+                        if (stack_gu) {
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_fg, d_ffn_g_h, M, 2 * meta_.F, meta_.D, 1.f / 16.f);
+                            const size_t work = ((meta_.F & 7) == 0)
+                                ? (static_cast<size_t>(M) * (meta_.F >> 3))
+                                : (static_cast<size_t>(M) * meta_.F);
+                            k_silu_mul_interleaved_f16<<<static_cast<int>((work + 255) / 256), 256, 0, comp_st_>>>(
+                                d_ffn_g_h, d_ffn_a16, M, meta_.F);
+                        } else {
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_fg, d_ffn_g_h, M, meta_.F, meta_.D, sc_fg);
+                            run_gemm_f32acc_to_f16(d_norm_x_, w_fu, d_ffn_u_h, M, meta_.F, meta_.D, sc_fu);
+                            const size_t nMF = static_cast<size_t>(M) * meta_.F;
+                            k_silu_mul_f16_to_f16<<<static_cast<int>((nMF + 255) / 256), 256, 0, comp_st_>>>(
+                                d_ffn_g_h, d_ffn_u_h, d_ffn_a16, nMF);
+                        }
+
+                        run_gemm_f32acc_to_f16(d_ffn_a16, w_fd, d_sub_h32, M, meta_.D, meta_.F, sc_fd);
+                        k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
+                            d_sub_h32, nullptr, 1.f, d_ffn_post_norm, meta_.post_norm_eps,
                             d_res_h, M, meta_.D);
                     }
                 });
 
-                // Record KV completion right after Attn pass so async KV D2H overlaps with Pass 2 (FFN)!
-                const bool need_glob_cb = (!lp.is_swa && on_global_layer && !stream_last_slices);
-                const bool need_swa_cb  = (lp.is_swa && v2_cb && static_cast<bool>(v2_cb->on_swa_layer));
-                if (need_glob_cb || need_swa_cb) {
-                    CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
-                }
-
-                // ---------------- Pass 2: FFN (dequant ALL 3 FFN weights ONCE in BOTH fp32 and fp16-tiled!)
-                if (!is_last_global_only) {
-                    const size_t w_stride = static_cast<size_t>(meta_.F) * meta_.D;
-                    if (is_f16_tiled) {
-                        __half* w_fg = d_w_f16_;
-                        __half* w_fu = d_w_f16_ + w_stride;
-                        __half* w_fd = d_w_f16_ + 2 * w_stride;
-                        const float sc_fg = deq_mat(MAT_FFN_GATE, w_fg);
-                        const float sc_fu = deq_mat(MAT_FFN_UP,   w_fu);
-                        const float sc_fd = deq_mat(MAT_FFN_DOWN, w_fd);
-                        const int kt0 = ((meta_.F / 2) + 15) & ~15;
-
-                        run_resid_pass(true, [&](int /*pos0*/, int M, __half* d_res_h) {
-                            k_rmsnorm_f16_to_f16<true><<<M, 256, 0, comp_st_>>>(
-                                d_res_h, d_ffn_norm, d_norm_x_, d_x_scale_, M, meta_.D, meta_.eps);
-
-                            run_gemm_f16_out(d_norm_x_, w_fg, d_ffn_g_h, M, meta_.F, meta_.D);
-                            run_gemm_f16_out(d_norm_x_, w_fu, d_ffn_u_h, M, meta_.F, meta_.D);
-
-                            k_silu_mul_f16_to_scaled_f16<<<M, 1024, 0, comp_st_>>>(
-                                d_ffn_g_h, d_ffn_u_h, d_x_scale_, sc_fg, sc_fu,
-                                d_ffn_a16, d_x_scale_, M, meta_.F);
-
-                            if (meta_.F <= 10240) {
-                                run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_g_h, M, meta_.D, meta_.F);
-                                k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
-                                    d_ffn_g_h, d_x_scale_, sc_fd, d_ffn_post_norm, meta_.post_norm_eps,
-                                    d_res_h, M, meta_.D);
-                            } else {
-                                run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_g_h, M, meta_.D, meta_.F, 0, kt0);
-                                run_gemm_f16_out(d_ffn_a16, w_fd, d_ffn_u_h, M, meta_.D, meta_.F, kt0, meta_.F - kt0);
-                                k_post_resid_update_2tile_f16<<<M, 256, 0, comp_st_>>>(
-                                    d_ffn_g_h, d_ffn_u_h, d_x_scale_, sc_fd, d_ffn_post_norm, meta_.post_norm_eps,
-                                    d_res_h, M, meta_.D);
-                            }
-                        });
-                    } else {
-                        __half* w_fg = d_w_f16_;
-                        __half* w_fu = d_w_f16_ + w_stride;
-                        __half* w_fd = d_w_f16_ + 2 * w_stride;
-                        const auto& m_fg = lp.mats[MAT_FFN_GATE];
-                        const auto& m_fu = lp.mats[MAT_FFN_UP];
-                        const bool stack_gu = (m_fg.type == GT_NVFP4 && m_fu.type == GT_NVFP4);
-                        float sc_fg = 1.f, sc_fu = 1.f;
-                        if (stack_gu) {
-                            dequant_mat_to_f16(dl, m_fg, w_fg, m_fg.w_scale * 16.f);
-                            dequant_mat_to_f16(dl, m_fu, w_fu, m_fu.w_scale * 16.f);
-                        } else {
-                            sc_fg = deq_mat(MAT_FFN_GATE, w_fg);
-                            sc_fu = deq_mat(MAT_FFN_UP,   w_fu);
-                        }
-                        const float sc_fd = deq_mat(MAT_FFN_DOWN, w_fd);
-
-                        run_resid_pass(true, [&](int /*pos0*/, int M, __half* d_res_h) {
-                            k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
-                                d_res_h, d_ffn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
-
-                            if (stack_gu) {
-                                run_gemm_f32acc_to_f16(d_norm_x_, w_fg, d_ffn_g_h, M, 2 * meta_.F, meta_.D, 1.f / 16.f);
-                                const size_t work = ((meta_.F & 7) == 0)
-                                    ? (static_cast<size_t>(M) * (meta_.F >> 3))
-                                    : (static_cast<size_t>(M) * meta_.F);
-                                k_silu_mul_interleaved_f16<<<static_cast<int>((work + 255) / 256), 256, 0, comp_st_>>>(
-                                    d_ffn_g_h, d_ffn_a16, M, meta_.F);
-                            } else {
-                                run_gemm_f32acc_to_f16(d_norm_x_, w_fg, d_ffn_g_h, M, meta_.F, meta_.D, sc_fg);
-                                run_gemm_f32acc_to_f16(d_norm_x_, w_fu, d_ffn_u_h, M, meta_.F, meta_.D, sc_fu);
-                                const size_t nMF = static_cast<size_t>(M) * meta_.F;
-                                k_silu_mul_f16_to_f16<<<static_cast<int>((nMF + 255) / 256), 256, 0, comp_st_>>>(
-                                    d_ffn_g_h, d_ffn_u_h, d_ffn_a16, nMF);
-                            }
-
-                            run_gemm_f32_out(d_ffn_a16, w_fd, d_sub_out_, M, meta_.D, meta_.F, sc_fd);
-
-                            k_post_resid_update_f16<false><<<M, 256, 0, comp_st_>>>(
-                                d_sub_out_, nullptr, 1.f, d_ffn_post_norm, meta_.post_norm_eps,
-                                d_res_h, M, meta_.D);
-                        });
-                    }
-                }
-
-                // Pull KV over PCIe on kv_d2h_st_ (waits ONLY on Pass 1 kv_ready_ev_, overlaps 100% with Pass 2 FFN!)
+                // Pull KV over PCIe on kv_d2h_st_ (starts right after final batch's K/V store, overlapped with final batch FA2+FFN!)
                 if (need_glob_cb) {
                     CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
                     on_global_layer(l, d_glob_k_, d_glob_v_, kv_d2h_st_);
                     CK_CUDA(cudaEventRecord(kv_d2h_done_ev_, kv_d2h_st_));
-                    kv_d2h_pending = true;
+                    kv_glob_d2h_pending = true;
                 } else if (need_swa_cb) {
                     CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
                     v2_cb->on_swa_layer(l, d_swa_k_, d_swa_v_, swa_cap_, swa_beg, kv_d2h_st_);
                     CK_CUDA(cudaEventRecord(kv_d2h_done_ev_, kv_d2h_st_));
-                    kv_d2h_pending = true;
+                    kv_swa_d2h_pending = true;
                 }
 
                 CK_CUDA(cudaEventRecord(comp_done_[dsl], comp_st_));
@@ -1734,8 +1730,7 @@ private:
     __half* d_w_f16_ = nullptr;
 
     __half* d_resid_h_[2] = {};
-    __half* d_norm_x_ = nullptr;
-    float*  d_sub_out_ = nullptr;
+    __half* d_norm_x_ = nullptr;  // aliased inside d_shared_scratch_ (slot 2)
     uint8_t* d_shared_scratch_ = nullptr;
     size_t shared_scratch_bytes_ = 0;
 

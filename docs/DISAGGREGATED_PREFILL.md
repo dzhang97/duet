@@ -310,30 +310,30 @@ Offset  Size  Type      Field           Notes
   * PCIe pinned bandwidth: **`13.06 GB/s` H2D / `13.18 GB/s` D2H**.
   * cuBLAS FP16 GEMM (`M=2048, K=6656, N=19968`):
     * **Stock GA104:** `CUBLAS_COMPUTE_32F` = **`46.12 TFLOPS`** (1/2-rate limiter), `CUBLAS_COMPUTE_16F` pure = **`80.49 TFLOPS`** (`auto` selects fused `fp16-tiled`).
-    * **Unlocked GA104 (`gpu-unlock` `ss0=0x88888888, ss1=0x8`):** `CUBLAS_COMPUTE_32F` = **`87.57 TFLOPS`** (`1.90×`, faster than FP16-accum; `auto` selects pure `fp32` with 3-slot 1× weight dequant, stacked `[W_q; W_gate; W_k; W_v]` `N=8704`, stacked `[W_fg; W_fu]` `N=39936` `CUBLAS_COMPUTE_32F → CUDA_R_16F`, `uint4` norms & SwiGLU, `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, 3-slot pinned NVMe ring, and async Pass-1 KV D2H overlapped with Pass-2 FFN).
+    * **Unlocked GA104 (`gpu-unlock` `ss0=0x88888888, ss1=0x8`):** `CUBLAS_COMPUTE_32F` = **`87.57 TFLOPS`** (`1.90×`, faster than FP16-accum; `auto` selects pure `fp32` with all 8 layer weights held simultaneously for single-pass Attn+FFN per layer (`-50%` `h_resid` PCIe traffic), stacked `[W_q; W_gate; W_k; W_v]` (`N=8704`) & `[W_fg; W_fu]` (`N=39936`) `CUBLAS_COMPUTE_32F → CUDA_R_16F` GEMMs, `uint4` norms & SwiGLU, `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, 3-slot pinned NVMe ring, and async KV D2H overlapped with final-batch FA2+FFN).
 * **Numerical Parity (`--parity-test`, `P=2600` past SWA-2048 wrap):**
   * Raw NVFP4 GPU dequant vs CPU FP32 reference: `max_rel_err ≤ 1.15e-7`.
   * `k_fa_sm86_tc` (`BQ=8`, `ldmatrix.x4{.trans}`, XOR-swizzle, `cp.async`) vs FP32 reference: `cos = 1.000000`, `rel_L2 = 3.97e-4`.
   * Layer-3 Global K/V (all `[0..2600)` & post-wrap `[2048..2600)`):
-    * `fp32` (stacked Attn + 3-slot stacked FFN): `cos = 1.000000`, `rel_L2 = 4.22e-4` (K) / `5.71e-4` (V), `0` NaNs.
+    * `fp32` (single-pass Attn+FFN + FP16 GEMM epilogues): `cos = 1.000000`, `rel_L2 = 5.25e-4` (K) / `6.49e-4` (V), `0` NaNs.
     * `fp16-tiled` (stock fallback): `cos = 0.999997`, `rel_L2 = 2.47e-3` (K) / `3.45e-3` (V), `0` NaNs; 52-layer cross-check at Layer 51 vs `fp32`: `cos = 0.999897`, `0` NaNs.
 * **Cold `O_DIRECT` NVMe Prefill Benchmarks (`--gemm-mode auto`):**
 
   | Tokens (`P`) | Stock `fp16-tiled` | **Unlocked `fp32` (`cos=1.000000`)** | Unlocked Wall | `embed` | Peak VRAM (`< 2.0 GiB`) | Peak RSS |
   |---:|---:|---:|---:|---:|---:|---:|
-  | **6,144 (`6k`)** | 692.5 t/s | **687.7 t/s** *(NVMe floor)* | 8.93 s | 74 ms | 1,836 MiB (`1.79 GiB`) | 1,625 MiB |
-  | **16,384 (`16k`)** | 1,096.5 t/s | **1,195.2 t/s** *(+90% vs stock fp32)* | 13.71 s | 87 ms | 1,844 MiB (`1.80 GiB`) | 1,882 MiB |
-  | **32,768 (`32k`)** | 1,079.3 t/s | **1,201.8 t/s** | 27.27 s | 108 ms | 1,860 MiB (`1.82 GiB`) | 2,090 MiB |
-  | **65,536 (`64k`)** | 980.2 t/s | **1,131.7 t/s** *(+52 t/s vs BQ=4)* | 57.91 s | 123 ms | 1,892 MiB (`1.85 GiB`) | 2,506 MiB |
-  | **131,072 (`128k`)** | 822.0 t/s | **983.6 t/s** *(+84 t/s, −12.4 s vs BQ=4)* | 133.26 s | 174 ms | 1,956 MiB (`1.91 GiB`) | 3,341 MiB |
+  | **6,144 (`6k`)** | 692.5 t/s | **686.5 t/s** *(NVMe floor)* | 8.95 s | 74 ms | 1,920 MiB (`1.88 GiB`) | 1,633 MiB |
+  | **16,384 (`16k`)** | 1,096.5 t/s | **1,252.0 t/s** *(+99% vs stock fp32)* | 13.09 s | 90 ms | 1,928 MiB (`1.88 GiB`) | 1,890 MiB |
+  | **32,768 (`32k`)** | 1,079.3 t/s | **1,249.7 t/s** | 26.22 s | 109 ms | 1,944 MiB (`1.90 GiB`) | 2,098 MiB |
+  | **65,536 (`64k`)** | 980.2 t/s | **1,166.9 t/s** | 56.16 s | 130 ms | 1,976 MiB (`1.93 GiB`) | 2,518 MiB |
+  | **131,072 (`128k`)** | 822.0 t/s | **1,005.2 t/s** *(> 1k t/s @ 128k!)* | 130.39 s | 180 ms | 2,040 MiB (`1.99 GiB`) | 3,355 MiB |
 
   * Reference `16k` on stock GA104 in `--gemm-mode fp32`: `25.99 s` (`630.4 t/s`), peak VRAM `1,514 MiB`.
   * Post-idle CUDA release (`cudaDeviceReset()`): **`self_VRAM = 0.0 MiB`**, zero resident model weights.
-  * Desktop safety & loopback TCP: `ABORT(7=VRAM_INSUFFICIENT)` in `6.58 ms`, `ABORT(8=WORKER_BUSY_GAMING)` in `0.23 ms` (both checked via NVML before creating any CUDA context); live v1 `FP16` (`52.00 MiB`) & `GL_Q8_PLANAR` (`27.62 MiB`) and live **KV15 v2** (`16,383` tokens `tail=1`, 13 Global + 39 SWA-2048 + 5 DFlash taps = `416.0 MiB` total under `8 MiB` `ACK_CREDITS` window in **`13.62 s` = `1,202.5 t/s`**, `10 ms` TCP tail after Layer 51 slice-by-slice streaming) verified end-to-end.
+  * Desktop safety & loopback TCP: `ABORT(7=VRAM_INSUFFICIENT)` in `6.58 ms`, `ABORT(8=WORKER_BUSY_GAMING)` in `0.23 ms` (both checked via NVML before creating any CUDA context); live `RemotePrefillClient` v1 (`FP16`, `52.00 MiB`) and live **KV15 v2** (`16,383` tokens `tail=1`, 13 Global + 39 SWA-2048 + 5 DFlash taps = `416.0 MiB` total under `8 MiB` `ACK_CREDITS` window in **`13.03 s` = `1,257.0 t/s`**, `10 ms` TCP tail after Layer 51 slice-by-slice streaming) verified end-to-end.
 
 ### Remaining Improvement Opportunities
 
-*(Implemented in `gl-prefill-worker`: `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, stacked `[W_q; W_gate; W_k; W_v]` GEMM, 128-bit `uint4` norms & SwiGLU, 3-slot pinned NVMe ring buffer, async Pass-1 KV D2H overlapped with Pass-2 FFN, Layer-51 slice-by-slice streaming, and KV15 v2 SWA-2048 + DFlash-2 tap streaming.)*
+*(Implemented in `gl-prefill-worker`: single-pass Attn+FFN per layer (`-50%` `h_resid` PCIe traffic), FP32-accum→FP16 GEMM epilogues across all linear layers, `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, stacked `[W_q; W_gate; W_k; W_v]` & `[W_fg; W_fu]` GEMMs, 128-bit `uint4` norms & SwiGLU, 3-slot pinned NVMe ring buffer, async KV D2H, Layer-51 slice-by-slice streaming, and KV15 v2 SWA-2048 + DFlash-2 tap streaming.)*
 
 1. **Fused W4A16 NVFP4 Tensor Core GEMM (Marlin-style):**
    * Dequant NVFP4→FP16 directly in registers inside `mma.sync`, freeing `761 MiB` of `d_w_f16_` VRAM (dropping peak VRAM to `~1.1 GiB` even at `128k`) and saving `~3–5%` GEMM bandwidth overhead.
