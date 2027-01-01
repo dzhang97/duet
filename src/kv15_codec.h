@@ -45,8 +45,9 @@ enum HeaderFlags : uint16_t {
     FLAG_GLOBAL_ATTN       = 1u << 0,
     FLAG_COMPRESSED        = 1u << 1,
     FLAG_FINAL_SLICE       = 1u << 2,
-    FLAG_IS_DFLASH         = 1u << 3,
+    FLAG_IS_DFLASH         = 1u << 3,  // On KV_SLICE: FP16 [T, D] pre-layer DFlash tap hidden states; on SESSION_INIT: worker will stream DFlash taps
     FLAG_HAS_FINAL_HIDDEN  = 1u << 4,
+    FLAG_SWA_INCLUDED      = 1u << 5,  // On SESSION_INIT: worker will stream 39 SWA layers' tail [max(0, P-swa_window), P)
     FLAG_PONG              = 1u << 0,
 };
 
@@ -65,7 +66,8 @@ enum KvLayout : uint8_t {
 
 enum ReqFlags : uint32_t {
     REQ_GLOBAL_ONLY    = 1u << 0,
-    REQ_INCLUDE_DFLASH = 1u << 1,
+    REQ_INCLUDE_DFLASH = 1u << 1,  // Append uint64_t dflash_tap_mask after token_ids[]; stream pre-layer FP16 [T, D] taps for [swa_beg, P)
+    REQ_INCLUDE_SWA    = 1u << 2,  // Stream FP16 HEAD_SPLIT_K_THEN_V SWA KV for [swa_beg, P) across all 39 SWA layers
 };
 
 enum AbortReason : uint16_t {
@@ -174,7 +176,7 @@ inline bool verify_frame_crc32c(const Header& h, const void* payload, size_t pay
     return compute_frame_crc32c(h, payload, payload_len) == h.crc32c;
 }
 
-// Expected payload byte size for a 2-KV-head, hd=128 global KV_SLICE.
+// Expected payload byte size for a 2-KV-head, hd=128 KV_SLICE (global or SWA).
 inline size_t kv_slice_bytes(uint8_t dtype, uint32_t count, int nkv = 2, int hd = 128) {
     if (dtype == DTYPE_FP16 || dtype == DTYPE_BF16) {
         return (size_t) count * (size_t) nkv * (size_t) hd * 2u * 2u;  // K + V in 16-bit
@@ -184,6 +186,11 @@ inline size_t kv_slice_bytes(uint8_t dtype, uint32_t count, int nkv = 2, int hd 
         return (size_t) count * (size_t) nkv * per_vec * 2u;           // K + V (272 B/tok/head for hd=128)
     }
     return 0;
+}
+
+// Expected payload byte size for a KV15 v2 DFlash tap slice (FLAG_IS_DFLASH, row-major [count, D] FP16).
+inline size_t dflash_tap_slice_bytes(uint32_t count, int D = 6656) {
+    return (size_t) count * (size_t) D * 2u;
 }
 
 // Deterministic cross-machine 64-bit FNV-1a fingerprint of GGUF file:

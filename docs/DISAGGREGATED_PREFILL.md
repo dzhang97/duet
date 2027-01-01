@@ -369,3 +369,63 @@ Measured live with `duet-server --ctx 1048576 --dflash ... --prefill-worker 192.
 | **117,042 tok** | *(~`500+ s`)* | **`147.3 s`** (**`794.5 t/s`**: `136.37 s` rem + `10.71 s` tail) | **~3.5×** | **~−6 min** |
 
 * **`fp16` vs `q8` (`GL_Q8_PLANAR`) wire dtype:** Identical wall time over LAN (`29.4k`: `32.53 s` `fp16` vs `32.73 s` `q8`; `15.3k`: `19.01 s` `fp16` vs `19.12 s` `q8`). Default stays `fp16` for zero cross-node quantization drift with zero latency penalty.
+
+---
+
+## 9. KV15 v2 Extension Spec — SWA-2048 Tail & DFlash-2 Tap Streaming (`tail = 1` on P100)
+
+In v1 (`REQ_GLOBAL_ONLY`), the 2,048-token local P100 tail costs **`6.35–10.71 s`** (`34–42%` of total E2E time at `11k–15k`, `22%` at `29k`). KV15 v2 eliminates that local tail **without breaking v1 framing (`Header` stays 48 B, `version = 0x01`, `SessionInitPayload` stays 32 B)** and **without loading DFlash-2 on the RTX 3070 Ti**:
+
+### Backward-Compatible Wire Additions ([src/kv15_codec.h](../src/kv15_codec.h))
+
+1. **`PREFILL_REQ` (`0x08`) `req_flags` & optional `dflash_tap_mask`:**
+   * `REQ_GLOBAL_ONLY = 1 << 0`: v1 behavior (13 global layers `[0, P)` only; P100 runs `tail = 2048`).
+   * `REQ_INCLUDE_SWA = 1 << 2`: worker additionally streams the final `min(P, swa_window)` tokens `[swa_beg, P)` (where `swa_beg = (P > swa_window) ? (P - swa_window) : 0`, `swa_window = 2048`) of all **39 SWA layers**.
+   * `REQ_INCLUDE_DFLASH = 1 << 1`: Decode appends an 8-byte little-endian `uint64_t dflash_tap_mask` immediately **after** `token_ids[prefill_tokens]` (so `payload_len = 24 + 4*P + 8` when `REQ_INCLUDE_DFLASH` is set, and exact v1 `24 + 4*P` when clear). Bit `l` in `dflash_tap_mask` is set iff target layer `l` is in `GlConfig::df_target_layers` (e.g. 5 bits set for DFlash-2).
+   * Recommended v2 Decode delegation split: **`prefill_tokens = N - 1`, `tail = 1`** (single final token run locally on 2× P100 in `~60–80 ms` to produce exact logits + final KV/DFlash step!).
+
+2. **`SESSION_INIT` (`0x01`) capability echo in `Header::flags`:**
+   * Worker sets `Header::flags` on `MSG_SESSION_INIT`:
+     * `FLAG_GLOBAL_ATTN (1 << 0)`: global layers will be streamed (always `1`).
+     * `FLAG_SWA_INCLUDED (1 << 5)`: worker accepted `REQ_INCLUDE_SWA` and will stream all 39 SWA layers' `[swa_beg, P)` KV.
+     * `FLAG_IS_DFLASH (1 << 3)`: worker accepted `REQ_INCLUDE_DFLASH` (`dflash_tap_mask != 0`) and will stream DFlash tap slices for every bit set in `dflash_tap_mask`.
+   * **Graceful interoperability:** A v2 Decode client talking to an older v1 worker sees `FLAG_SWA_INCLUDED == 0` in `SESSION_INIT.flags` and can abort/retry with v1 (`tail = 2048`) or fall back locally; a v1 Decode client talking to a v2 worker sends `REQ_GLOBAL_ONLY` and gets exact v1 behavior.
+
+3. **SWA Layer `KV_SLICE` (`0x02`) & `LAYER_DONE` (`0x03`) frames (`39` layers, `78 MiB` total):**
+   * For every SWA layer `l` (`((global_layer_mask >> l) & 1) == 0`), after layer `l` finishes on the worker:
+     * Emit `MSG_KV_SLICE` frame(s) covering `[swa_beg, P)` with:
+       * `flags = 0` (`FLAG_GLOBAL_ATTN == 0`, `FLAG_IS_DFLASH == 0`)
+       * `layer_idx = l`
+       * `dtype = DTYPE_FP16 (0)` (**always FP16** regardless of `preferred_dtype`, matching `GlEngine`'s FP16 SWA ring buffers for zero dequant kernel and exact parity!)
+       * `kv_layout = LAYOUT_HEAD_SPLIT_K_THEN_V (0)` (`[K_h0][V_h0][K_h1][V_h1]`, `T × 1024 B`, `2.0 MiB` per `T = 2048` layer)
+       * `token_start = ts`, `token_end = te` (absolute prompt positions in `[swa_beg, P)`, post-`k_norm` + NORM RoPE at exact absolute positions)
+     * Followed by `MSG_LAYER_DONE` with `flags = 0`, `layer_idx = l`.
+   * **P100 ingest (`GlEngine::ingest_swa_kv`):** Direct `cudaMemcpyAsync` H2D of head `d ∈ {0, 1}` K and V straight into `g[d].swa_k[si]` / `g[d].swa_v[si]` at ring slots `pos & (swa_cap - 1)` (at most 2 contiguous segments if `(ts & (swa_cap - 1)) + T > swa_cap` — identical wrap logic to `GlEngine::copy_swa_state`). Zero GPU kernels, zero extra VRAM!
+
+4. **DFlash-2 Tap `KV_SLICE` (`0x02`) frames (`5` layers, `130 MiB` total):**
+   * **CRITICAL capture point (verified against [src/gl_engine.cu](../src/gl_engine.cu#L1657-L1660)):** `GlEngine` captures `G.df_tap` for target layer `l` from `G.resid` **BEFORE layer `l` executes** (i.e., the *input* residual entering layer `l` = post-layer output of layer `l - 1`, or unit-RMSNormed `token_embd` if `l == 0`).
+   * For every layer `l` with `(dflash_tap_mask >> l) & 1 != 0`:
+     * Worker captures `h_resid[swa_beg .. P)` (`T = P - swa_beg ≤ 2048`, FP16 `[T, D]`) right before running layer `l`, and streams it in slices of `T_tap ≤ 256` tokens (`256 × 6656 × 2 B = 3.25 MiB` per frame, safe inside small `ACK_CREDITS` windows!) with:
+       * `msg_type = MSG_KV_SLICE`
+       * `flags = FLAG_IS_DFLASH (1 << 3)`
+       * `layer_idx = l`
+       * `dtype = DTYPE_FP16 (0)`
+       * `kv_layout = 0` (row-major `[T, D]` FP16, `payload_len = T × D × 2`)
+       * `token_start = ts`, `token_end = te` (absolute prompt positions in `[swa_beg, P)`)
+     * Note: No separate `LAYER_DONE` is emitted for DFlash taps (they accompany the target layer `l` whose `LAYER_DONE` still fires normally; Decode tracks `[swa_beg, P)` coverage per tap bit before calling `df_inject`).
+   * **P100 ingest (`GlEngine::ingest_dflash_tap` + `finalize_dflash_taps`):**
+     * Reuses existing `G.df_tap` (`[max_batch=2048, df_n_taps * D]` FP32 — **zero extra VRAM!**): upload `[T, D]` FP16 slice and unpack FP16→FP32 into `G.df_tap[(pos - swa_beg), tidx * D + d]` on both GPUs.
+     * After `DRAIN_DONE` (once all tap layers cover `[swa_beg, P)`), call existing `df_inject(P - swa_beg, swa_beg, nullptr, nullptr, 0)` on 2× P100 (`~0.15 s`) to populate all 5 `G.df_swa_k/v` rings identically to local prefill!
+
+5. **P100 Decode-Side Implementation Checklist:**
+   * `GlEngine`: add `ingest_swa_kv(...)`, `ingest_dflash_tap(...)`, `finalize_dflash_taps(int swa_beg, int count, std::string& err)`, and `dflash_tap_mask() const` (bitmask of `cfg.df_target_layers`).
+   * `RemotePrefillClient`:
+     * When `--prefill-tail < 2048` (e.g. default `tail = 1` in v2), set `REQ_INCLUDE_SWA` (and `REQ_INCLUDE_DFLASH` + append `dflash_tap_mask` if `eng.has_dflash()`).
+     * Check `SESSION_INIT.flags` for `FLAG_SWA_INCLUDED` (and `FLAG_IS_DFLASH` when requested); if talking to a v1 worker that doesn't echo `FLAG_SWA_INCLUDED`, gracefully fall back to v1 `tail = 2048` or local prefill.
+     * Route incoming `MSG_KV_SLICE` by `hdr.flags`:
+       * `(flags & FLAG_IS_DFLASH)` → `eng.ingest_dflash_tap(...)` (track `[swa_beg, P)` coverage per tap layer)
+       * `(flags & FLAG_GLOBAL_ATTN)` → `eng.ingest_global_kv(...)` (track `[0, P)` coverage per global layer)
+       * else → `eng.ingest_swa_kv(...)` (track `[swa_beg, P)` coverage per SWA layer)
+     * On `DRAIN_DONE`, verify complete coverage of all 13 global layers (`[0, P)`), all 39 SWA layers (`[swa_beg, P)`), and all requested DFlash tap layers (`[swa_beg, P)`), call `eng.sync_kv_ingest()` + `eng.finalize_dflash_taps(swa_beg, P - swa_beg)`, then run local `GlEngine::prefill` on the final `tail = 1` token!
+   * `duet-server`: lower default `--prefill-tail` to `1` (keep `--prefill-tail 2048` as v1 fallback) and `--prefill-min-tokens` can drop to `4096`.
+   * **Wire overhead:** `78 MiB` (SWA) + `130 MiB` (DFlash taps) = **`208 MiB` constant** (`1.8 s` on 1 Gbps LAN, 100% pipelined behind 3070 Ti compute across 52 layers) → cuts P100 local tail from **`6.35–10.71 s` → `~0.25 s`**!
