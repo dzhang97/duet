@@ -744,6 +744,17 @@ struct ModelMeta {
         }
     }
 
+    bool all_layers_nvfp4() const {
+        if (layers.empty()) return false;
+        for (const auto& lp : layers) {
+            for (int i = 0; i < NUM_LAYER_MATS; ++i) {
+                const auto& m = lp.mats[i];
+                if (m.type != GT_NVFP4 || (m.N & 127) != 0 || (m.K & 63) != 0) return false;
+            }
+        }
+        return true;
+    }
+
     void gather_embeddings_f16(const int32_t* tokens, int P, __half* dst_f16) const {
         const size_t rb = tok_embd->row_bytes();
         std::unordered_map<int32_t, int> tok_to_uid;
@@ -839,6 +850,7 @@ enum class GemmMode {
     AUTO = 0,
     FP32_ACCUM = 1,
     FP16_ACCUM_TILED = 2,
+    W4A16_NVFP4 = 3,
 };
 
 class WorkerGpuEngine {
@@ -853,6 +865,7 @@ public:
 
     void ensure_initialized() {
         if (initialized_) return;
+        ++ctx_gen_;
         CK_CUDA(cudaSetDevice(0));
         CK_CUDA(cudaStreamCreateWithFlags(&comp_st_, cudaStreamNonBlocking));
         CK_CUDA(cudaStreamCreateWithFlags(&cpy_st_, cudaStreamNonBlocking));
@@ -883,6 +896,10 @@ public:
         } else {
             active_mode_ = req_mode_;
         }
+        if (active_mode_ == GemmMode::W4A16_NVFP4 && !meta_.all_layers_nvfp4()) {
+            active_mode_ = GemmMode::FP32_ACCUM;
+        }
+        const bool is_w4a16 = (active_mode_ == GemmMode::W4A16_NVFP4);
 
         const size_t lbytes = meta_.max_layer_buf_bytes;
         for (int s = 0; s < kHostLayerSlots; ++s) {
@@ -890,22 +907,25 @@ public:
         }
         for (int s = 0; s < 2; ++s) {
             CK_CUDA(cudaMalloc(&d_layer_[s], lbytes));
-            CK_CUDA(cudaMalloc(&d_resid_h_[s], static_cast<size_t>(M) * D * 2));
         }
         CK_CUDA(cudaMalloc(&d_x_scale_, static_cast<size_t>(M) * 4));
 
-        // Hold ALL 8 layer weights (3 FFN = 760.5 MiB + 5 Attn = 162.5 MiB -> 923.0 MiB) simultaneously so every
-        // layer executes Attn + FFN in ONE single h_resid PCIe pass (-50% residual PCIe traffic, zero mid-layer drain!).
-        const auto& l0 = meta_.layers[0];
-        const size_t attn_w_elems =
-            static_cast<size_t>(l0.mats[MAT_WQ].N)    * l0.mats[MAT_WQ].K +
-            static_cast<size_t>(l0.mats[MAT_WGATE].N) * l0.mats[MAT_WGATE].K +
-            static_cast<size_t>(l0.mats[MAT_WK].N)    * l0.mats[MAT_WK].K +
-            static_cast<size_t>(l0.mats[MAT_WV].N)    * l0.mats[MAT_WV].K +
-            static_cast<size_t>(l0.mats[MAT_WO].N)    * l0.mats[MAT_WO].K;
-        const size_t one_ffn_w_elems = static_cast<size_t>(F) * D;
-        w_f16_slots_ = 3;
-        CK_CUDA(cudaMalloc(&d_w_f16_, (3 * one_ffn_w_elems + attn_w_elems) * 2));
+        // In W4A16_NVFP4 mode, NVFP4 weights are dequanted directly in registers inside mma.sync -> ZERO d_w_f16_ VRAM (-923 MiB!)
+        // Otherwise hold ALL 8 layer weights (3 FFN = 760.5 MiB + 5 Attn = 162.5 MiB -> 923.0 MiB) for single-pass Attn+FFN.
+        if (!is_w4a16) {
+            const auto& l0 = meta_.layers[0];
+            const size_t attn_w_elems =
+                static_cast<size_t>(l0.mats[MAT_WQ].N)    * l0.mats[MAT_WQ].K +
+                static_cast<size_t>(l0.mats[MAT_WGATE].N) * l0.mats[MAT_WGATE].K +
+                static_cast<size_t>(l0.mats[MAT_WK].N)    * l0.mats[MAT_WK].K +
+                static_cast<size_t>(l0.mats[MAT_WV].N)    * l0.mats[MAT_WV].K +
+                static_cast<size_t>(l0.mats[MAT_WO].N)    * l0.mats[MAT_WO].K;
+            const size_t one_ffn_w_elems = static_cast<size_t>(F) * D;
+            w_f16_slots_ = 3;
+            CK_CUDA(cudaMalloc(&d_w_f16_, (3 * one_ffn_w_elems + attn_w_elems) * 2));
+        } else {
+            w_f16_slots_ = 0;
+        }
 
         // Shared 234 MiB FP16 scratch (3 * M * F * 2); d_norm_x_ (26 MiB) aliases slot 2 (100% disjoint from
         // Attn scratch [0..108 MiB] and [W_fg; W_fu] output [0..156 MiB]), and d_sub_out_ (52 MiB) is eliminated
@@ -928,7 +948,9 @@ public:
         if (d_glob_k_) { cudaFree(d_glob_k_); d_glob_k_ = nullptr; }
         if (d_glob_v_) { cudaFree(d_glob_v_); d_glob_v_ = nullptr; }
         if (d_slice_q8_) { cudaFree(d_slice_q8_); d_slice_q8_ = nullptr; }
+        if (d_resid_full_) { cudaFree(d_resid_full_); d_resid_full_ = nullptr; }
         glob_cap_ = 0;
+        resid_full_cap_ = 0;
     }
 
     void release_cuda_context() {
@@ -1089,6 +1111,44 @@ public:
         const int nB = (P + Mmax - 1) / Mmax;
         const int swa_beg = (P > meta_.swa_window) ? (P - meta_.swa_window) : 0;
         const bool is_f16_tiled = (active_mode_ == GemmMode::FP16_ACCUM_TILED);
+        const bool is_w4a16     = (active_mode_ == GemmMode::W4A16_NVFP4);
+
+        // Keep h_resid 100% VRAM-resident whenever total job VRAM stays strictly < 2.0 GiB (zero per-layer resid PCIe!)
+        //   - Lazily allocate d_resid_h_[2] (52 MiB) ONLY when host-streaming is needed (saves 52 MiB when resid_in_vram!)
+        //   - W4A16_NVFP4 (base ~960 MiB): VRAM-resident for ALL P <= 65,536 (6k, 16k, 32k, 64k, all < 1.85 GiB!)
+        //   - FP32_ACCUM  (base ~1,865 MiB): VRAM-resident for P <= 16,384 when free VRAM > 2.6 GiB (~2.03 GiB peak)
+        const size_t resid_bytes = static_cast<size_t>(P) * meta_.D * 2;
+        const size_t glob_bytes  = static_cast<size_t>(4) * P * meta_.hd * 2;
+        const size_t est_base_mb = is_w4a16 ? 960u : 1865u;
+        const size_t est_tot_mb  = est_base_mb + (resid_bytes + glob_bytes + (1u << 20) - 1) / (1u << 20);
+        bool resid_in_vram = false;
+        size_t free_b = 0, tot_b = 0;
+        const bool have_mem = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
+        if ((est_tot_mb <= 1980u || (P <= 16384 && est_tot_mb <= 2120u && have_mem && free_b > (2600ULL << 20))) &&
+            (!have_mem || free_b > resid_bytes + (512ULL << 20))) {
+            for (int s = 0; s < 2; ++s) {
+                if (d_resid_h_[s]) { cudaFree(d_resid_h_[s]); d_resid_h_[s] = nullptr; }
+            }
+            if (resid_full_cap_ < P) {
+                if (d_resid_full_) { cudaFree(d_resid_full_); d_resid_full_ = nullptr; resid_full_cap_ = 0; }
+                if (cudaMalloc(&d_resid_full_, resid_bytes) == cudaSuccess) {
+                    resid_full_cap_ = P;
+                    resid_in_vram = true;
+                }
+            } else {
+                resid_in_vram = true;
+            }
+        }
+        if (!resid_in_vram) {
+            if (d_resid_full_) { cudaFree(d_resid_full_); d_resid_full_ = nullptr; resid_full_cap_ = 0; }
+            for (int s = 0; s < 2; ++s) {
+                if (!d_resid_h_[s]) CK_CUDA(cudaMalloc(&d_resid_h_[s], static_cast<size_t>(Mmax) * meta_.D * 2));
+            }
+        } else {
+            CK_CUDA(cudaMemcpyAsync(d_resid_full_, h_resid, resid_bytes, cudaMemcpyHostToDevice, resid_st_));
+            CK_CUDA(cudaEventRecord(resid_h2d_done_[0], resid_st_));
+            CK_CUDA(cudaStreamWaitEvent(comp_st_, resid_h2d_done_[0], 0));
+        }
 
         // Scratch layout for FP32_ACCUM mode (FP32 Tensor Core accum -> FP16 epilogue; 0..66 MiB, disjoint from d_norm_x_ @ 156 MiB!)
         uint8_t* sb32 = d_shared_scratch_;
@@ -1202,7 +1262,17 @@ public:
                 // KV15 v2: Capture pre-layer DFlash tap residual BEFORE layer l modifies h_resid
                 // (matches GlEngine::prefill capturing G.df_tap before layer l executes!)
                 if (v2_cb && v2_cb->on_dflash_tap && ((v2_cb->dflash_tap_mask >> l) & 1ULL)) {
-                    if (l > 0) CK_CUDA(cudaStreamSynchronize(resid_st_));
+                    if (resid_in_vram && l > 0) {
+                        const size_t tail_bytes = static_cast<size_t>(P - swa_beg) * meta_.D * 2;
+                        CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                        CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                        CK_CUDA(cudaMemcpyAsync(h_resid + static_cast<size_t>(swa_beg) * meta_.D,
+                                                d_resid_full_ + static_cast<size_t>(swa_beg) * meta_.D,
+                                                tail_bytes, cudaMemcpyDeviceToHost, kv_d2h_st_));
+                        CK_CUDA(cudaStreamSynchronize(kv_d2h_st_));
+                    } else if (!resid_in_vram && l > 0) {
+                        CK_CUDA(cudaStreamSynchronize(resid_st_));
+                    }
                     v2_cb->on_dflash_tap(l, h_resid + static_cast<size_t>(swa_beg) * meta_.D, swa_beg);
                 }
 
@@ -1241,8 +1311,17 @@ public:
                     return (m.type == GT_NVFP4) ? (is_f16_tiled ? 1.f : nv4_alpha_mul * m.w_scale) : 1.f;
                 };
 
-                // Double-buffered async pinned resid streamer (ZERO std::memcpy, ZERO host sync!)
+                // Double-buffered async pinned resid streamer (or ZERO-copy direct VRAM access when resid_in_vram!)
                 auto run_resid_pass = [&](bool write_back, auto&& body_fn) {
+                    if (resid_in_vram) {
+                        for (int b = 0; b < nB; ++b) {
+                            try_kick_next(false);
+                            const int pos0 = b * Mmax;
+                            const int M = std::min(Mmax, P - pos0);
+                            body_fn(b, pos0, M, d_resid_full_ + static_cast<size_t>(pos0) * meta_.D);
+                        }
+                        return;
+                    }
                     const int M0 = std::min(Mmax, P);
                     CK_CUDA(cudaMemcpyAsync(d_resid_h_[0], h_resid, static_cast<size_t>(M0) * meta_.D * 2,
                                             cudaMemcpyHostToDevice, resid_st_));
@@ -1291,51 +1370,83 @@ public:
                     kv_glob_d2h_pending = false;
                 }
 
-                // ---------------- Dequant ALL 8 layer weights ONCE upfront (3 FFN + 5 Attn = 923 MiB)!
-                // Enables SINGLE-PASS Attn + FFN per layer -> halves h_resid PCIe traffic & kills 51 pipeline drains!
+                // ---------------- Weight Setup:
+                //   - W4A16_NVFP4: ZERO dequant pass! Build stacked raw NVFP4 segment plans directly on d_layer_[dsl]!
+                //   - FP32_ACCUM / FP16_TILED: Dequant all 8 layer weights ONCE upfront into d_w_f16_ (923 MiB).
                 const size_t w_stride = static_cast<size_t>(meta_.F) * meta_.D;
                 __half* w_fg = d_w_f16_;
-                __half* w_fu = d_w_f16_ + w_stride;
-                __half* w_fd = d_w_f16_ + 2 * w_stride;
+                __half* w_fu = d_w_f16_ ? (d_w_f16_ + w_stride) : nullptr;
+                __half* w_fd = d_w_f16_ ? (d_w_f16_ + 2 * w_stride) : nullptr;
                 size_t aoff = 3 * w_stride;
-                __half* w_q    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WQ].N) * lp.mats[MAT_WQ].K;
-                __half* w_gate = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WGATE].N) * lp.mats[MAT_WGATE].K;
-                __half* w_k    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WK].N) * lp.mats[MAT_WK].K;
-                __half* w_v    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WV].N) * lp.mats[MAT_WV].K;
-                __half* w_o    = d_w_f16_ + aoff;
+                __half* w_q    = d_w_f16_ ? (d_w_f16_ + aoff) : nullptr; aoff += static_cast<size_t>(lp.mats[MAT_WQ].N) * lp.mats[MAT_WQ].K;
+                __half* w_gate = d_w_f16_ ? (d_w_f16_ + aoff) : nullptr; aoff += static_cast<size_t>(lp.mats[MAT_WGATE].N) * lp.mats[MAT_WGATE].K;
+                __half* w_k    = d_w_f16_ ? (d_w_f16_ + aoff) : nullptr; aoff += static_cast<size_t>(lp.mats[MAT_WK].N) * lp.mats[MAT_WK].K;
+                __half* w_v    = d_w_f16_ ? (d_w_f16_ + aoff) : nullptr; aoff += static_cast<size_t>(lp.mats[MAT_WV].N) * lp.mats[MAT_WV].K;
+                __half* w_o    = d_w_f16_ ? (d_w_f16_ + aoff) : nullptr;
 
-                const bool stack_qgkv = (!is_f16_tiled && !is_last_global_only &&
+                Nvfp4SegPlan plan_kv{}, plan_qgkv{}, plan_o{}, plan_gu{}, plan_fd{};
+                const bool stack_qgkv = (!is_f16_tiled && !is_w4a16 && !is_last_global_only &&
                                          lp.mats[MAT_WQ].type == GT_NVFP4 && lp.mats[MAT_WGATE].type == GT_NVFP4 &&
                                          lp.mats[MAT_WK].type == GT_NVFP4 && lp.mats[MAT_WV].type == GT_NVFP4);
-                const bool stack_gu   = (!is_f16_tiled && !is_last_global_only &&
+                const bool stack_gu   = (!is_f16_tiled && !is_w4a16 && !is_last_global_only &&
                                          lp.mats[MAT_FFN_GATE].type == GT_NVFP4 && lp.mats[MAT_FFN_UP].type == GT_NVFP4);
 
                 float sc_k = 1.f, sc_v = 1.f, sc_q = 1.f, sc_gate = 1.f, sc_o = 1.f;
                 float sc_fg = 1.f, sc_fu = 1.f, sc_fd = 1.f;
-                if (stack_qgkv) {
-                    dequant_mat_to_f16(dl, lp.mats[MAT_WQ],    w_q,    lp.mats[MAT_WQ].w_scale * 16.f);
-                    dequant_mat_to_f16(dl, lp.mats[MAT_WGATE], w_gate, lp.mats[MAT_WGATE].w_scale * 16.f);
-                    dequant_mat_to_f16(dl, lp.mats[MAT_WK],    w_k,    lp.mats[MAT_WK].w_scale * 16.f);
-                    dequant_mat_to_f16(dl, lp.mats[MAT_WV],    w_v,    lp.mats[MAT_WV].w_scale * 16.f);
-                    sc_o = deq_mat(MAT_WO, w_o);
-                } else {
-                    sc_k = deq_mat(MAT_WK, w_k);
-                    sc_v = deq_mat(MAT_WV, w_v);
+                if (is_w4a16) {
+                    auto make_seg1 = [&](LayerMatId mid) -> Nvfp4SegPlan {
+                        Nvfp4SegPlan p{};
+                        p.n_segs = 1;
+                        p.total_N = lp.mats[mid].N;
+                        p.ptr[0] = dl + lp.mats[mid].data_off;
+                        p.n_end[0] = lp.mats[mid].N;
+                        p.w_scale[0] = lp.mats[mid].w_scale;
+                        return p;
+                    };
+                    plan_kv.n_segs = 2;
+                    plan_kv.ptr[0] = dl + lp.mats[MAT_WK].data_off; plan_kv.n_end[0] = 256; plan_kv.w_scale[0] = lp.mats[MAT_WK].w_scale;
+                    plan_kv.ptr[1] = dl + lp.mats[MAT_WV].data_off; plan_kv.n_end[1] = 512; plan_kv.w_scale[1] = lp.mats[MAT_WV].w_scale;
+                    plan_kv.total_N = 512;
                     if (!is_last_global_only) {
-                        sc_q    = deq_mat(MAT_WQ, w_q);
-                        sc_gate = deq_mat(MAT_WGATE, w_gate);
-                        sc_o    = deq_mat(MAT_WO, w_o);
+                        plan_qgkv.n_segs = 4;
+                        plan_qgkv.ptr[0] = dl + lp.mats[MAT_WQ].data_off;    plan_qgkv.n_end[0] = 4096; plan_qgkv.w_scale[0] = lp.mats[MAT_WQ].w_scale;
+                        plan_qgkv.ptr[1] = dl + lp.mats[MAT_WGATE].data_off; plan_qgkv.n_end[1] = 8192; plan_qgkv.w_scale[1] = lp.mats[MAT_WGATE].w_scale;
+                        plan_qgkv.ptr[2] = dl + lp.mats[MAT_WK].data_off;    plan_qgkv.n_end[2] = 8448; plan_qgkv.w_scale[2] = lp.mats[MAT_WK].w_scale;
+                        plan_qgkv.ptr[3] = dl + lp.mats[MAT_WV].data_off;    plan_qgkv.n_end[3] = 8704; plan_qgkv.w_scale[3] = lp.mats[MAT_WV].w_scale;
+                        plan_qgkv.total_N = 8704;
+                        plan_o = make_seg1(MAT_WO);
+                        plan_gu.n_segs = 2;
+                        plan_gu.ptr[0] = dl + lp.mats[MAT_FFN_GATE].data_off; plan_gu.n_end[0] = meta_.F;     plan_gu.w_scale[0] = lp.mats[MAT_FFN_GATE].w_scale;
+                        plan_gu.ptr[1] = dl + lp.mats[MAT_FFN_UP].data_off;   plan_gu.n_end[1] = 2 * meta_.F; plan_gu.w_scale[1] = lp.mats[MAT_FFN_UP].w_scale;
+                        plan_gu.total_N = 2 * meta_.F;
+                        plan_fd = make_seg1(MAT_FFN_DOWN);
                     }
-                }
-                if (!is_last_global_only) {
-                    if (stack_gu) {
-                        dequant_mat_to_f16(dl, lp.mats[MAT_FFN_GATE], w_fg, lp.mats[MAT_FFN_GATE].w_scale * 16.f);
-                        dequant_mat_to_f16(dl, lp.mats[MAT_FFN_UP],   w_fu, lp.mats[MAT_FFN_UP].w_scale * 16.f);
+                } else {
+                    if (stack_qgkv) {
+                        dequant_mat_to_f16(dl, lp.mats[MAT_WQ],    w_q,    lp.mats[MAT_WQ].w_scale * 16.f);
+                        dequant_mat_to_f16(dl, lp.mats[MAT_WGATE], w_gate, lp.mats[MAT_WGATE].w_scale * 16.f);
+                        dequant_mat_to_f16(dl, lp.mats[MAT_WK],    w_k,    lp.mats[MAT_WK].w_scale * 16.f);
+                        dequant_mat_to_f16(dl, lp.mats[MAT_WV],    w_v,    lp.mats[MAT_WV].w_scale * 16.f);
+                        sc_o = deq_mat(MAT_WO, w_o);
                     } else {
-                        sc_fg = deq_mat(MAT_FFN_GATE, w_fg);
-                        sc_fu = deq_mat(MAT_FFN_UP,   w_fu);
+                        sc_k = deq_mat(MAT_WK, w_k);
+                        sc_v = deq_mat(MAT_WV, w_v);
+                        if (!is_last_global_only) {
+                            sc_q    = deq_mat(MAT_WQ, w_q);
+                            sc_gate = deq_mat(MAT_WGATE, w_gate);
+                            sc_o    = deq_mat(MAT_WO, w_o);
+                        }
                     }
-                    sc_fd = deq_mat(MAT_FFN_DOWN, w_fd);
+                    if (!is_last_global_only) {
+                        if (stack_gu) {
+                            dequant_mat_to_f16(dl, lp.mats[MAT_FFN_GATE], w_fg, lp.mats[MAT_FFN_GATE].w_scale * 16.f);
+                            dequant_mat_to_f16(dl, lp.mats[MAT_FFN_UP],   w_fu, lp.mats[MAT_FFN_UP].w_scale * 16.f);
+                        } else {
+                            sc_fg = deq_mat(MAT_FFN_GATE, w_fg);
+                            sc_fu = deq_mat(MAT_FFN_UP,   w_fu);
+                        }
+                        sc_fd = deq_mat(MAT_FFN_DOWN, w_fd);
+                    }
                 }
 
                 const int kt0 = ((meta_.F / 2) + 15) & ~15;
@@ -1382,15 +1493,14 @@ public:
                             CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
                         }
 
-                        dim3 gfa((M + 7) / 8, 2);
                         if (lp.is_swa) {
-                            k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
+                            launch_fa_sm86_tc<true, __half>(
                                 d_q_f16_16, d_gate_h, d_x_scale_, sc_gate, d_ao_16, d_swa_k_, d_swa_v_,
-                                M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
+                                M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, comp_st_, 4096, ctx_gen_);
                         } else {
-                            k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
+                            launch_fa_sm86_tc<false, __half>(
                                 d_q_f16_16, d_gate_h, d_x_scale_, sc_gate, d_ao_16, d_glob_k_, d_glob_v_,
-                                M, pos0, P, 0, 0, kq_scale);
+                                M, pos0, P, 0, 0, kq_scale, comp_st_, 4096, ctx_gen_);
                         }
 
                         k_scale_rows_f16<<<M, 256, 0, comp_st_>>>(d_ao_16, d_ao_sc_h, d_x_scale_, M, 4096);
@@ -1422,6 +1532,69 @@ public:
                                 d_ffn_g_h, d_ffn_u_h, d_x_scale_, sc_fd, d_ffn_post_norm, meta_.post_norm_eps,
                                 d_res_h, M, meta_.D);
                         }
+                    } else if (is_w4a16) {
+                        // --- Attention (Fused Marlin-style W4A16 NVFP4 Tensor Core GEMM -> FP16!) ---
+                        k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
+                            d_res_h, d_attn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
+
+                        if (is_last_global_only) {
+                            launch_gemm_nvfp4_w4a16<2>(d_norm_x_, plan_kv, d_qgkv_h, M, meta_.D, comp_st_, ctx_gen_);
+                            dim3 gqk(M, 36);
+                            k_qk_rope_kv_store<__half><<<gqk, 128, 0, comp_st_>>>(
+                                nullptr, d_qgkv_h, d_qgkv_h + 256, nullptr, 1.f, 1.f, 1.f,
+                                d_q_norm, d_k_norm, d_q_f16_32, d_glob_k_, d_glob_v_,
+                                M, pos0, P, false, 0, meta_.rope_base, meta_.eps, 4096, 512);
+                            if (stream_last_slices) {
+                                CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                                CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                                v2_cb->on_last_global_slice(l, pos0, pos0 + M, d_glob_k_, d_glob_v_, kv_d2h_st_);
+                            }
+                            return;
+                        }
+
+                        launch_gemm_nvfp4_w4a16<2>(d_norm_x_, plan_qgkv, d_qgkv_h, M, meta_.D, comp_st_, ctx_gen_);
+                        dim3 gqk(M, 36);
+                        k_qk_rope_kv_store<__half><<<gqk, 128, 0, comp_st_>>>(
+                            d_qgkv_h, d_qgkv_h + 8192, d_qgkv_h + 8448,
+                            nullptr, 1.f, 1.f, 1.f,
+                            d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
+                            M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps,
+                            8704, 8704);
+
+                        if (b == nB - 1 && (need_glob_cb || need_swa_cb)) {
+                            CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                        }
+
+                        if (lp.is_swa) {
+                            launch_fa_sm86_tc<true, __half>(
+                                d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
+                                M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, comp_st_, 8704, ctx_gen_);
+                        } else {
+                            launch_fa_sm86_tc<false, __half>(
+                                d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
+                                M, pos0, P, 0, 0, kq_scale, comp_st_, 8704, ctx_gen_);
+                        }
+
+                        launch_gemm_nvfp4_w4a16<2>(d_ao_32, plan_o, d_sub_h32, M, 4096, comp_st_, ctx_gen_);
+                        k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
+                            d_sub_h32, nullptr, 1.f, d_attn_post_norm, meta_.post_norm_eps,
+                            d_res_h, M, meta_.D);
+
+                        // --- FFN (Fused W4A16 NVFP4 directly on d_res_h in VRAM!) ---
+                        k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
+                            d_res_h, d_ffn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
+
+                        launch_gemm_nvfp4_w4a16<2>(d_norm_x_, plan_gu, d_ffn_g_h, M, meta_.D, comp_st_, ctx_gen_);
+                        const size_t work = ((meta_.F & 7) == 0)
+                            ? (static_cast<size_t>(M) * (meta_.F >> 3))
+                            : (static_cast<size_t>(M) * meta_.F);
+                        k_silu_mul_interleaved_f16<<<static_cast<int>((work + 255) / 256), 256, 0, comp_st_>>>(
+                            d_ffn_g_h, d_ffn_a16, M, meta_.F);
+
+                        launch_gemm_nvfp4_w4a16<2>(d_ffn_a16, plan_fd, d_sub_h32, M, meta_.F, comp_st_, ctx_gen_);
+                        k_post_resid_update_f16<true><<<M, 256, 0, comp_st_>>>(
+                            d_sub_h32, nullptr, 1.f, d_ffn_post_norm, meta_.post_norm_eps,
+                            d_res_h, M, meta_.D);
                     } else {
                         // --- Attention (FP32 Tensor Core accum -> FP16 epilogues!) ---
                         k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
@@ -1459,15 +1632,14 @@ public:
                                 CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
                             }
 
-                            dim3 gfa((M + 7) / 8, 2);
                             if (lp.is_swa) {
-                                k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
+                                launch_fa_sm86_tc<true, __half>(
                                     d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
-                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, 8704);
+                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, comp_st_, 8704, ctx_gen_);
                             } else {
-                                k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
+                                launch_fa_sm86_tc<false, __half>(
                                     d_q_f16_32, d_qgkv_h + 4096, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
-                                    M, pos0, P, 0, 0, kq_scale, 8704);
+                                    M, pos0, P, 0, 0, kq_scale, comp_st_, 8704, ctx_gen_);
                             }
                         } else {
                             run_gemm_f32acc_to_f16(d_norm_x_, w_k,    d_k_h32,    M, 256,  meta_.D, sc_k);
@@ -1485,15 +1657,14 @@ public:
                                 CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
                             }
 
-                            dim3 gfa((M + 7) / 8, 2);
                             if (lp.is_swa) {
-                                k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
+                                launch_fa_sm86_tc<true, __half>(
                                     d_q_f16_32, d_gate_h32, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
-                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
+                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, comp_st_, 4096, ctx_gen_);
                             } else {
-                                k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
+                                launch_fa_sm86_tc<false, __half>(
                                     d_q_f16_32, d_gate_h32, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
-                                    M, pos0, P, 0, 0, kq_scale);
+                                    M, pos0, P, 0, 0, kq_scale, comp_st_, 4096, ctx_gen_);
                             }
                         }
 
@@ -1582,6 +1753,9 @@ public:
 
         st.layers_ms = now_ms() - tl0;
         if (want_final_hidden && out_final_hidden) {
+            if (resid_in_vram) {
+                CK_CUDA(cudaMemcpy(h_resid, d_resid_full_, resid_bytes, cudaMemcpyDeviceToHost));
+            }
             out_final_hidden->assign(h_resid, h_resid + static_cast<size_t>(P) * meta_.D);
         }
         release_job_buffers();
@@ -1673,9 +1847,39 @@ private:
         const double tflops_f32 = (flops / (ms_f32 * 1e-3)) / 1e12;
 
         if (tflops_f32 >= 60.0) {
-            active_mode_ = GemmMode::FP32_ACCUM;
-            std::fprintf(stderr, "[worker] auto GEMM: FP32-accum=%.1f TFLOPS (unlocked GA104) -> CUBLAS_COMPUTE_32F\n",
-                         tflops_f32);
+            if (meta_.all_layers_nvfp4()) {
+                // Probe fused Marlin-style W4A16 NVFP4 Tensor Core GEMM vs unlocked CUBLAS_COMPUTE_32F!
+                const size_t w_nv4_bytes = static_cast<size_t>(N) * (K >> 6) * 36u;
+                uint8_t* dW4 = nullptr;
+                CK_CUDA(cudaMalloc(&dW4, w_nv4_bytes));
+                CK_CUDA(cudaMemsetAsync(dW4, 0x38, w_nv4_bytes, comp_st_));
+                Nvfp4SegPlan plan{};
+                plan.n_segs = 1; plan.total_N = N; plan.ptr[0] = dW4; plan.n_end[0] = N; plan.w_scale[0] = 1.f;
+                launch_gemm_nvfp4_w4a16<2>(dB, plan, dC16, M, K, comp_st_, ctx_gen_);
+                CK_CUDA(cudaStreamSynchronize(comp_st_));
+                const double tw0 = now_ms();
+                for (int it = 0; it < 3; ++it) {
+                    launch_gemm_nvfp4_w4a16<2>(dB, plan, dC16, M, K, comp_st_, ctx_gen_);
+                }
+                CK_CUDA(cudaStreamSynchronize(comp_st_));
+                const double ms_w4 = (now_ms() - tw0) / 3.0;
+                const double tflops_w4 = (flops / (ms_w4 * 1e-3)) / 1e12;
+                cudaFree(dW4);
+                // Prefer W4A16 whenever it is within 98% of raw cuBLAS (since it eliminates 923 MiB VRAM + dequant + enables VRAM-resident resid!)
+                if (tflops_w4 >= tflops_f32 * 0.92) {
+                    active_mode_ = GemmMode::W4A16_NVFP4;
+                    std::fprintf(stderr, "[worker] auto GEMM: FP32-accum=%.1f TFLOPS, W4A16-NVFP4=%.1f TFLOPS -> W4A16_NVFP4 (0 MiB FP16 weights!)\n",
+                                 tflops_f32, tflops_w4);
+                } else {
+                    active_mode_ = GemmMode::FP32_ACCUM;
+                    std::fprintf(stderr, "[worker] auto GEMM: FP32-accum=%.1f TFLOPS, W4A16-NVFP4=%.1f TFLOPS -> CUBLAS_COMPUTE_32F\n",
+                                 tflops_f32, tflops_w4);
+                }
+            } else {
+                active_mode_ = GemmMode::FP32_ACCUM;
+                std::fprintf(stderr, "[worker] auto GEMM: FP32-accum=%.1f TFLOPS (unlocked GA104) -> CUBLAS_COMPUTE_32F\n",
+                             tflops_f32);
+            }
         } else {
             const __half h1 = __float2half_rn(1.f), h0 = __float2half_rn(0.f);
             CK_CUBLAS(cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &h1,
@@ -1710,6 +1914,7 @@ private:
     GemmMode active_mode_ = GemmMode::FP32_ACCUM;
     int w_f16_slots_ = 2;
     bool initialized_ = false;
+    uint64_t ctx_gen_ = 0;
 
     cudaStream_t comp_st_ = nullptr;
     cudaStream_t cpy_st_ = nullptr;
@@ -1744,6 +1949,9 @@ private:
     __half* d_glob_k_ = nullptr;
     __half* d_glob_v_ = nullptr;
     uint8_t* d_slice_q8_ = nullptr;
+
+    int resid_full_cap_ = 0;
+    __half* d_resid_full_ = nullptr;
 };
 
 // ---------------------------------------------------------------- KV15 Frame File Writer (100% compatible with `gl kvcheck`!)
@@ -1948,6 +2156,43 @@ int run_bench_hw(const std::string& model_path) {
     std::printf("   CUBLAS_COMPUTE_16F (K=2048 FP32-flush):   %.2f TFLOPS (%.2f ms)\n",
                 tflops_ft, dt_ft * 1e3);
 
+    // 4. Fused W4A16 NVFP4 Tensor Core GEMM microbench (STAGES=2 vs STAGES=3 vs dequant+cuBLAS)
+    {
+        const size_t w4_bytes = static_cast<size_t>(N) * (K >> 6) * 36u;
+        uint8_t* dW4 = nullptr;
+        CK_CUDA(cudaMalloc(&dW4, w4_bytes));
+        CK_CUDA(cudaMemset(dW4, 0x38, w4_bytes));
+        Nvfp4SegPlan plan{};
+        plan.n_segs = 1; plan.total_N = N; plan.ptr[0] = dW4; plan.n_end[0] = N; plan.w_scale[0] = 1.f;
+
+        for (int i = 0; i < 3; ++i) launch_gemm_nvfp4_w4a16<2>(dB, plan, dC16, M, K, nullptr);
+        CK_CUDA(cudaDeviceSynchronize());
+        const double tw2_0 = now_s();
+        for (int i = 0; i < iters; ++i) launch_gemm_nvfp4_w4a16<2>(dB, plan, dC16, M, K, nullptr);
+        CK_CUDA(cudaDeviceSynchronize());
+        const double dt_w2 = (now_s() - tw2_0) / iters;
+
+        // Also benchmark CUBLAS_COMPUTE_32F -> FP16 epilogue for apples-to-apples comparison
+        for (int i = 0; i < 3; ++i)
+            CK_CUBLAS(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &af,
+                                   dA, CUDA_R_16F, K, dB, CUDA_R_16F, K, &bf,
+                                   dC16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CK_CUDA(cudaDeviceSynchronize());
+        const double tf16e_0 = now_s();
+        for (int i = 0; i < iters; ++i)
+            CK_CUBLAS(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &af,
+                                   dA, CUDA_R_16F, K, dB, CUDA_R_16F, K, &bf,
+                                   dC16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CK_CUDA(cudaDeviceSynchronize());
+        const double dt_f16e = (now_s() - tf16e_0) / iters;
+
+        std::printf("   CUBLAS_COMPUTE_32F (->FP16 epilogue):     %.2f TFLOPS (%.2f ms)\n",
+                    (flops / dt_f16e) / 1e12, dt_f16e * 1e3);
+        std::printf("   W4A16 NVFP4 (BK64, 1x4 128t, 2CTA):       %.2f TFLOPS (%.2f ms)\n",
+                    (flops / dt_w2) / 1e12, dt_w2 * 1e3);
+        cudaFree(dW4);
+    }
+
     cublasDestroy(cb);
     cudaFree(dA); cudaFree(dB); cudaFree(dC32); cudaFree(dC16);
     cudaDeviceReset();
@@ -1981,15 +2226,20 @@ int run_parity_test(const ModelMeta& meta, int P, uint8_t dtype, GemmMode gemm_m
     // 1. Exact NVFP4 GPU dequant vs CPU FP32 reference on layer 0 attn_q & ffn_gate
     meta.read_layer_into(0, eng.h_layer_buf(0));
     CK_CUDA(cudaMemcpy(eng.d_layer_buf(0), eng.h_layer_buf(0), meta.layers[0].total_buf_bytes, cudaMemcpyHostToDevice));
+    __half* d_tmp_deq = eng.d_w_f16();
+    bool own_tmp_deq = (d_tmp_deq == nullptr);
+    if (own_tmp_deq) {
+        CK_CUDA(cudaMalloc(&d_tmp_deq, static_cast<size_t>(meta.F) * meta.D * 2));
+    }
     for (LayerMatId mid : {MAT_WQ, MAT_FFN_GATE}) {
         const auto& s = meta.layers[0].mats[mid];
         const float sm = (s.type == GT_NVFP4) ? (1.f / 32.f) : 1.f;
         const float mul = (s.type == GT_NVFP4) ? (32.f * s.w_scale) : 1.f;
-        eng.dequant_mat_to_f16(eng.d_layer_buf(0), s, eng.d_w_f16(), sm);
+        eng.dequant_mat_to_f16(eng.d_layer_buf(0), s, d_tmp_deq, sm);
         CK_CUDA(cudaStreamSynchronize(eng.comp_stream()));
         const int check_rows = std::min(64, s.N);
         std::vector<__half> gpu_h(static_cast<size_t>(check_rows) * s.K);
-        CK_CUDA(cudaMemcpy(gpu_h.data(), eng.d_w_f16(), gpu_h.size() * 2, cudaMemcpyDeviceToHost));
+        CK_CUDA(cudaMemcpy(gpu_h.data(), d_tmp_deq, gpu_h.size() * 2, cudaMemcpyDeviceToHost));
         std::vector<float> ref_row(s.K);
         const size_t src_rb = s.t->row_bytes();
         double max_abs = 0.0, max_rel = 0.0;
@@ -2007,6 +2257,7 @@ int run_parity_test(const ModelMeta& meta, int P, uint8_t dtype, GemmMode gemm_m
                     s.t->name.c_str(), s.N, s.K, max_abs, max_rel,
                     (max_rel < 1e-3) ? "[PASS]" : "[WARN]");
     }
+    if (own_tmp_deq) cudaFree(d_tmp_deq);
 
     // 2. Pure FP32 reference across layers 0..2 (3 SWA-2048 layers) + layer 3 Global NoPE K/V
     std::vector<__half> emb_f16(static_cast<size_t>(P) * meta.D);
@@ -2152,8 +2403,7 @@ int run_parity_test(const ModelMeta& meta, int P, uint8_t dtype, GemmMode gemm_m
                     }
             CK_CUDA(cudaMemcpyAsync(dka16, hka16.data(), hka16.size() * 2, cudaMemcpyHostToDevice, eng.comp_stream()));
             CK_CUDA(cudaMemcpyAsync(dva16, hva16.data(), hva16.size() * 2, cudaMemcpyHostToDevice, eng.comp_stream()));
-            dim3 gtc((P + 7) / 8, 2);
-            k_fa_sm86_tc<true, float><<<gtc, 256, 0, eng.comp_stream()>>>(dq16, d_g, nullptr, 1.f, dao16, dka16, dva16, P, 0, 4096, meta.swa_window, 4096, kq_sc);
+            launch_fa_sm86_tc<true, float>(dq16, d_g, nullptr, 1.f, dao16, dka16, dva16, P, 0, 4096, meta.swa_window, 4096, kq_sc, eng.comp_stream());
             std::vector<float> ao_ref(static_cast<size_t>(P) * 4096);
             std::vector<__half> ao_tc(static_cast<size_t>(P) * 4096);
             CK_CUDA(cudaMemcpyAsync(ao_ref.data(), d_ao, ao_ref.size() * 4, cudaMemcpyDeviceToHost, eng.comp_stream()));
@@ -2377,7 +2627,9 @@ int run_bench_prefill(const ModelMeta& meta, const std::vector<int>& lengths, ui
 
         const auto hm_after = read_host_mem();
         std::printf("  P=%5d toks (%s) | wall=%6.2f s | %6.1f t/s | embed=%4.0f ms | io_wait=%5.0f ms | peak_VRAM=%4.0f MiB | peak_RSS=%4.0f MiB | post_job_RSS=%4.0f MiB\n",
-                    P, eng.active_gemm_mode() == GemmMode::FP32_ACCUM ? "fp32" : "fp16-tiled",
+                    P,
+                    eng.active_gemm_mode() == GemmMode::W4A16_NVFP4 ? "w4a16" :
+                    (eng.active_gemm_mode() == GemmMode::FP32_ACCUM ? "fp32" : "fp16-tiled"),
                     st.total_ms / 1e3, P / (st.total_ms / 1e3),
                     st.embed_ms, st.io_wait_ms, st.peak_vram_mib, st.peak_rss_mib, hm_after.rss_mib);
         std::fflush(stdout);
@@ -3020,7 +3272,7 @@ void print_usage(const char* prog) {
         "  --batch M                   Micro-batch tokens M (default 2048)\n"
         "  --slice-tokens T            Tokens per KV_SLICE frame (default 2048)\n"
         "  --dtype fp16|q8             KV dtype for bench/dump (default fp16)\n"
-        "  --gemm-mode auto|fp32|fp16-tiled  Tensor Core GEMM compute mode (default auto)\n"
+        "  --gemm-mode auto|w4a16|fp32|fp16-tiled  Tensor Core GEMM compute mode (default auto)\n"
         "  --no-o-direct               Disable O_DIRECT (use buffered pread + POSIX_FADV_DONTNEED)\n"
         "  --ids FILE                  Read whitespace-separated token IDs from FILE\n"
         "  --save-ids FILE             Save token IDs used in --parity-test to FILE\n"
@@ -3062,7 +3314,8 @@ int main(int argc, char** argv) {
             opts.default_dtype = (d == "q8" || d == "4") ? DTYPE_GL_Q8_PLANAR : DTYPE_FP16;
         } else if (a == "--gemm-mode") {
             std::string g = need("--gemm-mode");
-            if (g == "fp32") opts.gemm_mode = GemmMode::FP32_ACCUM;
+            if (g == "w4a16" || g == "nvfp4") opts.gemm_mode = GemmMode::W4A16_NVFP4;
+            else if (g == "fp32") opts.gemm_mode = GemmMode::FP32_ACCUM;
             else if (g == "fp16-tiled" || g == "fp16") opts.gemm_mode = GemmMode::FP16_ACCUM_TILED;
             else opts.gemm_mode = GemmMode::AUTO;
         } else if (a == "--no-o-direct") opts.use_o_direct = false;

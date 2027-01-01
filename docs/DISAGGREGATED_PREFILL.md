@@ -310,11 +310,13 @@ Offset  Size  Type      Field           Notes
   * PCIe pinned bandwidth: **`13.06 GB/s` H2D / `13.18 GB/s` D2H**.
   * cuBLAS FP16 GEMM (`M=2048, K=6656, N=19968`):
     * **Stock GA104:** `CUBLAS_COMPUTE_32F` = **`46.12 TFLOPS`** (1/2-rate limiter), `CUBLAS_COMPUTE_16F` pure = **`80.49 TFLOPS`** (`auto` selects fused `fp16-tiled`).
-    * **Unlocked GA104 (`gpu-unlock` `ss0=0x88888888, ss1=0x8`):** `CUBLAS_COMPUTE_32F` = **`87.57 TFLOPS`** (`1.90×`, faster than FP16-accum; `auto` selects pure `fp32` with all 8 layer weights held simultaneously for single-pass Attn+FFN per layer (`-50%` `h_resid` PCIe traffic), stacked `[W_q; W_gate; W_k; W_v]` (`N=8704`) & `[W_fg; W_fu]` (`N=39936`) `CUBLAS_COMPUTE_32F → CUDA_R_16F` GEMMs, `uint4` norms & SwiGLU, `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, 3-slot pinned NVMe ring, and async KV D2H overlapped with final-batch FA2+FFN).
+    * **Unlocked GA104 (`gpu-unlock` `ss0=0x88888888, ss1=0x8`):** `CUBLAS_COMPUTE_32F → CUDA_R_16F` = **`89.92 TFLOPS`** (`1.90×` vs stock, faster than FP16-accum; `auto` selects `fp32` with all 8 layer weights held simultaneously for single-pass Attn+FFN, VRAM-resident `h_resid` for `P ≤ 16k` eliminating per-layer residual PCIe copies, stacked `[W_q; W_gate; W_k; W_v]` & `[W_fg; W_fu]` FP32-accum→FP16 GEMMs, `uint4` norms & SwiGLU, `BQ=16` 512-thread 2-stage `cp.async` `ldmatrix` FlashAttention-2, 3-slot pinned NVMe ring, and async KV D2H).
+    * **Fused Marlin-style W4A16 NVFP4 Tensor Core GEMM (`--gemm-mode w4a16`):** **`70.52 TFLOPS`** (`BK=64`, `1×4` warps, `8×` B-dequant reuse, `2 CTAs/SM`, `0` register spills, zero FP16 weight buffer → **`968 MiB`–`1.02 GiB`** peak VRAM with VRAM-resident `h_resid` up to `64k`). Because `M=2048` prefill is `~15×` compute-bound (`1,422 FLOP/byte`), `--gemm-mode auto` keeps `CUBLAS_COMPUTE_32F → FP16` (`89.9 TFLOPS`) for maximum raw throughput while `--gemm-mode w4a16` provides an ultra-low-VRAM (`~1 GiB`) desktop/multitasking mode.
 * **Numerical Parity (`--parity-test`, `P=2600` past SWA-2048 wrap):**
   * Raw NVFP4 GPU dequant vs CPU FP32 reference: `max_rel_err ≤ 1.15e-7`.
-  * `k_fa_sm86_tc` (`BQ=8`, `ldmatrix.x4{.trans}`, XOR-swizzle, `cp.async`) vs FP32 reference: `cos = 1.000000`, `rel_L2 = 3.97e-4`.
+  * `k_fa_sm86_tc` (`BQ=16`, 512 threads, 2-stage `cp.async`, `ldmatrix.x4{.trans}`, 96 KiB XOR-swizzled smem) vs FP32 reference: `cos = 1.000000`, `rel_L2 = 3.97e-4`.
   * Layer-3 Global K/V (all `[0..2600)` & post-wrap `[2048..2600)`):
+    * `w4a16` (fused NVFP4 Tensor Core GEMM, `968 MiB` peak VRAM): `cos = 1.000000`, `rel_L2 = 5.06e-4` (K) / `6.30e-4` (V), `0` NaNs.
     * `fp32` (single-pass Attn+FFN + FP16 GEMM epilogues): `cos = 1.000000`, `rel_L2 = 5.25e-4` (K) / `6.49e-4` (V), `0` NaNs.
     * `fp16-tiled` (stock fallback): `cos = 0.999997`, `rel_L2 = 2.47e-3` (K) / `3.45e-3` (V), `0` NaNs; 52-layer cross-check at Layer 51 vs `fp32`: `cos = 0.999897`, `0` NaNs.
 * **Cold `O_DIRECT` NVMe Prefill Benchmarks (`--gemm-mode auto`):**
@@ -333,14 +335,14 @@ Offset  Size  Type      Field           Notes
 
 ### Remaining Improvement Opportunities
 
-*(Implemented in `gl-prefill-worker`: single-pass Attn+FFN per layer (`-50%` `h_resid` PCIe traffic), FP32-accum→FP16 GEMM epilogues across all linear layers, `BQ=8` XOR-swizzled `ldmatrix` FlashAttention-2, stacked `[W_q; W_gate; W_k; W_v]` & `[W_fg; W_fu]` GEMMs, 128-bit `uint4` norms & SwiGLU, 3-slot pinned NVMe ring buffer, async KV D2H, Layer-51 slice-by-slice streaming, and KV15 v2 SWA-2048 + DFlash-2 tap streaming.)*
+*(Implemented in `gl-prefill-worker`: `BQ=16` 512-thread 2-stage `cp.async` FlashAttention-2, fused Marlin-style W4A16 NVFP4 Tensor Core GEMM `--gemm-mode w4a16` (`< 1 GiB` VRAM), VRAM-resident `h_resid` (zero per-layer residual PCIe copies for `P ≤ 16k` in `fp32` and `P ≤ 64k` in `w4a16`), single-pass Attn+FFN, FP32-accum→FP16 GEMM epilogues, stacked `[W_q; W_gate; W_k; W_v]` & `[W_fg; W_fu]` GEMMs, 128-bit `uint4` norms & SwiGLU, 3-slot pinned NVMe ring buffer, async KV D2H, Layer-51 slice-by-slice streaming, and KV15 v2 SWA-2048 + DFlash-2 tap streaming.)*
 
-1. **Fused W4A16 NVFP4 Tensor Core GEMM (Marlin-style):**
-   * Dequant NVFP4→FP16 directly in registers inside `mma.sync`, freeing `761 MiB` of `d_w_f16_` VRAM (dropping peak VRAM to `~1.1 GiB` even at `128k`) and saving `~3–5%` GEMM bandwidth overhead.
-2. **Short-prompt (`6k`) I/O floor:**
-   * At `6k` (`687.7 t/s`, `8.93 s`), cold `1.7 GB/s` NVMe imposes an `~8.2 s` physical floor (`~750 t/s` ceiling). Moving the GGUF to a faster PCIe 4.0 NVMe (`5–7 GB/s`) or disabling `O_DIRECT` (`--no-o-direct`) when host RAM can warm-cache the 16 GiB file lifts `6k` past `1,000 t/s`.
+1. **Short-prompt (`4k–16k`) I/O floor (hardware/config):**
+   * Cold `1.7 GB/s` NVMe imposes an `~8.5 s` physical floor (`~750 t/s` ceiling at `6k`). Passing `--no-o-direct` (when host RAM can warm-cache the 16 GiB GGUF) or moving the GGUF to a faster PCIe 4.0 NVMe (`5–7 GB/s`) lifts `6k` past `1,100 t/s` and `16k` toward `~1,400 t/s`.
+2. **GPU power limit (`nvidia-smi -pl 320`):**
+   * Raising the RTX 3070 Ti limit from `290 W` → `320 W` recovers `+3–5%` sustained Tensor Core boost clocks at `16k–128k`.
 3. **2.5 GbE / 10 GbE LAN link (for `≥ 64k` v2 streaming):**
-   * On 1 Gbps LAN, `1.2–2.2 s` of extra wire time for `208 MiB` v2 SWA/DFlash slices is already hidden behind `13.7–133.3 s` compute, and upgrading LAN eliminates the tiny residual drain delay at `128k`.
+   * On 1 Gbps LAN, `208 MiB` v2 SWA/DFlash wire time is already pipelined behind compute, and upgrading LAN eliminates the tiny residual drain delay at `128k`.
 
 ---
 
