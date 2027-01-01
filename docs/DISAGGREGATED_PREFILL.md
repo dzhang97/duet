@@ -321,14 +321,15 @@ Offset  Size  Type      Field           Notes
     * `fp16-tiled` (stock fallback): `cos = 0.999997`, `rel_L2 = 2.47e-3` (K) / `3.45e-3` (V), `0` NaNs; 52-layer cross-check at Layer 51 vs `fp32`: `cos = 0.999897`, `0` NaNs.
 * **Cold `O_DIRECT` NVMe Prefill Benchmarks (`--gemm-mode auto`):**
 
-  | Tokens (`P`) | Stock `fp16-tiled` | **Unlocked `fp32` (`cos=1.000000`)** | Unlocked Wall | `embed` | Peak VRAM (`< 2.0 GiB`) | Peak RSS |
+  | Tokens (`P`) | Stock `fp16-tiled` | **Unlocked `fp32` (`cos=1.000000`)** | Unlocked Wall | `embed` | Peak VRAM | Peak RSS |
   |---:|---:|---:|---:|---:|---:|---:|
-  | **6,144 (`6k`)** | 692.5 t/s | **686.5 t/s** *(NVMe floor)* | 8.95 s | 74 ms | 1,920 MiB (`1.88 GiB`) | 1,633 MiB |
-  | **16,384 (`16k`)** | 1,096.5 t/s | **1,252.0 t/s** *(+99% vs stock fp32)* | 13.09 s | 90 ms | 1,928 MiB (`1.88 GiB`) | 1,890 MiB |
-  | **32,768 (`32k`)** | 1,079.3 t/s | **1,249.7 t/s** | 26.22 s | 109 ms | 1,944 MiB (`1.90 GiB`) | 2,098 MiB |
-  | **65,536 (`64k`)** | 980.2 t/s | **1,166.9 t/s** | 56.16 s | 130 ms | 1,976 MiB (`1.93 GiB`) | 2,518 MiB |
-  | **131,072 (`128k`)** | 822.0 t/s | **1,005.2 t/s** *(> 1k t/s @ 128k!)* | 130.39 s | 180 ms | 2,040 MiB (`1.99 GiB`) | 3,355 MiB |
+  | **6,144 (`6k`)** | 692.5 t/s | **680.5 t/s** *(NVMe floor, VRAM-resid)* | 9.03 s | 73 ms | 1,946 MiB (`1.90 GiB`) | 1,650 MiB |
+  | **16,384 (`16k`)** | 1,096.5 t/s | **1,373.6 t/s** *(+118% vs stock fp32, VRAM-resid!)* | 11.93 s | 93 ms | 2,084 MiB (`2.04 GiB`) | 1,908 MiB |
+  | **32,768 (`32k`)** | 1,079.3 t/s | **1,285.4 t/s** | 25.49 s | 101 ms | 1,944 MiB (`1.90 GiB`) | 2,116 MiB |
+  | **65,536 (`64k`)** | 980.2 t/s | **1,217.7 t/s** *(> 1.2k t/s @ 64k!)* | 53.82 s | 128 ms | 1,976 MiB (`1.93 GiB`) | 2,539 MiB |
+  | **131,072 (`128k`)** | 822.0 t/s | **1,069.7 t/s** *(−7.9 s vs BQ=8 FA2!)* | 122.53 s | 174 ms | 2,040 MiB (`1.99 GiB`) | 3,373 MiB |
 
+  * Ultra-low-VRAM `--gemm-mode w4a16` (`cos=1.000000`, VRAM-resident `h_resid` up to `64k`): **`1,085.2 t/s`** (`15.10 s`, **`1,154 MiB` VRAM**) at `16k`; **`1,017.6 t/s`** (`64.41 s`, **`1,826 MiB` VRAM**) at `64k`.
   * Reference `16k` on stock GA104 in `--gemm-mode fp32`: `25.99 s` (`630.4 t/s`), peak VRAM `1,514 MiB`.
   * Post-idle CUDA release (`cudaDeviceReset()`): **`self_VRAM = 0.0 MiB`**, zero resident model weights.
   * Desktop safety & loopback TCP: `ABORT(7=VRAM_INSUFFICIENT)` in `6.58 ms`, `ABORT(8=WORKER_BUSY_GAMING)` in `0.23 ms` (both checked via NVML before creating any CUDA context); live `RemotePrefillClient` v1 (`FP16`, `52.00 MiB`) and live **KV15 v2** (`16,383` tokens `tail=1`, 13 Global + 39 SWA-2048 + 5 DFlash taps = `416.0 MiB` total under `8 MiB` `ACK_CREDITS` window in **`13.03 s` = `1,257.0 t/s`**, `10 ms` TCP tail after Layer 51 slice-by-slice streaming) verified end-to-end.
