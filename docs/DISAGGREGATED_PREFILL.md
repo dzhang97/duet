@@ -422,4 +422,26 @@ In v1 (`REQ_GLOBAL_ONLY`), the 2,048-token local P100 tail costs **`6.35–10.71
        * else → `eng.ingest_swa_kv(...)` (track `[swa_beg, P)` coverage per SWA layer)
      * On `DRAIN_DONE`, verify complete coverage of all 13 global layers (`[0, P)`), all 39 SWA layers (`[swa_beg, P)`), and all requested DFlash tap layers (`[swa_beg, P)`), call `eng.sync_kv_ingest()` + `eng.finalize_dflash_taps(swa_beg, P - swa_beg)`, then run local `GlEngine::prefill` on the final `tail = 1` token!
    * `duet-server`: lower default `--prefill-tail` to `1` (keep `--prefill-tail 2048` as v1 fallback) and `--prefill-min-tokens` can drop to `4096`.
-   * **Wire overhead:** `78 MiB` (SWA) + `130 MiB` (DFlash taps) = **`208 MiB` constant** (`1.8 s` on 1 Gbps LAN, 100% pipelined behind 3070 Ti compute across 52 layers) → cuts P100 local tail from **`6.35–10.71 s` → `~0.25 s`**!
+   * **Wire overhead:** `78 MiB` (SWA) + `130 MiB` (DFlash taps) = **`208 MiB` constant** (`1.8 s` on 1 Gbps LAN, 100% pipelined behind 3070 Ti compute across 52 layers) → cuts P100 local tail from **`6.35–10.71 s` → `~0.13 s`**!
+
+---
+
+## 10. Verified KV15 v2 Cross-Machine End-to-End Results (`tail = 1`, Unlocked 3070 Ti → 2× Tesla P100)
+
+Measured live with `duet-server --ctx 1048576 --dflash ... --prefill-worker 192.168.0.69:19000` (default KV15 v2: `tail=1`, `min_tokens=4096`, `fp16`, `df_mask=0x0004004004004004`, zero extra P100 VRAM):
+
+* **Cross-machine parity (`4,470` tok and `16,292` tok dual-needle prompts: early Global KV needle + trailing SWA-2048 needle):**
+  * **KV15 v2 (`tail = 1`) vs local 2× P100:** **100% bit-for-bit greedy output match** at both `4,470` tok (`64/64` tokens identical) and `16,292` tok (`80/80` tokens identical, recalling both `shard_0055` from remote global KV and `shard_0660` from remote SWA-2048 KV).
+  * **Follow-up cache hit after KV15 v2 prefill:** `cached 16292 / 16314`, `prefilled 22 in 389 ms` (local), verifying SWA + DFlash-2 checkpoint compatibility.
+  * **Long-context needle retrieval:** `7/7` exact across `4.5k`, `6.6k`, `12.0k`, `16.3k`, `31.1k`, `61.9k`, and `123.5k` tokens.
+  * **P100 post-transfer overhead:** constant **`~130 ms`** (`98–102 ms` `finalize_dflash_taps` + `28–30 ms` local `tail = 1`), down **`~50–80×`** from v1's `6.35–10.71 s` local tail!
+
+| Prompt Length | Local 2× P100 | KV15 v1 (`2k` tail) | **KV15 v2 (`tail = 1` + SWA + DFlash)** | E2E Speedup vs Local |
+| ---: | ---: | ---: | ---: | ---: |
+| **4,470 tok** | `13.33 s` (`335.2 t/s`) | *(below 6k cutover)* | **`9.03 s`** (**`494.8 t/s`**: `8.79 s` rem `[df 99 ms]` + `28 ms` tail) | **1.48×** |
+| **6,632 tok** | *(~`20.0 s`)* | *(~`15.2 s`)* | **`8.93 s`** (**`742.8 t/s`**: `8.83 s` rem `[df 98 ms]` + `28 ms` tail) | **~2.24×** |
+| **12,037 tok** | *(~`37.1 s`)* | `15.3 s` (`740 t/s` @ 11.3k) | **`10.52 s`** (**`1,143.9 t/s`**: `10.42 s` rem `[df 98 ms]` + `29 ms` tail) | **~3.53×** |
+| **16,292 tok** | `49.85 s` (`324.1 t/s`) | `19.0 s` (`807 t/s` @ 15.3k) | **`14.02 s`** (**`1,161.9 t/s`**: `13.99 s` rem `[df 101 ms]` + `28 ms` tail) | **3.55×** |
+| **31,127 tok** | *(~`103 s`)* | `32.5 s` (`905 t/s` @ 29.4k) | **`26.19 s`** (**`1,188.3 t/s`**: `26.08 s` rem `[df 102 ms]` + `29 ms` tail) | **~3.93×** |
+| **61,947 tok** | *(~`238 s`)* | `65.1 s` (`902 t/s` @ 58.7k) | **`54.82 s`** (**`1,130.1 t/s`**: `54.63 s` rem `[df 100 ms]` + `29 ms` tail) | **~4.34×** |
+| **123,472 tok** | *(~`550+ s`)* | `147.3 s` (`795 t/s` @ 117k) | **`124.77 s`** (**`989.6 t/s`**: `124.47 s` rem `[df 101 ms]` + `30 ms` tail) | **~4.4×+** |

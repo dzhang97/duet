@@ -90,13 +90,25 @@ public:
         err = "no gpu topk"; return false;
     }
     virtual bool read_logits_row(int, float*, std::string& err) { err = "no gpu topk"; return false; }
-    // Disaggregated prefill KV ingest (supported by Muse Glimmer 1.5)
+    // Disaggregated prefill KV ingest (supported by Muse Glimmer 1.5: KV15 v1 global + v2 SWA/DFlash taps)
     virtual bool can_ingest_global_kv() const { return false; }
+    virtual bool can_ingest_swa_kv() const { return false; }
     virtual uint64_t global_layer_mask() const { return 0; }
+    virtual uint64_t dflash_tap_mask() const { return 0; }
     virtual int num_layers() const { return 0; }
     virtual int swa_window() const { return 0; }
+    virtual int max_dflash_tap_rows() const { return 0; }
     virtual bool ingest_global_kv(int, int, int, uint8_t, uint8_t, const void*, size_t, std::string& err) {
         err = "no remote kv ingest"; return false;
+    }
+    virtual bool ingest_swa_kv(int, int, int, uint8_t, uint8_t, const void*, size_t, std::string& err) {
+        err = "no remote swa kv ingest"; return false;
+    }
+    virtual bool ingest_dflash_tap(int, int, int, uint8_t, const void*, size_t, std::string& err) {
+        err = "no remote dflash tap ingest"; return false;
+    }
+    virtual bool finalize_dflash_taps(int, int, std::string& err) {
+        err = "no remote dflash tap ingest"; return false;
     }
     virtual bool sync_kv_ingest(std::string& err) { err = "no remote kv ingest"; return false; }
     // steering (Q4 with a steering file): the scale for the following calls; steer_key identifies the setting the
@@ -314,12 +326,26 @@ public:
     }
     bool read_logits_row(int row, float* dst, std::string& err) override { return e.read_logits_row(row, dst, err); }
     bool can_ingest_global_kv() const override { return true; }
+    bool can_ingest_swa_kv() const override { return true; }
     uint64_t global_layer_mask() const override { return e.global_layer_mask(); }
+    uint64_t dflash_tap_mask() const override { return e.dflash_tap_mask(); }
     int num_layers() const override { return e.config().n_layer; }
     int swa_window() const override { return e.config().swa_window; }
+    int max_dflash_tap_rows() const override { return e.max_dflash_tap_rows(); }
     bool ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
                           const void* payload, size_t payload_len, std::string& err) override {
         return e.ingest_global_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+    }
+    bool ingest_swa_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                       const void* payload, size_t payload_len, std::string& err) override {
+        return e.ingest_swa_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+    }
+    bool ingest_dflash_tap(int layer_idx, int row_off, int count, uint8_t dtype,
+                           const void* payload, size_t payload_len, std::string& err) override {
+        return e.ingest_dflash_tap(layer_idx, row_off, count, dtype, payload, payload_len, err);
+    }
+    bool finalize_dflash_taps(int swa_beg, int count, std::string& err) override {
+        return e.finalize_dflash_taps(swa_beg, count, err);
     }
     bool sync_kv_ingest(std::string& err) override { return e.sync_kv_ingest(err); }
 };

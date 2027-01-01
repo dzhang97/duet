@@ -566,15 +566,17 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "kvcheck") {
-        // Cross-machine parity check: ingest dumped KV15 global slices for [0, P) + local P100 tail [P, N),
-        // and compare last-token logits against full local P100 prefill on [0, N).
+        // Cross-machine parity check: ingest dumped KV15 v1/v2 slices (global + optional SWA & DFlash-2 taps)
+        // for [0, P) + local P100 tail [P, N), and compare last-token logits (and optional DFlash-2 drafts)
+        // against full local P100 prefill on [0, N).
         if (argc < 5) {
-            std::fprintf(stderr, "usage: gl kvcheck MODEL.gguf IDS.txt KV_DUMP.bin [TAIL=2048] [CTX=32768]\n");
+            std::fprintf(stderr, "usage: gl kvcheck MODEL.gguf IDS.txt KV_DUMP.bin [TAIL=2048] [CTX=32768] [DFLASH.gguf]\n");
             return 2;
         }
         const std::string model = argv[2], ids_path = argv[3], dump_path = argv[4];
-        const int tail = argc > 5 ? std::atoi(argv[5]) : 2048;
+        const int tail = argc > 5 ? std::max(1, std::atoi(argv[5])) : 2048;
         const int ctx  = argc > 6 ? std::atoi(argv[6]) : 32768;
+        const std::string dflash_path = argc > 7 ? argv[7] : "";
         std::vector<int32_t> ids;
         {
             std::ifstream f(ids_path);
@@ -588,22 +590,30 @@ int main(int argc, char** argv) {
         const int N = (int) ids.size();
         const int P = N - tail;
         GlEngine eng;
-        GlOpts o; o.max_ctx = std::max(ctx, N + 64); o.max_batch = 2048; o.graphs = false;
+        GlOpts o; o.max_ctx = std::max(ctx, N + 64); o.max_batch = 2048; o.graphs = false; o.dflash_path = dflash_path;
         std::string err;
         if (!eng.load(model, o, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
         const int V = eng.config().vocab;
+        const int swa_win = eng.config().swa_window;
+        const int swa_beg = (P > swa_win) ? (P - swa_win) : 0;
 
         // 1. Reference full local prefill on [0, N)
         std::vector<float> ref_lg(V), ing_lg(V);
         const double t0 = now_s();
         if (!eng.prefill(ids.data(), N, 0, ref_lg.data(), err)) { std::fprintf(stderr, "local prefill: %s\n", err.c_str()); return 1; }
         const double local_ms = (now_s() - t0) * 1e3;
+        int32_t ref_df_cand[15][16]{}; float ref_df_sc[15][16][16]{};
+        if (eng.has_dflash()) {
+            if (!eng.draft_lattice(eng.last_argmax(), N, ref_df_cand, ref_df_sc, err)) {
+                std::fprintf(stderr, "local dflash: %s\n", err.c_str()); return 1;
+            }
+        }
 
-        // 2. Reset, ingest KV15 frames from KV_DUMP.bin covering [0, P), then local tail [P, N)
+        // 2. Reset, ingest KV15 v1/v2 frames from KV_DUMP.bin covering [0, P), then local tail [P, N)
         eng.reset();
         FILE* f = std::fopen(dump_path.c_str(), "rb");
         if (!f) { std::fprintf(stderr, "cannot open %s\n", dump_path.c_str()); return 1; }
-        int slices = 0;
+        int slices = 0, swa_slices = 0, df_slices = 0;
         std::vector<uint8_t> pl;
         const double t1 = now_s();
         for (;;) {
@@ -620,14 +630,37 @@ int main(int argc, char** argv) {
             }
             if (h.msg_type == kv15::MSG_KV_SLICE) {
                 const int cnt = (int) (h.token_end - h.token_start);
-                if (!eng.ingest_global_kv(h.layer_idx, (int) h.token_start, cnt, h.dtype, h.kv_layout, pl.data(), pl.size(), err)) {
-                    std::fprintf(stderr, "ingest: %s\n", err.c_str()); std::fclose(f); return 1;
+                if (h.flags & kv15::FLAG_IS_DFLASH) {
+                    if (eng.has_dflash()) {
+                        if (!eng.ingest_dflash_tap(h.layer_idx, (int) h.token_start - swa_beg, cnt, h.dtype, pl.data(), pl.size(), err) ||
+                            !eng.sync_kv_ingest(err)) {
+                            std::fprintf(stderr, "dflash tap ingest: %s\n", err.c_str()); std::fclose(f); return 1;
+                        }
+                        ++df_slices;
+                    }
+                } else if (h.flags & kv15::FLAG_GLOBAL_ATTN) {
+                    if (!eng.ingest_global_kv(h.layer_idx, (int) h.token_start, cnt, h.dtype, h.kv_layout, pl.data(), pl.size(), err) ||
+                        !eng.sync_kv_ingest(err)) {
+                        std::fprintf(stderr, "global ingest: %s\n", err.c_str()); std::fclose(f); return 1;
+                    }
+                } else {
+                    if (!eng.ingest_swa_kv(h.layer_idx, (int) h.token_start, cnt, h.dtype, h.kv_layout, pl.data(), pl.size(), err) ||
+                        !eng.sync_kv_ingest(err)) {
+                        std::fprintf(stderr, "swa ingest: %s\n", err.c_str()); std::fclose(f); return 1;
+                    }
+                    ++swa_slices;
                 }
                 ++slices;
             }
         }
         std::fclose(f);
         if (!eng.sync_kv_ingest(err)) { std::fprintf(stderr, "sync: %s\n", err.c_str()); return 1; }
+        double df_ms = 0.0;
+        if (df_slices > 0 && eng.has_dflash()) {
+            const double tdf = now_s();
+            if (!eng.finalize_dflash_taps(swa_beg, P - swa_beg, err)) { std::fprintf(stderr, "finalize_dflash_taps: %s\n", err.c_str()); return 1; }
+            df_ms = (now_s() - tdf) * 1e3;
+        }
         const double ingest_ms = (now_s() - t1) * 1e3;
         const double t2 = now_s();
         if (!eng.prefill(ids.data() + P, tail, P, ing_lg.data(), err)) { std::fprintf(stderr, "tail prefill: %s\n", err.c_str()); return 1; }
@@ -649,8 +682,20 @@ int main(int argc, char** argv) {
             if (p > 1e-12) kld += p * std::log(p / std::max(q, 1e-30));
             max_abs = std::max(max_abs, (double) std::fabs(ref_lg[i] - ing_lg[i]));
         }
-        std::printf("kvcheck N=%d (remote=%d, tail=%d, slices=%d): local=%.0f ms | ingest=%.1f ms + tail=%.0f ms | KLD=%.6f max_abs=%.4f top1=%s (%d vs %d)\n",
-                    N, P, tail, slices, local_ms, ingest_ms, tail_ms, kld, max_abs, rtop == itop ? "MATCH" : "MISMATCH", itop, rtop);
+        std::string df_str;
+        if (eng.has_dflash()) {
+            int32_t ing_df_cand[15][16]{}; float ing_df_sc[15][16][16]{};
+            if (!eng.draft_lattice(itop, N, ing_df_cand, ing_df_sc, err)) {
+                std::fprintf(stderr, "ingested dflash: %s\n", err.c_str()); return 1;
+            }
+            int match15 = 0;
+            for (int k = 0; k < 15; ++k) if (ref_df_cand[k][0] == ing_df_cand[k][0]) ++match15;
+            char b[96];
+            std::snprintf(b, sizeof b, " | dflash_top1=%d/15 (df_inj=%.1f ms)", match15, df_ms);
+            df_str = b;
+        }
+        std::printf("kvcheck N=%d (remote=%d, tail=%d, slices=%d [swa=%d, df=%d]): local=%.0f ms | ingest=%.1f ms + tail=%.0f ms | KLD=%.6f max_abs=%.4f top1=%s (%d vs %d)%s\n",
+                    N, P, tail, slices, swa_slices, df_slices, local_ms, ingest_ms, tail_ms, kld, max_abs, rtop == itop ? "MATCH" : "MISMATCH", itop, rtop, df_str.c_str());
         return 0;
     }
 

@@ -432,6 +432,31 @@ inline bool write_frame2(int fd, Header h, const void* p1, size_t n1, const void
     return write_all_iov(fd, iov, 3, err);
 }
 
+// Coalesced 3-part payload write (e.g. KV15 v2 PrefillReqHeader + token_ids[] + uint64_t dflash_tap_mask).
+inline bool write_frame3(int fd, Header h, const void* p1, size_t n1, const void* p2, size_t n2,
+                         const void* p3, size_t n3, bool enable_crc, std::string& err) {
+    h.magic = MAGIC;
+    h.version = VERSION;
+    h.payload_len = static_cast<uint32_t>(n1 + n2 + n3);
+    if (enable_crc) {
+        h.crc32c = 0;
+        uint32_t c = crc32c_update(0, &h, sizeof(h));
+        if (p1 && n1) c = crc32c_update(c, p1, n1);
+        if (p2 && n2) c = crc32c_update(c, p2, n2);
+        if (p3 && n3) c = crc32c_update(c, p3, n3);
+        h.crc32c = c;
+    } else {
+        h.crc32c = 0;
+    }
+    iovec iov[4] = {
+        {&h, sizeof(h)},
+        {const_cast<void*>(p1), n1},
+        {const_cast<void*>(p2), n2},
+        {const_cast<void*>(p3), n3},
+    };
+    return write_all_iov(fd, iov, 4, err);
+}
+
 template <class CancelFn>
 inline bool read_frame(int fd, Header& h, std::vector<uint8_t>& payload, size_t max_payload, int timeout_ms,
                        CancelFn&& cancel_fn, std::string& err, bool* timed_out = nullptr) {

@@ -104,11 +104,17 @@ public:
                      std::vector<std::vector<std::pair<float, int32_t>>>& out, std::vector<double>& sums_all,
                      std::string& err);
     bool read_logits_row(int row, float* dst, std::string& err);
-    // Disaggregated prefill KV ingest (KV15 v1 global layers: dtype 0=FP16, 1=BF16, 4=GL_Q8_PLANAR;
-    // kv_layout 0=HEAD_SPLIT_K_THEN_V, 1=TOKEN_MAJOR_K_THEN_V)
+    // Disaggregated prefill KV ingest (KV15 v1 global layers + KV15 v2 SWA-2048 & DFlash-2 taps)
     uint64_t global_layer_mask() const;
+    uint64_t dflash_tap_mask() const;
+    int max_dflash_tap_rows() const;
     bool ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
                           const void* payload, size_t payload_len, std::string& err);
+    bool ingest_swa_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                       const void* payload, size_t payload_len, std::string& err);
+    bool ingest_dflash_tap(int layer_idx, int row_off, int count, uint8_t dtype,
+                           const void* payload, size_t payload_len, std::string& err);
+    bool finalize_dflash_taps(int swa_beg, int count, std::string& err);
     bool sync_kv_ingest(std::string& err);
 
 private:

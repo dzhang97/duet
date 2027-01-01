@@ -89,9 +89,9 @@ struct Parked {
 struct PrepStats {
     int prompt = 0, cached = 0, prefilled = 0; double ms = 0; bool parked = false, unparked = false, from_disk = false, point = false;
     int pics = 0, pic_tokens = 0, encoded = 0; double enc_ms = 0;
-    bool remote_delegated = false;
+    bool remote_delegated = false, remote_v2 = false;
     int remote_tokens = 0, local_tail_tokens = 0;
-    double remote_ms = 0.0, tail_ms = 0.0;
+    double remote_ms = 0.0, remote_dflash_ms = 0.0, tail_ms = 0.0;
     std::string remote_fallback, remote_skip;
 };
 // a picture of the request: its image tokens are the prompt's [start, start + nx * ny), with keys derived from the
@@ -292,13 +292,15 @@ public:
                         best_local_cached = std::max(best_local_cached, (size_t) p.pos);
             }
             const bool has_images = pics && !pics->pics.empty();
+            const bool eng_v2 = remote_prefill.engine_supports_v2(*engp);
             std::string skip_why;
             if (remote_prefill.should_delegate((int) prompt.size(), (int) best_local_cached, has_images,
-                                               engp->can_ingest_global_kv(), engp->swa_window(), &skip_why)) {
+                                               engp->can_ingest_global_kv(), engp->swa_window(), &skip_why, eng_v2)) {
                 // Save current live sequence before overwriting GPU KV
                 park_live(prompt, st);
                 const int N = (int) prompt.size();
-                const int tail = std::max(remote_prefill.cfg.tail_tokens, engp->swa_window());
+                const bool plan_v2 = remote_prefill.will_try_v2(engp->swa_window(), eng_v2);
+                const int tail = remote_prefill.planned_tail(engp->swa_window(), eng_v2);
                 const int P = N - tail;
                 prog.prompt_tokens.store(N, std::memory_order_relaxed);
                 prog.cached_tokens.store(0, std::memory_order_relaxed);
@@ -312,12 +314,12 @@ public:
                 prog.last_log_s = tpf;
                 prog.phase.store(2, std::memory_order_relaxed);
                 clear_live_line();
-                std::fprintf(stderr, "[duet-server] prefill: delegating to %s (remote %d + local tail %d = %d tokens; local cached %zu)\n",
-                             remote_prefill.cfg.endpoint().c_str(), P, tail, N, best_local_cached);
+                std::fprintf(stderr, "[duet-server] prefill: delegating (%s) to %s (remote %d + local tail %d = %d tokens; local cached %zu)\n",
+                             plan_v2 ? "KV15 v2" : "KV15 v1", remote_prefill.cfg.endpoint().c_str(), P, tail, N, best_local_cached);
                 std::fflush(stderr);
                 if (tty_err) draw_live_line();
 
-                auto progress_cb = [&](int done_est, int layers_done, int n_global, uint64_t) {
+                auto progress_cb = [&](int done_est, int layers_done, int n_layers_exp, uint64_t) {
                     prog.prefill_done.store(done_est, std::memory_order_relaxed);
                     prog.live_ctx.store(done_est, std::memory_order_relaxed);
                     const double now = now_s();
@@ -327,7 +329,7 @@ public:
                         const double el = std::max(1e-6, now - tpf);
                         const double tps = done_est / el;
                         std::fprintf(stderr, "[duet-server] prefill (remote): %d/%d tokens (layers %d/%d, %.1f t/s, elapsed %.0fs)\n",
-                                     done_est, N, layers_done, n_global, tps, el);
+                                     done_est, N, layers_done, n_layers_exp, tps, el);
                         std::fflush(stderr);
                         prog.last_log_s = now;
                     }
@@ -340,10 +342,18 @@ public:
 
                 const RemotePrefillResult rr = remote_prefill.run(*engp, prompt, progress_cb, cancel_cb);
                 if (rr.ok) {
+                    if (plan_v2 && !rr.used_v2) {
+                        clear_live_line();
+                        std::fprintf(stderr, "[duet-server] prefill: worker %s lacks KV15 v2 support — transparently downgraded to KV15 v1 (remote %d + local tail %d)\n",
+                                     remote_prefill.cfg.endpoint().c_str(), rr.prefill_tokens, N - rr.prefill_tokens);
+                        std::fflush(stderr);
+                    }
                     st.remote_delegated = true;
+                    st.remote_v2 = rr.used_v2;
                     st.remote_tokens = rr.prefill_tokens;
                     st.local_tail_tokens = N - rr.prefill_tokens;
                     st.remote_ms = rr.ms;
+                    st.remote_dflash_ms = rr.dflash_inject_ms;
                     st.cached = 0;
                     st.prefilled = N;
                     logits.assign((size_t) vocab, 0.f);
@@ -1485,8 +1495,10 @@ JV timings_json(const PrepStats& ps, int completion, double gen_ms, int drafted,
     t.set("prompt_per_second", JV::real(ps.prefilled > 0 && ps.ms > 0 ? ps.prefilled / (ps.ms / 1e3) : 0.0));
     t.set("prefill_delegated", JV::boolean(ps.remote_delegated));
     if (ps.remote_delegated) {
+        t.set("prefill_protocol", JV::str(ps.remote_v2 ? "kv15_v2" : "kv15_v1"));
         t.set("prefill_remote_n", JV::num(ps.remote_tokens));
         t.set("prefill_remote_ms", JV::real(ps.remote_ms));
+        if (ps.remote_dflash_ms > 0.0) t.set("prefill_dflash_ms", JV::real(ps.remote_dflash_ms));
         t.set("prefill_tail_n", JV::num(ps.local_tail_tokens));
         t.set("prefill_tail_ms", JV::real(ps.tail_ms));
     } else if (!ps.remote_fallback.empty()) {
@@ -1785,8 +1797,15 @@ bool run_chat(const std::vector<int32_t>& prompt, const JV& tools, int max_token
         const double eff_tps = ps.ms > 0.0 ? ps.prefilled / (ps.ms / 1e3) : 0.0;
         char pfb[256];
         if (ps.remote_delegated) {
-            std::snprintf(pfb, sizeof pfb, ", %.1f t/s [delegated: remote %d in %.0f ms + local tail %d in %.0f ms]",
-                          eff_tps, ps.remote_tokens, ps.remote_ms, ps.local_tail_tokens, ps.tail_ms);
+            if (ps.remote_dflash_ms > 0.0) {
+                std::snprintf(pfb, sizeof pfb, ", %.1f t/s [delegated %s: remote %d in %.0f ms (df %.0f ms) + local tail %d in %.0f ms]",
+                              eff_tps, ps.remote_v2 ? "v2" : "v1", ps.remote_tokens, ps.remote_ms, ps.remote_dflash_ms,
+                              ps.local_tail_tokens, ps.tail_ms);
+            } else {
+                std::snprintf(pfb, sizeof pfb, ", %.1f t/s [delegated %s: remote %d in %.0f ms + local tail %d in %.0f ms]",
+                              eff_tps, ps.remote_v2 ? "v2" : "v1", ps.remote_tokens, ps.remote_ms,
+                              ps.local_tail_tokens, ps.tail_ms);
+            }
         } else if (!ps.remote_fallback.empty()) {
             std::snprintf(pfb, sizeof pfb, ", %.1f t/s [local; remote fallback: %s]",
                           eff_tps, ps.remote_fallback.c_str());
@@ -2560,7 +2579,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prefill-min-tokens") svc->remote_prefill.cfg.min_tokens = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prefill-min-delta")  svc->remote_prefill.cfg.min_delta  = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--prefill-tail")       svc->remote_prefill.cfg.tail_tokens = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--prefill-tail")       svc->remote_prefill.cfg.tail_tokens = std::max(1, std::atoi(next().c_str()));
         else if (a == "--prefill-cooldown-s") svc->remote_prefill.cfg.cooldown_s = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--prefill-no-crc")     svc->remote_prefill.cfg.enable_crc = false;
         else if (a == "--prefill-dtype") {
@@ -2693,11 +2712,15 @@ int main(int argc, char** argv) {
             svc->remote_prefill.model_fingerprint = kv15::compute_model_fingerprint(pack, &fperr);
             const char* dts = svc->remote_prefill.cfg.preferred_dtype == kv15::DTYPE_GL_Q8_PLANAR ? "gl_q8" :
                               (svc->remote_prefill.cfg.preferred_dtype == kv15::DTYPE_BF16 ? "bf16" : "fp16");
-            std::fprintf(stderr, "[duet-server] remote prefill: %s (min_tokens=%d, min_delta=%d, tail=%d, dtype=%s, cooldown=%.0fs, crc=%s, fp=0x%016llx)\n",
-                         svc->remote_prefill.cfg.endpoint().c_str(), svc->remote_prefill.cfg.min_tokens,
-                         svc->remote_prefill.cfg.min_delta, svc->remote_prefill.cfg.tail_tokens, dts,
+            const bool eng_v2 = svc->remote_prefill.engine_supports_v2(*svc->engp);
+            const bool use_v2 = svc->remote_prefill.will_try_v2(svc->engp->swa_window(), eng_v2);
+            std::fprintf(stderr, "[duet-server] remote prefill: %s (mode=%s, min_tokens=%d, min_delta=%d, tail=%d, dtype=%s, cooldown=%.0fs, crc=%s, fp=0x%016llx, df_mask=0x%016llx)\n",
+                         svc->remote_prefill.cfg.endpoint().c_str(), use_v2 ? "kv15_v2" : "kv15_v1",
+                         svc->remote_prefill.cfg.min_tokens, svc->remote_prefill.cfg.min_delta,
+                         svc->remote_prefill.planned_tail(svc->engp->swa_window(), eng_v2), dts,
                          svc->remote_prefill.cfg.cooldown_s, svc->remote_prefill.cfg.enable_crc ? "on" : "off",
-                         (unsigned long long) svc->remote_prefill.model_fingerprint);
+                         (unsigned long long) svc->remote_prefill.model_fingerprint,
+                         (unsigned long long) svc->engp->dflash_tap_mask());
         }
     }
     g_svc = svc;

@@ -2806,6 +2806,19 @@ struct GlEngine::Impl {
         return m;
     }
 
+    uint64_t dflash_tap_mask() const {
+        if (cfg.df_layers <= 0) return 0;
+        uint64_t m = 0;
+        for (int l : cfg.df_target_layers) {
+            if (l >= 0 && l < cfg.n_layer && l < 64) m |= (1ULL << l);
+        }
+        return m;
+    }
+
+    int max_dflash_tap_rows() const {
+        return cfg.df_layers > 0 ? opts.max_batch : 0;
+    }
+
     bool ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
                           const void* payload, size_t payload_len, std::string& err) {
         if (layer_idx < 0 || layer_idx >= cfg.n_layer || glob_idx[layer_idx] < 0) {
@@ -2904,6 +2917,123 @@ struct GlEngine::Impl {
             }
             err = "unsupported kv dtype " + std::to_string(dtype);
             return false;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    bool ingest_swa_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                       const void* payload, size_t payload_len, std::string& err) {
+        if (layer_idx < 0 || layer_idx >= cfg.n_layer || swa_idx[layer_idx] < 0) {
+            err = "layer " + std::to_string(layer_idx) + " is not an SWA layer";
+            return false;
+        }
+        if (count < 0 || token_start < 0 || count > swa_cap || token_start + count > opts.max_ctx) {
+            err = "swa kv slice token range out of bounds";
+            return false;
+        }
+        if (count == 0) return true;
+        if (!payload) { err = "null swa kv payload"; return false; }
+        if (dtype != 0) { err = "SWA KV requires DTYPE_FP16 (0)"; return false; }
+        const int si = swa_idx[layer_idx];
+        const size_t hd = (size_t) cfg.hd;
+        const size_t row_b = hd * 2;
+        const size_t vec_bytes = (size_t) count * row_b;
+        const size_t head_bytes = 2 * vec_bytes;
+        if (payload_len != 2 * head_bytes) { err = "bad SWA FP16 kv payload_len"; return false; }
+        const size_t swa_layer_b = (size_t) swa_cap * row_b;
+        try {
+            std::vector<uint8_t> repacked;
+            const uint8_t* base = static_cast<const uint8_t*>(payload);
+            if (kv_layout == 1) {
+                repacked.resize(2 * head_bytes);
+                const uint8_t* src_k = base;
+                const uint8_t* src_v = base + 2 * vec_bytes;
+                for (int t = 0; t < count; ++t) {
+                    for (int d = 0; d < 2; ++d) {
+                        uint8_t* dst_h = repacked.data() + (size_t) d * head_bytes;
+                        std::memcpy(dst_h + (size_t) t * row_b, src_k + ((size_t) t * 2 + d) * row_b, row_b);
+                        std::memcpy(dst_h + vec_bytes + (size_t) t * row_b, src_v + ((size_t) t * 2 + d) * row_b, row_b);
+                    }
+                }
+                base = repacked.data();
+            } else if (kv_layout != 0) {
+                err = "unsupported SWA kv_layout " + std::to_string(kv_layout);
+                return false;
+            }
+            const int s0 = token_start & (swa_cap - 1);
+            const int n1 = std::min(count, swa_cap - s0);
+            const int n2 = count - n1;
+            for (int d = 0; d < 2; ++d) {
+                auto& G = g[d];
+                CK(cudaSetDevice(d));
+                uint8_t* rk = reinterpret_cast<uint8_t*>(G.swa_k) + (size_t) si * swa_layer_b;
+                uint8_t* rv = reinterpret_cast<uint8_t*>(G.swa_v) + (size_t) si * swa_layer_b;
+                const uint8_t* hk = base + (size_t) d * head_bytes;
+                const uint8_t* hv = hk + vec_bytes;
+                CK(cudaMemcpyAsync(rk + (size_t) s0 * row_b, hk, (size_t) n1 * row_b, cudaMemcpyHostToDevice, G.st));
+                if (n2 > 0) CK(cudaMemcpyAsync(rk, hk + (size_t) n1 * row_b, (size_t) n2 * row_b, cudaMemcpyHostToDevice, G.st));
+                CK(cudaMemcpyAsync(rv + (size_t) s0 * row_b, hv, (size_t) n1 * row_b, cudaMemcpyHostToDevice, G.st));
+                if (n2 > 0) CK(cudaMemcpyAsync(rv, hv + (size_t) n1 * row_b, (size_t) n2 * row_b, cudaMemcpyHostToDevice, G.st));
+            }
+            if (!repacked.empty()) {
+                for (int d = 0; d < 2; ++d) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g[d].st)); }
+            }
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    bool ingest_dflash_tap(int layer_idx, int row_off, int count, uint8_t dtype,
+                           const void* payload, size_t payload_len, std::string& err) {
+        if (cfg.df_layers <= 0) { err = "DFlash-2 not loaded"; return false; }
+        if (layer_idx < 0 || layer_idx >= cfg.n_layer || df_tap_idx[layer_idx] < 0) {
+            err = "layer " + std::to_string(layer_idx) + " is not a DFlash-2 tap layer";
+            return false;
+        }
+        if (count < 0 || row_off < 0 || row_off + count > opts.max_batch) {
+            err = "dflash tap row range out of bounds";
+            return false;
+        }
+        if (count == 0) return true;
+        if (!payload) { err = "null dflash tap payload"; return false; }
+        if (dtype != 0) { err = "DFlash tap requires DTYPE_FP16 (0)"; return false; }
+        const size_t exp_bytes = (size_t) count * (size_t) cfg.D * 2;
+        if (payload_len != exp_bytes) { err = "bad DFlash tap payload_len"; return false; }
+        const int tidx = df_tap_idx[layer_idx];
+        try {
+            // Reuse existing ar_send_f16 buffer ([max_batch, D] halfs) with zero extra VRAM allocation.
+            const dim3 gt((cfg.D + 255) / 256, count);
+            for (int d = 0; d < 2; ++d) {
+                auto& G = g[d];
+                CK(cudaSetDevice(d));
+                CK(cudaMemcpyAsync(G.ar_send_f16, payload, exp_bytes, cudaMemcpyHostToDevice, G.st));
+                glk::k_gl_unpack_tap_f16<<<gt, 256, 0, G.st>>>(
+                    G.ar_send_f16, G.df_tap, count, cfg.D, df_n_taps, tidx, row_off);
+            }
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    bool finalize_dflash_taps(int swa_beg, int count, std::string& err) {
+        if (cfg.df_layers <= 0 || count <= 0) return true;
+        if (swa_beg < 0 || count > opts.max_batch || swa_beg + count > opts.max_ctx) {
+            err = "finalize_dflash_taps range out of bounds";
+            return false;
+        }
+        try {
+            df_inject(count, swa_beg, nullptr, nullptr, 0);
+            for (int d = 0; d < 2; ++d) {
+                CK(cudaSetDevice(d));
+                CK(cudaStreamSynchronize(g[d].st));
+            }
+            return true;
         } catch (const std::exception& e) {
             err = e.what();
             return false;
@@ -3039,9 +3169,22 @@ bool GlEngine::read_logits_row(int row, float* dst, std::string& err) {
     return p_->read_logits_row(row, dst, err);
 }
 uint64_t GlEngine::global_layer_mask() const { return p_->global_layer_mask(); }
+uint64_t GlEngine::dflash_tap_mask() const { return p_->dflash_tap_mask(); }
+int GlEngine::max_dflash_tap_rows() const { return p_->max_dflash_tap_rows(); }
 bool GlEngine::ingest_global_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
                                 const void* payload, size_t payload_len, std::string& err) {
     return p_->ingest_global_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+}
+bool GlEngine::ingest_swa_kv(int layer_idx, int token_start, int count, uint8_t dtype, uint8_t kv_layout,
+                             const void* payload, size_t payload_len, std::string& err) {
+    return p_->ingest_swa_kv(layer_idx, token_start, count, dtype, kv_layout, payload, payload_len, err);
+}
+bool GlEngine::ingest_dflash_tap(int layer_idx, int row_off, int count, uint8_t dtype,
+                                 const void* payload, size_t payload_len, std::string& err) {
+    return p_->ingest_dflash_tap(layer_idx, row_off, count, dtype, payload, payload_len, err);
+}
+bool GlEngine::finalize_dflash_taps(int swa_beg, int count, std::string& err) {
+    return p_->finalize_dflash_taps(swa_beg, count, err);
 }
 bool GlEngine::sync_kv_ingest(std::string& err) { return p_->sync_kv_ingest(err); }
 

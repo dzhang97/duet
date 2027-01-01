@@ -2458,6 +2458,16 @@ __global__ void k_gl_copy_tap(const float* __restrict__ resid, float* __restrict
     if (d < D && m < M) tap_buf[((size_t) m * n_taps + tidx) * D + d] = resid[(size_t) m * D + d];
 }
 
+// Unpack row-major FP16 [T, D] remote DFlash-2 tap slice into FP32 tap_buf [row_off .. row_off + T, n_taps, D] at `tidx`
+__global__ void k_gl_unpack_tap_f16(const __half* __restrict__ src_f16, float* __restrict__ tap_buf,
+                                    int T, int D, int n_taps, int tidx, int row_off) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d < D && t < T) {
+        tap_buf[((size_t) (row_off + t) * n_taps + tidx) * D + d] = __half2float(src_f16[(size_t) t * D + d]);
+    }
+}
+
 // ---------------------------------------------------------------- DFlash-2 Kernels
 // DFlash-2 dynamic group-16 kernel-2 causal convolution inside one block of B tokens (B = 16).
 // hidden: [B, D], dynamic: [B, 2, K_conv, n_groups] (innermost n_groups = D/G = 416, then tap 0..K-1, then side 0..1)
