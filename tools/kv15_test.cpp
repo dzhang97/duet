@@ -4,11 +4,13 @@
 // and mid-stream client disconnect cancellation — without requiring GPU memory.
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -276,7 +278,7 @@ void run_mock_worker(int lfd, MockMode mode, uint64_t worker_fp, std::atomic<uin
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Optional live worker integration mode using the real decode-side RemotePrefillClient!
+    // Optional live worker integration mode using the real decode-side RemotePrefillClient (or raw KV15 v2 client with --v2)!
     if (argc >= 3 && std::string(argv[1]) == "--connect") {
         std::string host; int port = 0;
         if (!kv15::parse_host_port(argv[2], host, port)) {
@@ -290,6 +292,7 @@ int main(int argc, char** argv) {
         cli.cfg.staging_credits = 64ULL << 20;
         int total_tokens = 6144;
         int expect_abort = 0;
+        bool test_v2 = false;
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--tokens" && i + 1 < argc) total_tokens = std::atoi(argv[++i]);
@@ -304,10 +307,157 @@ int main(int argc, char** argv) {
                 cli.cfg.staging_credits = static_cast<uint64_t>(std::stoull(argv[++i])) << 20;
             } else if (a == "--expect-abort" && i + 1 < argc) {
                 expect_abort = std::atoi(argv[++i]);
+            } else if (a == "--v2") {
+                test_v2 = true;
             }
         }
         std::vector<int32_t> prompt(total_tokens);
         for (int i = 0; i < total_tokens; ++i) prompt[i] = 100 + (i * 37) % 10000;
+
+        if (test_v2) {
+            // Raw KV15 v2 client verifying Global (13) + SWA-2048 tail (39, FP16) + DFlash-2 taps (5, FP16 [T, 6656])
+            // with prefill_tokens = N - 1 (tail = 1) and ACK_CREDITS flow control!
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string err;
+            int fd = kv15::connect_with_timeout(host, port, 3000, err);
+            assert(fd >= 0);
+            const uint32_t P = static_cast<uint32_t>(std::max(1, total_tokens - 1));
+            const uint64_t tap_mask = (1ULL << 1) | (1ULL << 11) | (1ULL << 21) | (1ULL << 31) | (1ULL << 41);
+            const uint64_t sid = 0xCAFEBABE0002ULL;
+
+            kv15::PrefillReqHeader req{};
+            req.model_fingerprint = cli.model_fingerprint;
+            req.total_tokens      = static_cast<uint32_t>(total_tokens);
+            req.prefill_tokens    = P;
+            req.preferred_dtype   = cli.cfg.preferred_dtype;
+            req.req_flags         = kv15::REQ_GLOBAL_ONLY | kv15::REQ_INCLUDE_SWA | kv15::REQ_INCLUDE_DFLASH;
+
+            std::vector<uint8_t> req_pl(sizeof(req) + static_cast<size_t>(P) * sizeof(int32_t) + sizeof(uint64_t));
+            std::memcpy(req_pl.data(), &req, sizeof(req));
+            std::memcpy(req_pl.data() + sizeof(req), prompt.data(), static_cast<size_t>(P) * sizeof(int32_t));
+            std::memcpy(req_pl.data() + sizeof(req) + static_cast<size_t>(P) * sizeof(int32_t), &tap_mask, sizeof(tap_mask));
+
+            kv15::Header rh{};
+            rh.msg_type = kv15::MSG_PREFILL_REQ;
+            rh.session_id = sid;
+            rh.seq_no = 1;
+            rh.credit_delta = cli.cfg.staging_credits;
+            assert(kv15::write_frame(fd, rh, req_pl.data(), req_pl.size(), true, err));
+
+            auto never = []() { return false; };
+            kv15::Header h{};
+            std::vector<uint8_t> pl;
+            assert(kv15::read_frame(fd, h, pl, 64ULL << 20, 15000, never, err));
+            assert(h.msg_type == kv15::MSG_SESSION_INIT);
+            assert(pl.size() == sizeof(kv15::SessionInitPayload));
+            assert((h.flags & kv15::FLAG_GLOBAL_ATTN) != 0);
+            assert((h.flags & kv15::FLAG_SWA_INCLUDED) != 0);
+            assert((h.flags & kv15::FLAG_IS_DFLASH) != 0);
+
+            kv15::SessionInitPayload si{};
+            std::memcpy(&si, pl.data(), sizeof(si));
+            assert(si.num_layers == 52 && si.swa_window == 2048 && si.prefill_tokens == P);
+            assert(si.global_layer_mask == kv15::GLIMMER_GLOBAL_MASK);
+            const uint32_t swa_beg = (P > si.swa_window) ? (P - si.swa_window) : 0;
+
+            std::vector<std::vector<uint8_t>> glob_cov(52);
+            std::vector<std::vector<uint8_t>> swa_cov(52);
+            std::vector<std::vector<uint8_t>> tap_cov(52);
+            for (int l = 0; l < 52; ++l) {
+                if ((si.global_layer_mask >> l) & 1ULL) glob_cov[l].assign(P, 0);
+                else swa_cov[l].assign(P - swa_beg, 0);
+                if ((tap_mask >> l) & 1ULL) tap_cov[l].assign(P - swa_beg, 0);
+            }
+
+            int glob_slices = 0, swa_slices = 0, tap_slices = 0;
+            int glob_done = 0, swa_done = 0;
+            uint64_t glob_bytes = 0, swa_bytes = 0, tap_bytes = 0;
+            uint32_t ack_seq = 2;
+
+            while (true) {
+                assert(kv15::read_frame(fd, h, pl, 64ULL << 20, 60000, never, err));
+                if (h.msg_type == kv15::MSG_PING_PONG) {
+                    if ((h.flags & kv15::FLAG_PONG) == 0) {
+                        kv15::Header pong{};
+                        pong.msg_type = kv15::MSG_PING_PONG;
+                        pong.flags = kv15::FLAG_PONG;
+                        pong.session_id = sid;
+                        pong.seq_no = h.seq_no;
+                        assert(kv15::write_frame(fd, pong, nullptr, 0, true, err));
+                    }
+                    continue;
+                }
+                if (h.msg_type == kv15::MSG_KV_SLICE) {
+                    const int l = h.layer_idx;
+                    assert(l >= 0 && l < 52 && h.token_end > h.token_start);
+                    const uint32_t T = h.token_end - h.token_start;
+                    if (h.flags & kv15::FLAG_IS_DFLASH) {
+                        assert(((tap_mask >> l) & 1ULL) != 0);
+                        assert(h.dtype == kv15::DTYPE_FP16);
+                        assert(h.token_start >= swa_beg && h.token_end <= P);
+                        assert(pl.size() == kv15::dflash_tap_slice_bytes(T, 6656));
+                        for (uint32_t t = h.token_start; t < h.token_end; ++t) tap_cov[l][t - swa_beg] = 1;
+                        ++tap_slices;
+                        tap_bytes += pl.size();
+                    } else if (h.flags & kv15::FLAG_GLOBAL_ATTN) {
+                        assert(((si.global_layer_mask >> l) & 1ULL) != 0);
+                        assert(h.dtype == cli.cfg.preferred_dtype);
+                        assert(h.kv_layout == kv15::LAYOUT_HEAD_SPLIT_K_THEN_V);
+                        assert(h.token_end <= P);
+                        assert(pl.size() == kv15::kv_slice_bytes(h.dtype, T));
+                        for (uint32_t t = h.token_start; t < h.token_end; ++t) glob_cov[l][t] = 1;
+                        ++glob_slices;
+                        glob_bytes += pl.size();
+                    } else {
+                        assert(((si.global_layer_mask >> l) & 1ULL) == 0);
+                        assert(h.dtype == kv15::DTYPE_FP16);
+                        assert(h.kv_layout == kv15::LAYOUT_HEAD_SPLIT_K_THEN_V);
+                        assert(h.token_start >= swa_beg && h.token_end <= P);
+                        assert(pl.size() == kv15::kv_slice_bytes(kv15::DTYPE_FP16, T));
+                        for (uint32_t t = h.token_start; t < h.token_end; ++t) swa_cov[l][t - swa_beg] = 1;
+                        ++swa_slices;
+                        swa_bytes += pl.size();
+                    }
+                    kv15::Header ack{};
+                    ack.msg_type = kv15::MSG_ACK_CREDITS;
+                    ack.session_id = sid;
+                    ack.seq_no = ack_seq++;
+                    ack.credit_delta = pl.size();
+                    assert(kv15::write_frame(fd, ack, nullptr, 0, true, err));
+                } else if (h.msg_type == kv15::MSG_LAYER_DONE) {
+                    if (h.flags & kv15::FLAG_GLOBAL_ATTN) ++glob_done;
+                    else ++swa_done;
+                } else if (h.msg_type == kv15::MSG_DRAIN_DONE) {
+                    kv15::Header ack{};
+                    ack.msg_type = kv15::MSG_ACK_CREDITS;
+                    ack.flags = kv15::FLAG_FINAL_SLICE;
+                    ack.session_id = sid;
+                    ack.seq_no = ack_seq++;
+                    assert(kv15::write_frame(fd, ack, nullptr, 0, true, err));
+                    break;
+                } else {
+                    std::fprintf(stderr, "[LIVE-V2] unexpected msg_type=%u flags=%u\n", h.msg_type, h.flags);
+                    assert(false);
+                }
+            }
+            ::close(fd);
+
+            assert(glob_done == 13 && swa_done == 39);
+            for (int l = 0; l < 52; ++l) {
+                for (uint8_t v : glob_cov[l]) assert(v == 1);
+                for (uint8_t v : swa_cov[l])  assert(v == 1);
+                for (uint8_t v : tap_cov[l])  assert(v == 1);
+            }
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("[LIVE-V2] P=%u (tail=1) global=%d slices (%.1f MiB) swa=%d slices (%.1f MiB) "
+                        "dflash_taps=%d slices (%.1f MiB) total=%.1f MiB in %.2f s (%.1f t/s)\n",
+                        P, glob_slices, glob_bytes / 1048576.0, swa_slices, swa_bytes / 1048576.0,
+                        tap_slices, tap_bytes / 1048576.0,
+                        (glob_bytes + swa_bytes + tap_bytes) / 1048576.0, sec, P / sec);
+            std::printf("[PASS] LIVE KV15 v2 (13 global + 39 SWA-2048 + 5 DFlash taps) verified!\n");
+            return 0;
+        }
+
         MockGlEngine eng;
         auto r = cli.run(eng, prompt, [](int, int, int, uint64_t) {}, []() { return 0; });
         if (expect_abort > 0) {

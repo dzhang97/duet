@@ -857,12 +857,18 @@ public:
         CK_CUDA(cudaStreamCreateWithFlags(&comp_st_, cudaStreamNonBlocking));
         CK_CUDA(cudaStreamCreateWithFlags(&cpy_st_, cudaStreamNonBlocking));
         CK_CUDA(cudaStreamCreateWithFlags(&resid_st_, cudaStreamNonBlocking));
+        CK_CUDA(cudaStreamCreateWithFlags(&kv_d2h_st_, cudaStreamNonBlocking));
+        CK_CUDA(cudaEventCreateWithFlags(&kv_ready_ev_, cudaEventDisableTiming));
+        CK_CUDA(cudaEventCreateWithFlags(&kv_d2h_done_ev_, cudaEventDisableTiming));
         for (int s = 0; s < 2; ++s) {
             CK_CUDA(cudaEventCreateWithFlags(&h2d_done_[s], cudaEventDisableTiming));
             CK_CUDA(cudaEventCreateWithFlags(&comp_done_[s], cudaEventDisableTiming));
             CK_CUDA(cudaEventCreateWithFlags(&resid_h2d_done_[s], cudaEventDisableTiming));
             CK_CUDA(cudaEventCreateWithFlags(&resid_comp_done_[s], cudaEventDisableTiming));
             CK_CUDA(cudaEventCreateWithFlags(&resid_d2h_done_[s], cudaEventDisableTiming));
+        }
+        for (int s = 0; s < kHostLayerSlots; ++s) {
+            CK_CUDA(cudaEventCreateWithFlags(&host_h2d_done_[s], cudaEventDisableTiming));
         }
         CK_CUBLAS(cublasCreate(&cublas_));
         CK_CUBLAS(cublasSetStream(cublas_, comp_st_));
@@ -879,8 +885,10 @@ public:
         }
 
         const size_t lbytes = meta_.max_layer_buf_bytes;
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < kHostLayerSlots; ++s) {
             CK_CUDA(cudaHostAlloc(&h_layer_[s], lbytes, cudaHostAllocDefault));
+        }
+        for (int s = 0; s < 2; ++s) {
             CK_CUDA(cudaMalloc(&d_layer_[s], lbytes));
             CK_CUDA(cudaMalloc(&d_resid_h_[s], static_cast<size_t>(M) * D * 2));
         }
@@ -917,8 +925,11 @@ public:
     void release_cuda_context() {
         if (!initialized_) return;
         release_job_buffers();
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < kHostLayerSlots; ++s) {
             if (h_layer_[s]) { cudaFreeHost(h_layer_[s]); h_layer_[s] = nullptr; }
+            if (host_h2d_done_[s]) { cudaEventDestroy(host_h2d_done_[s]); host_h2d_done_[s] = nullptr; }
+        }
+        for (int s = 0; s < 2; ++s) {
             if (d_layer_[s]) { cudaFree(d_layer_[s]); d_layer_[s] = nullptr; }
             if (d_resid_h_[s]) { cudaFree(d_resid_h_[s]); d_resid_h_[s] = nullptr; }
             if (h2d_done_[s]) { cudaEventDestroy(h2d_done_[s]); h2d_done_[s] = nullptr; }
@@ -927,6 +938,8 @@ public:
             if (resid_comp_done_[s]) { cudaEventDestroy(resid_comp_done_[s]); resid_comp_done_[s] = nullptr; }
             if (resid_d2h_done_[s]) { cudaEventDestroy(resid_d2h_done_[s]); resid_d2h_done_[s] = nullptr; }
         }
+        if (kv_ready_ev_) { cudaEventDestroy(kv_ready_ev_); kv_ready_ev_ = nullptr; }
+        if (kv_d2h_done_ev_) { cudaEventDestroy(kv_d2h_done_ev_); kv_d2h_done_ev_ = nullptr; }
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_w_f16_); cf(d_norm_x_); cf(d_sub_out_);
         cf(d_shared_scratch_); cf(d_x_scale_); cf(d_swa_k_); cf(d_swa_v_);
@@ -934,6 +947,7 @@ public:
         if (comp_st_) { cudaStreamDestroy(comp_st_); comp_st_ = nullptr; }
         if (cpy_st_) { cudaStreamDestroy(cpy_st_); cpy_st_ = nullptr; }
         if (resid_st_) { cudaStreamDestroy(resid_st_); resid_st_ = nullptr; }
+        if (kv_d2h_st_) { cudaStreamDestroy(kv_d2h_st_); kv_d2h_st_ = nullptr; }
         cudaDeviceReset();
         initialized_ = false;
 #if defined(__linux__)
@@ -1014,7 +1028,19 @@ public:
             CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
+    static constexpr int kHostLayerSlots = 3;
+
     using GlobalLayerCb = std::function<void(int layer_idx, const __half* d_glob_k, const __half* d_glob_v, cudaStream_t st)>;
+    using LastGlobalSliceCb = std::function<void(int layer_idx, int ts, int te, const __half* d_glob_k, const __half* d_glob_v, cudaStream_t st)>;
+    using SwaLayerCb = std::function<void(int layer_idx, const __half* d_swa_k, const __half* d_swa_v, int swa_cap, int swa_beg, cudaStream_t st)>;
+    using DflashTapCb = std::function<void(int layer_idx, const __half* h_resid_tail, int swa_beg)>;
+
+    struct PrefillV2Callbacks {
+        LastGlobalSliceCb on_last_global_slice;
+        SwaLayerCb on_swa_layer;
+        uint64_t dflash_tap_mask = 0;
+        DflashTapCb on_dflash_tap;
+    };
 
     struct RunStats {
         double embed_ms = 0.0;
@@ -1040,7 +1066,8 @@ public:
     RunStats run_prefill(const int32_t* tokens, int P, bool want_final_hidden,
                          const GlobalLayerCb& on_global_layer,
                          const NvmlGuard* nvml,
-                         std::vector<__half>* out_final_hidden = nullptr) {
+                         std::vector<__half>* out_final_hidden = nullptr,
+                         const PrefillV2Callbacks* v2_cb = nullptr) {
         RunStats st{};
         const double t_total0 = now_ms();
         ensure_initialized();
@@ -1065,16 +1092,20 @@ public:
 
         const int Mmax = M_max_;
         const int nB = (P + Mmax - 1) / Mmax;
+        const int swa_beg = (P > meta_.swa_window) ? (P - meta_.swa_window) : 0;
         const bool is_f16_tiled = (active_mode_ == GemmMode::FP16_ACCUM_TILED);
 
-        // Scratch layout for FP32_ACCUM mode
+        // Scratch layout for FP32_ACCUM mode (supports both stacked [Q,Gate,K,V] 8704-wide and separate fallback)
         uint8_t* sb32 = d_shared_scratch_;
-        float*  d_q_f32    = reinterpret_cast<float*>(sb32);  sb32 += align_up(static_cast<size_t>(Mmax) * 4096 * 4, 256);
+        float*  d_qgkv_f32 = reinterpret_cast<float*>(sb32);  sb32 += align_up(static_cast<size_t>(Mmax) * 8704 * 4, 256);
         __half* d_q_f16_32 = reinterpret_cast<__half*>(sb32); sb32 += align_up(static_cast<size_t>(Mmax) * 4096 * 2, 256);
-        float*  d_gate_f32 = reinterpret_cast<float*>(sb32);  sb32 += align_up(static_cast<size_t>(Mmax) * 4096 * 4, 256);
-        __half* d_ao_32    = reinterpret_cast<__half*>(sb32); sb32 += align_up(static_cast<size_t>(Mmax) * 4096 * 2, 256);
-        float*  d_k_f32    = reinterpret_cast<float*>(sb32);  sb32 += align_up(static_cast<size_t>(Mmax) * 256 * 4, 256);
-        float*  d_v_f32    = reinterpret_cast<float*>(sb32);
+        __half* d_ao_32    = reinterpret_cast<__half*>(sb32);
+
+        // Non-stacked FP32_ACCUM aliases inside d_qgkv_f32 (68 MiB = Mmax*8704*4 exact!)
+        float*  d_q_f32    = d_qgkv_f32;
+        float*  d_gate_f32 = d_qgkv_f32 + static_cast<size_t>(Mmax) * 4096;
+        float*  d_k_f32    = d_gate_f32 + static_cast<size_t>(Mmax) * 4096;
+        float*  d_v_f32    = d_k_f32    + static_cast<size_t>(Mmax) * 256;
 
         // Scratch layout for fused FP16_ACCUM_TILED mode (and shared FP16 FFN scratch for FP32_ACCUM!)
         uint8_t* sb16 = d_shared_scratch_;
@@ -1092,27 +1123,32 @@ public:
         __half* d_ffn_u_h  = reinterpret_cast<__half*>(d_shared_scratch_ + ffn_h_stride);
         __half* d_ffn_a16  = reinterpret_cast<__half*>(d_shared_scratch_ + 2 * ffn_h_stride);
 
+        // 3-slot pinned host NVMe ring buffer -> absorbs NVMe latency spikes with 0 extra VRAM!
         std::mutex io_mu;
         std::condition_variable io_cv;
-        int slot_ready_layer[2] = {-1, -1};
-        bool slot_free[2] = {true, true};
+        int slot_ready_layer[kHostLayerSlots];
+        bool slot_free[kHostLayerSlots];
+        for (int s = 0; s < kHostLayerSlots; ++s) {
+            slot_ready_layer[s] = -1;
+            slot_free[s] = true;
+        }
         std::exception_ptr io_exc = nullptr;
         bool io_stop = false;
 
         std::thread io_thr([&]() {
             try {
                 for (int l = 0; l < meta_.n_layer; ++l) {
-                    const int sl = l & 1;
+                    const int hsl = l % kHostLayerSlots;
                     {
                         std::unique_lock<std::mutex> lk(io_mu);
-                        io_cv.wait(lk, [&]() { return slot_free[sl] || io_stop; });
+                        io_cv.wait(lk, [&]() { return slot_free[hsl] || io_stop; });
                         if (io_stop) return;
-                        slot_free[sl] = false;
+                        slot_free[hsl] = false;
                     }
-                    meta_.read_layer_into(l, h_layer_[sl]);
+                    meta_.read_layer_into(l, h_layer_[hsl]);
                     {
                         std::lock_guard<std::mutex> lk(io_mu);
-                        slot_ready_layer[sl] = l;
+                        slot_ready_layer[hsl] = l;
                     }
                     io_cv.notify_all();
                 }
@@ -1136,53 +1172,54 @@ public:
         const float kq_scale = 1.f / std::sqrt(static_cast<float>(meta_.hd));
         const float nv4_deq_mul = is_f16_tiled ? 1.f : (1.f / 32.f);
         const float nv4_alpha_mul = is_f16_tiled ? 1.f : 32.f;
+        bool kv_d2h_pending = false;
 
         auto wait_and_start_h2d = [&](int l) {
-            const int sl = l & 1;
+            const int hsl = l % kHostLayerSlots;
+            const int dsl = l & 1;
             const double tw0 = now_ms();
             {
                 std::unique_lock<std::mutex> lk(io_mu);
-                io_cv.wait(lk, [&]() { return slot_ready_layer[sl] == l || io_exc != nullptr; });
+                io_cv.wait(lk, [&]() { return slot_ready_layer[hsl] == l || io_exc != nullptr; });
                 if (io_exc) std::rethrow_exception(io_exc);
             }
             st.io_wait_ms += (now_ms() - tw0);
             if (l >= 2) {
-                CK_CUDA(cudaStreamWaitEvent(cpy_st_, comp_done_[sl], 0));
+                CK_CUDA(cudaStreamWaitEvent(cpy_st_, comp_done_[dsl], 0));
             }
-            CK_CUDA(cudaMemcpyAsync(d_layer_[sl], h_layer_[sl], meta_.layers[l].total_buf_bytes,
+            CK_CUDA(cudaMemcpyAsync(d_layer_[dsl], h_layer_[hsl], meta_.layers[l].total_buf_bytes,
                                     cudaMemcpyHostToDevice, cpy_st_));
-            CK_CUDA(cudaEventRecord(h2d_done_[sl], cpy_st_));
+            CK_CUDA(cudaEventRecord(h2d_done_[dsl], cpy_st_));
+            CK_CUDA(cudaEventRecord(host_h2d_done_[hsl], cpy_st_));
         };
 
         try {
             wait_and_start_h2d(0);
 
             for (int l = 0; l < meta_.n_layer; ++l) {
-                const int sl = l & 1;
+                const int dsl = l & 1;
+                const int hsl = l % kHostLayerSlots;
                 const auto& lp = meta_.layers[l];
-                const uint8_t* dl = d_layer_[sl];
+                const uint8_t* dl = d_layer_[dsl];
 
-                CK_CUDA(cudaStreamWaitEvent(comp_st_, h2d_done_[sl], 0));
-
-                if (l + 2 < meta_.n_layer) {
-                    CK_CUDA(cudaEventSynchronize(h2d_done_[sl]));
-                    {
-                        std::lock_guard<std::mutex> lk(io_mu);
-                        slot_ready_layer[sl] = -1;
-                        slot_free[sl] = true;
-                    }
-                    io_cv.notify_all();
+                // KV15 v2: Capture pre-layer DFlash tap residual BEFORE layer l modifies h_resid
+                // (matches GlEngine::prefill capturing G.df_tap before layer l executes!)
+                if (v2_cb && v2_cb->on_dflash_tap && ((v2_cb->dflash_tap_mask >> l) & 1ULL)) {
+                    if (l > 0) CK_CUDA(cudaStreamSynchronize(resid_st_));
+                    v2_cb->on_dflash_tap(l, h_resid + static_cast<size_t>(swa_beg) * meta_.D, swa_beg);
                 }
+
+                CK_CUDA(cudaStreamWaitEvent(comp_st_, h2d_done_[dsl], 0));
 
                 bool kicked_next = false;
                 auto try_kick_next = [&](bool must_wait) {
                     if (kicked_next || l + 1 >= meta_.n_layer) return;
-                    const int nsl = (l + 1) & 1;
+                    const int nhsl = (l + 1) % kHostLayerSlots;
                     bool ready = false;
                     {
                         std::lock_guard<std::mutex> lk(io_mu);
                         if (io_exc) std::rethrow_exception(io_exc);
-                        ready = (slot_ready_layer[nsl] == l + 1);
+                        ready = (slot_ready_layer[nhsl] == l + 1);
                     }
                     if (ready || must_wait) {
                         wait_and_start_h2d(l + 1);
@@ -1198,6 +1235,7 @@ public:
                 const float* d_ffn_post_norm  = reinterpret_cast<const float*>(dl + lp.norm_off_in_buf[NORM_FFN_POST]);
 
                 const bool is_last_global_only = (!want_final_hidden && l == meta_.n_layer - 1 && !lp.is_swa);
+                const bool stream_last_slices = is_last_global_only && v2_cb && static_cast<bool>(v2_cb->on_last_global_slice);
 
                 auto deq_mat = [&](LayerMatId mid, __half* dst) -> float {
                     const auto& m = lp.mats[mid];
@@ -1247,21 +1285,39 @@ public:
                     }
                 };
 
+                // Don't overwrite d_swa_k/v or d_glob_k/v before previous async KV D2H finishes
+                if (kv_d2h_pending) {
+                    CK_CUDA(cudaStreamWaitEvent(comp_st_, kv_d2h_done_ev_, 0));
+                    kv_d2h_pending = false;
+                }
+
                 // ---------------- Pass 1: Attention (dequant all 5 Attn weights ONCE per layer!)
+                // Layout [W_q (4096), W_gate (4096), W_k (256), W_v (256)] contiguous -> 8704-wide stacked GEMM in fp32 mode!
                 size_t aoff = 0;
                 __half* w_q    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WQ].N) * lp.mats[MAT_WQ].K;
+                __half* w_gate = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WGATE].N) * lp.mats[MAT_WGATE].K;
                 __half* w_k    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WK].N) * lp.mats[MAT_WK].K;
                 __half* w_v    = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WV].N) * lp.mats[MAT_WV].K;
-                __half* w_gate = d_w_f16_ + aoff; aoff += static_cast<size_t>(lp.mats[MAT_WGATE].N) * lp.mats[MAT_WGATE].K;
                 __half* w_o    = d_w_f16_ + aoff;
 
-                const float sc_k = deq_mat(MAT_WK, w_k);
-                const float sc_v = deq_mat(MAT_WV, w_v);
-                float sc_q = 1.f, sc_gate = 1.f, sc_o = 1.f;
-                if (!is_last_global_only) {
-                    sc_q    = deq_mat(MAT_WQ, w_q);
-                    sc_gate = deq_mat(MAT_WGATE, w_gate);
-                    sc_o    = deq_mat(MAT_WO, w_o);
+                const bool stack_qgkv = (!is_f16_tiled && !is_last_global_only &&
+                                         lp.mats[MAT_WQ].type == GT_NVFP4 && lp.mats[MAT_WGATE].type == GT_NVFP4 &&
+                                         lp.mats[MAT_WK].type == GT_NVFP4 && lp.mats[MAT_WV].type == GT_NVFP4);
+                float sc_k = 1.f, sc_v = 1.f, sc_q = 1.f, sc_gate = 1.f, sc_o = 1.f;
+                if (stack_qgkv) {
+                    dequant_mat_to_f16(dl, lp.mats[MAT_WQ],    w_q,    lp.mats[MAT_WQ].w_scale * 16.f);
+                    dequant_mat_to_f16(dl, lp.mats[MAT_WGATE], w_gate, lp.mats[MAT_WGATE].w_scale * 16.f);
+                    dequant_mat_to_f16(dl, lp.mats[MAT_WK],    w_k,    lp.mats[MAT_WK].w_scale * 16.f);
+                    dequant_mat_to_f16(dl, lp.mats[MAT_WV],    w_v,    lp.mats[MAT_WV].w_scale * 16.f);
+                    sc_o = deq_mat(MAT_WO, w_o);
+                } else {
+                    sc_k = deq_mat(MAT_WK, w_k);
+                    sc_v = deq_mat(MAT_WV, w_v);
+                    if (!is_last_global_only) {
+                        sc_q    = deq_mat(MAT_WQ, w_q);
+                        sc_gate = deq_mat(MAT_WGATE, w_gate);
+                        sc_o    = deq_mat(MAT_WO, w_o);
+                    }
                 }
 
                 __half* kv_k = lp.is_swa ? d_swa_k_ : d_glob_k_;
@@ -1282,6 +1338,11 @@ public:
                                 nullptr, d_k_h, d_v_h, d_x_scale_, 1.f, sc_k, sc_v,
                                 d_q_norm, d_k_norm, d_q_f16_16, d_glob_k_, d_glob_v_,
                                 M, pos0, P, false, 0, meta_.rope_base, meta_.eps);
+                            if (stream_last_slices) {
+                                CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                                CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                                v2_cb->on_last_global_slice(l, pos0, pos0 + M, d_glob_k_, d_glob_v_, kv_d2h_st_);
+                            }
                             return;
                         }
 
@@ -1294,13 +1355,13 @@ public:
                             d_q_norm, d_k_norm, d_q_f16_16, kv_k, kv_v,
                             M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps);
 
-                        dim3 gfa((M + 3) / 4, 2);
+                        dim3 gfa((M + 7) / 8, 2);
                         if (lp.is_swa) {
-                            k_fa_sm86_tc<true, __half><<<gfa, 128, 0, comp_st_>>>(
+                            k_fa_sm86_tc<true, __half><<<gfa, 256, 0, comp_st_>>>(
                                 d_q_f16_16, d_gate_h, d_x_scale_, sc_gate, d_ao_16, d_swa_k_, d_swa_v_,
                                 M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
                         } else {
-                            k_fa_sm86_tc<false, __half><<<gfa, 128, 0, comp_st_>>>(
+                            k_fa_sm86_tc<false, __half><<<gfa, 256, 0, comp_st_>>>(
                                 d_q_f16_16, d_gate_h, d_x_scale_, sc_gate, d_ao_16, d_glob_k_, d_glob_v_,
                                 M, pos0, P, 0, 0, kq_scale);
                         }
@@ -1314,36 +1375,66 @@ public:
                         k_rmsnorm_f16_to_f16<false><<<M, 256, 0, comp_st_>>>(
                             d_res_h, d_attn_norm, d_norm_x_, nullptr, M, meta_.D, meta_.eps);
 
-                        run_gemm_f32_out(d_norm_x_, w_k, d_k_f32, M, 256, meta_.D, sc_k);
-                        run_gemm_f32_out(d_norm_x_, w_v, d_v_f32, M, 256, meta_.D, sc_v);
-
                         if (is_last_global_only) {
+                            run_gemm_f32_out(d_norm_x_, w_k, d_k_f32, M, 256, meta_.D, sc_k);
+                            run_gemm_f32_out(d_norm_x_, w_v, d_v_f32, M, 256, meta_.D, sc_v);
                             dim3 gqk(M, 36);
                             k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
                                 nullptr, d_k_f32, d_v_f32, nullptr, 1.f, 1.f, 1.f,
                                 d_q_norm, d_k_norm, d_q_f16_32, d_glob_k_, d_glob_v_,
                                 M, pos0, P, false, 0, meta_.rope_base, meta_.eps);
+                            if (stream_last_slices) {
+                                CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                                CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                                v2_cb->on_last_global_slice(l, pos0, pos0 + M, d_glob_k_, d_glob_v_, kv_d2h_st_);
+                            }
                             return;
                         }
 
-                        run_gemm_f32_out(d_norm_x_, w_q,    d_q_f32,    M, 4096, meta_.D, sc_q);
-                        run_gemm_f32_out(d_norm_x_, w_gate, d_gate_f32, M, 4096, meta_.D, sc_gate);
+                        if (stack_qgkv) {
+                            // Single 8704-wide CUBLAS_COMPUTE_32F GEMM for [Q(4096), Gate(4096), K(256), V(256)]!
+                            run_gemm_f32_out(d_norm_x_, w_q, d_qgkv_f32, M, 8704, meta_.D, 1.f / 16.f);
 
-                        dim3 gqk(M, 36);
-                        k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
-                            d_q_f32, d_k_f32, d_v_f32, nullptr, 1.f, 1.f, 1.f,
-                            d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
-                            M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps);
+                            dim3 gqk(M, 36);
+                            k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
+                                d_qgkv_f32, d_qgkv_f32 + 8192, d_qgkv_f32 + 8448,
+                                nullptr, 1.f, 1.f, 1.f,
+                                d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
+                                M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps,
+                                8704, 8704);
 
-                        dim3 gfa((M + 3) / 4, 2);
-                        if (lp.is_swa) {
-                            k_fa_sm86_tc<true, float><<<gfa, 128, 0, comp_st_>>>(
-                                d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
-                                M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
+                            dim3 gfa((M + 7) / 8, 2);
+                            if (lp.is_swa) {
+                                k_fa_sm86_tc<true, float><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_qgkv_f32 + 4096, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
+                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale, 8704);
+                            } else {
+                                k_fa_sm86_tc<false, float><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_qgkv_f32 + 4096, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
+                                    M, pos0, P, 0, 0, kq_scale, 8704);
+                            }
                         } else {
-                            k_fa_sm86_tc<false, float><<<gfa, 128, 0, comp_st_>>>(
-                                d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
-                                M, pos0, P, 0, 0, kq_scale);
+                            run_gemm_f32_out(d_norm_x_, w_k,    d_k_f32,    M, 256,  meta_.D, sc_k);
+                            run_gemm_f32_out(d_norm_x_, w_v,    d_v_f32,    M, 256,  meta_.D, sc_v);
+                            run_gemm_f32_out(d_norm_x_, w_q,    d_q_f32,    M, 4096, meta_.D, sc_q);
+                            run_gemm_f32_out(d_norm_x_, w_gate, d_gate_f32, M, 4096, meta_.D, sc_gate);
+
+                            dim3 gqk(M, 36);
+                            k_qk_rope_kv_store<float><<<gqk, 128, 0, comp_st_>>>(
+                                d_q_f32, d_k_f32, d_v_f32, nullptr, 1.f, 1.f, 1.f,
+                                d_q_norm, d_k_norm, d_q_f16_32, kv_k, kv_v,
+                                M, pos0, kv_stride, lp.is_swa, swa_cap_, meta_.rope_base, meta_.eps);
+
+                            dim3 gfa((M + 7) / 8, 2);
+                            if (lp.is_swa) {
+                                k_fa_sm86_tc<true, float><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_swa_k_, d_swa_v_,
+                                    M, pos0, swa_cap_, meta_.swa_window, swa_cap_, kq_scale);
+                            } else {
+                                k_fa_sm86_tc<false, float><<<gfa, 256, 0, comp_st_>>>(
+                                    d_q_f16_32, d_gate_f32, nullptr, 1.f, d_ao_32, d_glob_k_, d_glob_v_,
+                                    M, pos0, P, 0, 0, kq_scale);
+                            }
                         }
 
                         run_gemm_f32_out(d_ao_32, w_o, d_sub_out_, M, meta_.D, 4096, sc_o);
@@ -1353,7 +1444,14 @@ public:
                     }
                 });
 
-                // ---------------- Pass 2: FFN (dequant ALL 3 FFN weights ONCE in fp16-tiled mode!)
+                // Record KV completion right after Attn pass so async KV D2H overlaps with Pass 2 (FFN)!
+                const bool need_glob_cb = (!lp.is_swa && on_global_layer && !stream_last_slices);
+                const bool need_swa_cb  = (lp.is_swa && v2_cb && static_cast<bool>(v2_cb->on_swa_layer));
+                if (need_glob_cb || need_swa_cb) {
+                    CK_CUDA(cudaEventRecord(kv_ready_ev_, comp_st_));
+                }
+
+                // ---------------- Pass 2: FFN (dequant ALL 3 FFN weights ONCE in BOTH fp32 and fp16-tiled!)
                 if (!is_last_global_only) {
                     const size_t w_stride = static_cast<size_t>(meta_.F) * meta_.D;
                     if (is_f16_tiled) {
@@ -1390,8 +1488,6 @@ public:
                             }
                         });
                     } else {
-                        // Unlocked / FP32_ACCUM: hold ALL 3 FFN weights resident (1x dequant/layer) +
-                        // single stacked [W_fg; W_fu] (N=2*F) CUBLAS_COMPUTE_32F -> CUDA_R_16F GEMM + uint4 SwiGLU!
                         __half* w_fg = d_w_f16_;
                         __half* w_fu = d_w_f16_ + w_stride;
                         __half* w_fd = d_w_f16_ + 2 * w_stride;
@@ -1400,7 +1496,6 @@ public:
                         const bool stack_gu = (m_fg.type == GT_NVFP4 && m_fu.type == GT_NVFP4);
                         float sc_fg = 1.f, sc_fu = 1.f;
                         if (stack_gu) {
-                            // Bake w_scale * 16 into FP16 weights so both matrices share alpha = 1/16 with zero subnormal underflow!
                             dequant_mat_to_f16(dl, m_fg, w_fg, m_fg.w_scale * 16.f);
                             dequant_mat_to_f16(dl, m_fu, w_fu, m_fu.w_scale * 16.f);
                         } else {
@@ -1437,11 +1532,20 @@ public:
                     }
                 }
 
-                if (!lp.is_swa && on_global_layer) {
-                    on_global_layer(l, d_glob_k_, d_glob_v_, comp_st_);
+                // Pull KV over PCIe on kv_d2h_st_ (waits ONLY on Pass 1 kv_ready_ev_, overlaps 100% with Pass 2 FFN!)
+                if (need_glob_cb) {
+                    CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                    on_global_layer(l, d_glob_k_, d_glob_v_, kv_d2h_st_);
+                    CK_CUDA(cudaEventRecord(kv_d2h_done_ev_, kv_d2h_st_));
+                    kv_d2h_pending = true;
+                } else if (need_swa_cb) {
+                    CK_CUDA(cudaStreamWaitEvent(kv_d2h_st_, kv_ready_ev_, 0));
+                    v2_cb->on_swa_layer(l, d_swa_k_, d_swa_v_, swa_cap_, swa_beg, kv_d2h_st_);
+                    CK_CUDA(cudaEventRecord(kv_d2h_done_ev_, kv_d2h_st_));
+                    kv_d2h_pending = true;
                 }
 
-                CK_CUDA(cudaEventRecord(comp_done_[sl], comp_st_));
+                CK_CUDA(cudaEventRecord(comp_done_[dsl], comp_st_));
 
                 if (l == 3 || l == meta_.n_layer - 1) {
                     if (nvml && nvml->available()) {
@@ -1458,9 +1562,21 @@ public:
                 }
 
                 try_kick_next(true);
+
+                // Release host ring slot AFTER enqueuing layer l + kicking l+1 so comp_st_ never waits on CPU!
+                if (l + kHostLayerSlots < meta_.n_layer) {
+                    CK_CUDA(cudaEventSynchronize(host_h2d_done_[hsl]));
+                    {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        slot_ready_layer[hsl] = -1;
+                        slot_free[hsl] = true;
+                    }
+                    io_cv.notify_all();
+                }
             }
             CK_CUDA(cudaStreamSynchronize(comp_st_));
             CK_CUDA(cudaStreamSynchronize(resid_st_));
+            CK_CUDA(cudaStreamSynchronize(kv_d2h_st_));
         } catch (...) {
             cleanup_io();
             release_job_buffers();
@@ -1500,6 +1616,30 @@ public:
         } else {
             throw std::runtime_error("unsupported KV_SLICE dtype");
         }
+    }
+
+    // KV15 v2: Extract [swa_beg, P) from SWA ring buffer d_swa_k/v ([2, swa_cap, 128] FP16) into FP16 HEAD_SPLIT_K_THEN_V!
+    void copy_swa_kv_tail(const __half* d_swa_k, const __half* d_swa_v, int swa_cap, int swa_beg, int P,
+                          uint8_t* h_dst, cudaStream_t st) {
+        const int T = P - swa_beg;
+        if (T <= 0) return;
+        const size_t plane = static_cast<size_t>(T) * 128 * 2;
+        const int s0 = swa_beg & (swa_cap - 1);
+        const int n1 = std::min(T, swa_cap - s0);
+        const int n2 = T - n1;
+        const size_t b1 = static_cast<size_t>(n1) * 128 * 2;
+        const size_t b2 = static_cast<size_t>(n2) * 128 * 2;
+        for (int h = 0; h < 2; ++h) {
+            const __half* kh = d_swa_k + static_cast<size_t>(h) * swa_cap * 128;
+            const __half* vh = d_swa_v + static_cast<size_t>(h) * swa_cap * 128;
+            uint8_t* dk = h_dst + (static_cast<size_t>(2 * h) + 0) * plane;
+            uint8_t* dv = h_dst + (static_cast<size_t>(2 * h) + 1) * plane;
+            CK_CUDA(cudaMemcpyAsync(dk, kh + static_cast<size_t>(s0) * 128, b1, cudaMemcpyDeviceToHost, st));
+            if (n2 > 0) CK_CUDA(cudaMemcpyAsync(dk + b1, kh, b2, cudaMemcpyDeviceToHost, st));
+            CK_CUDA(cudaMemcpyAsync(dv, vh + static_cast<size_t>(s0) * 128, b1, cudaMemcpyDeviceToHost, st));
+            if (n2 > 0) CK_CUDA(cudaMemcpyAsync(dv + b1, vh, b2, cudaMemcpyDeviceToHost, st));
+        }
+        CK_CUDA(cudaStreamSynchronize(st));
     }
 
     cudaStream_t comp_stream() const { return comp_st_; }
@@ -1578,14 +1718,18 @@ private:
     cudaStream_t comp_st_ = nullptr;
     cudaStream_t cpy_st_ = nullptr;
     cudaStream_t resid_st_ = nullptr;
+    cudaStream_t kv_d2h_st_ = nullptr;
     cudaEvent_t h2d_done_[2] = {};
+    cudaEvent_t host_h2d_done_[kHostLayerSlots] = {};
     cudaEvent_t comp_done_[2] = {};
     cudaEvent_t resid_h2d_done_[2] = {};
     cudaEvent_t resid_comp_done_[2] = {};
     cudaEvent_t resid_d2h_done_[2] = {};
+    cudaEvent_t kv_ready_ev_ = nullptr;
+    cudaEvent_t kv_d2h_done_ev_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
 
-    uint8_t* h_layer_[2] = {};
+    uint8_t* h_layer_[kHostLayerSlots] = {};
     uint8_t* d_layer_[2] = {};
     __half* d_w_f16_ = nullptr;
 
@@ -2013,8 +2157,8 @@ int run_parity_test(const ModelMeta& meta, int P, uint8_t dtype, GemmMode gemm_m
                     }
             CK_CUDA(cudaMemcpyAsync(dka16, hka16.data(), hka16.size() * 2, cudaMemcpyHostToDevice, eng.comp_stream()));
             CK_CUDA(cudaMemcpyAsync(dva16, hva16.data(), hva16.size() * 2, cudaMemcpyHostToDevice, eng.comp_stream()));
-            dim3 gtc((P + 3) / 4, 2);
-            k_fa_sm86_tc<true, float><<<gtc, 128, 0, eng.comp_stream()>>>(dq16, d_g, nullptr, 1.f, dao16, dka16, dva16, P, 0, 4096, meta.swa_window, 4096, kq_sc);
+            dim3 gtc((P + 7) / 8, 2);
+            k_fa_sm86_tc<true, float><<<gtc, 256, 0, eng.comp_stream()>>>(dq16, d_g, nullptr, 1.f, dao16, dka16, dva16, P, 0, 4096, meta.swa_window, 4096, kq_sc);
             std::vector<float> ao_ref(static_cast<size_t>(P) * 4096);
             std::vector<__half> ao_tc(static_cast<size_t>(P) * 4096);
             CK_CUDA(cudaMemcpyAsync(ao_ref.data(), d_ao, ao_ref.size() * 4, cudaMemcpyDeviceToHost, eng.comp_stream()));
@@ -2397,15 +2541,23 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
             }
             PrefillReqHeader req{};
             std::memcpy(&req, payload.data(), sizeof(req));
-            const size_t exp_pl = sizeof(PrefillReqHeader) + static_cast<size_t>(req.prefill_tokens) * sizeof(int32_t);
+            const bool want_swa = (req.req_flags & REQ_INCLUDE_SWA) != 0;
+            bool want_dflash = (req.req_flags & REQ_INCLUDE_DFLASH) != 0;
+            const size_t base_pl = sizeof(PrefillReqHeader) + static_cast<size_t>(req.prefill_tokens) * sizeof(int32_t);
+            const size_t exp_pl = base_pl + (want_dflash ? sizeof(uint64_t) : 0);
             if (payload.size() != exp_pl) {
-                send_abort(ABORT_WORKER_OOM_OR_ERROR, 1, "PREFILL_REQ token_ids length mismatch");
+                send_abort(ABORT_WORKER_OOM_OR_ERROR, 1, "PREFILL_REQ payload length mismatch");
                 break;
             }
             std::vector<int32_t> tokens(req.prefill_tokens);
             if (req.prefill_tokens > 0) {
                 std::memcpy(tokens.data(), payload.data() + sizeof(PrefillReqHeader),
                             static_cast<size_t>(req.prefill_tokens) * sizeof(int32_t));
+            }
+            uint64_t dflash_tap_mask = 0;
+            if (want_dflash) {
+                std::memcpy(&dflash_tap_mask, payload.data() + base_pl, sizeof(uint64_t));
+                if (dflash_tap_mask == 0) want_dflash = false;
             }
 
             if (req.model_fingerprint != 0 && req.model_fingerprint != meta.fingerprint) {
@@ -2474,18 +2626,27 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
             si.swa_window         = static_cast<uint16_t>(meta.swa_window);
             kv15::Header sih{};
             sih.msg_type = MSG_SESSION_INIT;
+            sih.flags = static_cast<uint16_t>(
+                FLAG_GLOBAL_ATTN |
+                (want_swa ? FLAG_SWA_INCLUDED : 0) |
+                (want_dflash ? FLAG_IS_DFLASH : 0));
             sih.session_id = sid;
             sih.seq_no = seq_no++;
             if (!kv15::write_frame(cfd, sih, &si, sizeof(si), use_crc, err)) break;
 
-            // --- Pipelined Egress Thread (with 2s PING keepalive to satisfy decode's 5s stall watchdog!) ---
-            struct EgressLayer {
+            // --- Pipelined Egress Thread (supports v1 Global + v2 SWA tail + v2 DFlash taps + L51 slice streaming + 2s PING) ---
+            enum class EgressKind { GLOBAL_LAYER, GLOBAL_SLICE, SWA_LAYER, DFLASH_TAP };
+            struct EgressItem {
+                EgressKind kind = EgressKind::GLOBAL_LAYER;
                 int layer_idx = 0;
+                int token_start = 0;
+                int token_end = 0;
+                bool is_layer_end = false;
                 std::vector<uint8_t> data;
             };
             std::mutex eq_mu;
             std::condition_variable eq_cv;
-            std::deque<EgressLayer> eq;
+            std::deque<EgressItem> eq;
             bool eq_done = false;
             std::atomic<bool> eq_failed{false};
             std::string eq_err;
@@ -2528,7 +2689,6 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
                                 pong.seq_no = ah.seq_no;
                                 if (!kv15::write_frame(cfd, pong, nullptr, 0, use_crc, terr)) return false;
                             }
-                            // else PONG reply to our keepalive PING: ignore
                         } else if (ah.msg_type == MSG_ABORT) {
                             terr = std::string("peer ABORT(") + abort_reason_str(ah.flags) + ")";
                             return false;
@@ -2536,8 +2696,43 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
                     }
                 };
 
+                auto send_credited_slice = [&](uint16_t flags, int layer_idx, uint8_t dtype,
+                                               int ts, int te, const uint8_t* ptr, size_t len) -> bool {
+                    while (inflight + len > peer_credits) {
+                        if (!drain_peer_frames(true)) return false;
+                    }
+                    if (!drain_peer_frames(false)) return false;
+                    kv15::Header kh{};
+                    kh.msg_type    = MSG_KV_SLICE;
+                    kh.flags       = flags;
+                    kh.session_id  = sid;
+                    kh.seq_no      = seq_no++;
+                    kh.layer_idx   = static_cast<uint16_t>(layer_idx);
+                    kh.dtype       = dtype;
+                    kh.kv_layout   = LAYOUT_HEAD_SPLIT_K_THEN_V;
+                    kh.token_start = static_cast<uint32_t>(ts);
+                    kh.token_end   = static_cast<uint32_t>(te);
+                    if (!kv15::write_frame(cfd, kh, ptr, len, use_crc, terr)) return false;
+                    inflight += len;
+                    last_tx_s = now_s();
+                    return true;
+                };
+
+                auto send_layer_done = [&](uint16_t flags, int layer_idx) -> bool {
+                    kv15::Header lh{};
+                    lh.msg_type   = MSG_LAYER_DONE;
+                    lh.flags      = flags;
+                    lh.session_id = sid;
+                    lh.seq_no     = seq_no++;
+                    lh.layer_idx  = static_cast<uint16_t>(layer_idx);
+                    if (!kv15::write_frame(cfd, lh, nullptr, 0, use_crc, terr)) return false;
+                    last_tx_s = now_s();
+                    return true;
+                };
+
+                std::vector<uint8_t> slice_buf;
                 while (true) {
-                    EgressLayer item;
+                    EgressItem item;
                     bool got_item = false;
                     {
                         std::unique_lock<std::mutex> lk(eq_mu);
@@ -2554,12 +2749,7 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
                         }
                     }
 
-                    // Drain any incoming ACK/ABORT/PONG and send keepalive PING if >2s quiet!
-                    if (!drain_peer_frames(false)) {
-                        eq_err = terr;
-                        eq_failed.store(true);
-                        return;
-                    }
+                    if (!drain_peer_frames(false)) { eq_err = terr; eq_failed.store(true); return; }
                     if (!got_item) {
                         if (now_s() - last_tx_s >= 2.0) {
                             kv15::Header ping{};
@@ -2568,93 +2758,170 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
                             ping.session_id = sid;
                             ping.seq_no = seq_no++;
                             if (!kv15::write_frame(cfd, ping, nullptr, 0, use_crc, terr)) {
-                                eq_err = terr;
-                                eq_failed.store(true);
-                                return;
+                                eq_err = terr; eq_failed.store(true); return;
                             }
                             last_tx_s = now_s();
                         }
                         continue;
                     }
 
-                    const auto full_off = head_split_offsets(static_cast<uint32_t>(P), wire_dtype);
-                    const size_t k_tok_b = (wire_dtype == DTYPE_FP16) ? 256 : 128;
-                    const size_t s_tok_b = (wire_dtype == DTYPE_GL_Q8_PLANAR) ? 8 : 0;
-                    std::vector<uint8_t> slice_buf;
-
-                    for (int ts = 0; ts < P; ts += slice_T) {
-                        const int te = std::min(P, ts + slice_T);
-                        const uint32_t T = static_cast<uint32_t>(te - ts);
-                        const auto soff = head_split_offsets(T, wire_dtype);
-                        const size_t slen = kv_slice_bytes(wire_dtype, T);
-                        slice_buf.resize(slen);
-                        for (int h = 0; h < 2; ++h) {
-                            const uint8_t* sp = item.data.data() + static_cast<size_t>(h) * full_off.head_stride;
-                            uint8_t* dp = slice_buf.data() + static_cast<size_t>(h) * soff.head_stride;
-                            std::memcpy(dp + soff.k_data_off, sp + full_off.k_data_off + ts * k_tok_b, soff.k_data_bytes);
-                            std::memcpy(dp + soff.v_data_off, sp + full_off.v_data_off + ts * k_tok_b, soff.v_data_bytes);
-                            if (s_tok_b > 0) {
-                                std::memcpy(dp + soff.k_scale_off, sp + full_off.k_scale_off + ts * s_tok_b, soff.k_scale_bytes);
-                                std::memcpy(dp + soff.v_scale_off, sp + full_off.v_scale_off + ts * s_tok_b, soff.v_scale_bytes);
+                    if (item.kind == EgressKind::GLOBAL_SLICE) {
+                        if (!send_credited_slice(FLAG_GLOBAL_ATTN, item.layer_idx, wire_dtype,
+                                                 item.token_start, item.token_end,
+                                                 item.data.data(), item.data.size())) {
+                            eq_err = terr; eq_failed.store(true); return;
+                        }
+                        if (item.is_layer_end) {
+                            if (!send_layer_done(FLAG_GLOBAL_ATTN, item.layer_idx)) {
+                                eq_err = terr; eq_failed.store(true); return;
                             }
                         }
-
-                        while (inflight + slen > peer_credits) {
-                            if (!drain_peer_frames(true)) {
-                                eq_err = terr;
-                                eq_failed.store(true);
-                                return;
+                    } else if (item.kind == EgressKind::GLOBAL_LAYER) {
+                        const auto full_off = head_split_offsets(static_cast<uint32_t>(P), wire_dtype);
+                        const size_t k_tok_b = (wire_dtype == DTYPE_FP16) ? 256 : 128;
+                        const size_t s_tok_b = (wire_dtype == DTYPE_GL_Q8_PLANAR) ? 8 : 0;
+                        for (int ts = 0; ts < P; ts += slice_T) {
+                            const int te = std::min(P, ts + slice_T);
+                            const uint32_t T = static_cast<uint32_t>(te - ts);
+                            const auto soff = head_split_offsets(T, wire_dtype);
+                            const size_t slen = kv_slice_bytes(wire_dtype, T);
+                            slice_buf.resize(slen);
+                            for (int h = 0; h < 2; ++h) {
+                                const uint8_t* sp = item.data.data() + static_cast<size_t>(h) * full_off.head_stride;
+                                uint8_t* dp = slice_buf.data() + static_cast<size_t>(h) * soff.head_stride;
+                                std::memcpy(dp + soff.k_data_off, sp + full_off.k_data_off + ts * k_tok_b, soff.k_data_bytes);
+                                std::memcpy(dp + soff.v_data_off, sp + full_off.v_data_off + ts * k_tok_b, soff.v_data_bytes);
+                                if (s_tok_b > 0) {
+                                    std::memcpy(dp + soff.k_scale_off, sp + full_off.k_scale_off + ts * s_tok_b, soff.k_scale_bytes);
+                                    std::memcpy(dp + soff.v_scale_off, sp + full_off.v_scale_off + ts * s_tok_b, soff.v_scale_bytes);
+                                }
+                            }
+                            if (!send_credited_slice(FLAG_GLOBAL_ATTN, item.layer_idx, wire_dtype,
+                                                     ts, te, slice_buf.data(), slice_buf.size())) {
+                                eq_err = terr; eq_failed.store(true); return;
                             }
                         }
-                        if (!drain_peer_frames(false)) {
-                            eq_err = terr;
-                            eq_failed.store(true);
-                            return;
+                        if (!send_layer_done(FLAG_GLOBAL_ATTN, item.layer_idx)) {
+                            eq_err = terr; eq_failed.store(true); return;
                         }
-
-                        kv15::Header kh{};
-                        kh.msg_type    = MSG_KV_SLICE;
-                        kh.flags       = FLAG_GLOBAL_ATTN;
-                        kh.session_id  = sid;
-                        kh.seq_no      = seq_no++;
-                        kh.layer_idx   = static_cast<uint16_t>(item.layer_idx);
-                        kh.dtype       = wire_dtype;
-                        kh.kv_layout   = LAYOUT_HEAD_SPLIT_K_THEN_V;
-                        kh.token_start = static_cast<uint32_t>(ts);
-                        kh.token_end   = static_cast<uint32_t>(te);
-                        if (!kv15::write_frame(cfd, kh, slice_buf.data(), slice_buf.size(), use_crc, terr)) {
-                            eq_err = terr;
-                            eq_failed.store(true);
-                            return;
+                    } else if (item.kind == EgressKind::SWA_LAYER) {
+                        const int total_T = item.token_end - item.token_start;
+                        const auto full_off = head_split_offsets(static_cast<uint32_t>(total_T), DTYPE_FP16);
+                        for (int off_t = 0; off_t < total_T; off_t += slice_T) {
+                            const int T = std::min(slice_T, total_T - off_t);
+                            const int ts = item.token_start + off_t;
+                            const int te = ts + T;
+                            const uint8_t* src_ptr = item.data.data();
+                            size_t slen = item.data.size();
+                            if (T != total_T) {
+                                const auto soff = head_split_offsets(static_cast<uint32_t>(T), DTYPE_FP16);
+                                slen = kv_slice_bytes(DTYPE_FP16, static_cast<uint32_t>(T));
+                                slice_buf.resize(slen);
+                                for (int h = 0; h < 2; ++h) {
+                                    const uint8_t* sp = item.data.data() + static_cast<size_t>(h) * full_off.head_stride;
+                                    uint8_t* dp = slice_buf.data() + static_cast<size_t>(h) * soff.head_stride;
+                                    std::memcpy(dp + soff.k_data_off, sp + full_off.k_data_off + static_cast<size_t>(off_t) * 256, soff.k_data_bytes);
+                                    std::memcpy(dp + soff.v_data_off, sp + full_off.v_data_off + static_cast<size_t>(off_t) * 256, soff.v_data_bytes);
+                                }
+                                src_ptr = slice_buf.data();
+                            }
+                            if (!send_credited_slice(0, item.layer_idx, DTYPE_FP16, ts, te, src_ptr, slen)) {
+                                eq_err = terr; eq_failed.store(true); return;
+                            }
                         }
-                        inflight += slen;
-                        last_tx_s = now_s();
+                        if (!send_layer_done(0, item.layer_idx)) {
+                            eq_err = terr; eq_failed.store(true); return;
+                        }
+                    } else if (item.kind == EgressKind::DFLASH_TAP) {
+                        // Stream row-major [T, D] FP16 in <= 256-token (3.25 MiB) chunks so 8 MiB credit windows never stall!
+                        const int total_T = item.token_end - item.token_start;
+                        const size_t row_bytes = static_cast<size_t>(meta.D) * 2;
+                        const int tap_chunk = 256;
+                        for (int off_t = 0; off_t < total_T; off_t += tap_chunk) {
+                            const int T = std::min(tap_chunk, total_T - off_t);
+                            const int ts = item.token_start + off_t;
+                            const int te = ts + T;
+                            const uint8_t* ptr = item.data.data() + static_cast<size_t>(off_t) * row_bytes;
+                            if (!send_credited_slice(FLAG_IS_DFLASH, item.layer_idx, DTYPE_FP16,
+                                                     ts, te, ptr, static_cast<size_t>(T) * row_bytes)) {
+                                eq_err = terr; eq_failed.store(true); return;
+                            }
+                        }
                     }
-
-                    kv15::Header lh{};
-                    lh.msg_type   = MSG_LAYER_DONE;
-                    lh.flags      = FLAG_GLOBAL_ATTN;
-                    lh.session_id = sid;
-                    lh.seq_no     = seq_no++;
-                    lh.layer_idx  = static_cast<uint16_t>(item.layer_idx);
-                    if (!kv15::write_frame(cfd, lh, nullptr, 0, use_crc, terr)) {
-                        eq_err = terr;
-                        eq_failed.store(true);
-                        return;
-                    }
-                    last_tx_s = now_s();
                 }
             });
 
-            // --- Execute Depth-First Prefill ---
+            // --- Execute Depth-First Prefill (v1 Global + optional v2 SWA tail & DFlash taps + L51 slice streaming) ---
+            WorkerGpuEngine::PrefillV2Callbacks v2_cb{};
+            v2_cb.on_last_global_slice = [&](int layer_idx, int ts, int te,
+                                             const __half* d_gk, const __half* d_gv, cudaStream_t st) {
+                if (eq_failed.load()) throw std::runtime_error("egress failed: " + eq_err);
+                const int T = te - ts;
+                EgressItem item;
+                item.kind = EgressKind::GLOBAL_SLICE;
+                item.layer_idx = layer_idx;
+                item.token_start = ts;
+                item.token_end = te;
+                item.is_layer_end = (te >= P);
+                item.data.resize(kv_slice_bytes(wire_dtype, static_cast<uint32_t>(T)));
+                eng.copy_global_kv_slice(d_gk, d_gv, P, ts, T, wire_dtype, item.data.data(), st);
+                {
+                    std::lock_guard<std::mutex> lk(eq_mu);
+                    eq.push_back(std::move(item));
+                }
+                eq_cv.notify_one();
+            };
+            if (want_swa) {
+                v2_cb.on_swa_layer = [&](int layer_idx, const __half* d_sk, const __half* d_sv,
+                                         int swa_cap, int swa_beg, cudaStream_t st) {
+                    if (eq_failed.load()) throw std::runtime_error("egress failed: " + eq_err);
+                    const int T = P - swa_beg;
+                    EgressItem item;
+                    item.kind = EgressKind::SWA_LAYER;
+                    item.layer_idx = layer_idx;
+                    item.token_start = swa_beg;
+                    item.token_end = P;
+                    item.data.resize(kv_slice_bytes(DTYPE_FP16, static_cast<uint32_t>(T)));
+                    eng.copy_swa_kv_tail(d_sk, d_sv, swa_cap, swa_beg, P, item.data.data(), st);
+                    {
+                        std::lock_guard<std::mutex> lk(eq_mu);
+                        eq.push_back(std::move(item));
+                    }
+                    eq_cv.notify_one();
+                };
+            }
+            if (want_dflash) {
+                v2_cb.dflash_tap_mask = dflash_tap_mask;
+                v2_cb.on_dflash_tap = [&](int layer_idx, const __half* h_resid_tail, int swa_beg) {
+                    if (eq_failed.load()) throw std::runtime_error("egress failed: " + eq_err);
+                    const int T = P - swa_beg;
+                    const size_t bytes = dflash_tap_slice_bytes(static_cast<uint32_t>(T), meta.D);
+                    EgressItem item;
+                    item.kind = EgressKind::DFLASH_TAP;
+                    item.layer_idx = layer_idx;
+                    item.token_start = swa_beg;
+                    item.token_end = P;
+                    item.data.resize(bytes);
+                    std::memcpy(item.data.data(), h_resid_tail, bytes);
+                    {
+                        std::lock_guard<std::mutex> lk(eq_mu);
+                        eq.push_back(std::move(item));
+                    }
+                    eq_cv.notify_one();
+                };
+            }
+
             bool job_ok = true;
             try {
                 auto stats = eng.run_prefill(
                     tokens.data(), P, false,
                     [&](int layer_idx, const __half* d_gk, const __half* d_gv, cudaStream_t st) {
                         if (eq_failed.load()) throw std::runtime_error("egress failed: " + eq_err);
-                        EgressLayer item;
+                        EgressItem item;
+                        item.kind = EgressKind::GLOBAL_LAYER;
                         item.layer_idx = layer_idx;
+                        item.token_start = 0;
+                        item.token_end = P;
                         item.data.resize(kv_slice_bytes(wire_dtype, static_cast<uint32_t>(P)));
                         const auto full_off = head_split_offsets(static_cast<uint32_t>(P), wire_dtype);
                         const size_t k_tok_b = (wire_dtype == DTYPE_FP16) ? 256 : 128;
@@ -2682,7 +2949,7 @@ int run_tcp_daemon(const ModelMeta& meta, const WorkerOpts& opts, const NvmlGuar
                         }
                         eq_cv.notify_one();
                     },
-                    &nvml);
+                    &nvml, nullptr, &v2_cb);
 
                 {
                     std::lock_guard<std::mutex> lk(eq_mu);
